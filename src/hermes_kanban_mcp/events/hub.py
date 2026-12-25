@@ -27,6 +27,7 @@ class EventHub:
         base_url: str,
         token: Optional[str] = None,
         sender: Optional[Any] = None,
+        bridges: Sequence[Any] = (),
         ws_factory: Optional[Callable[[str], Any]] = None,
         latest_event_fetcher: Optional[Callable[[], Awaitable[int] | int]] = None,
         default_ttl: float = 3600.0,
@@ -39,6 +40,7 @@ class EventHub:
         self.base_url = base_url
         self.token = token
         self.sender = sender
+        self.bridges = list(bridges)
         self.ws_factory = ws_factory
         self.latest_event_fetcher = latest_event_fetcher
         self.default_ttl = default_ttl
@@ -48,6 +50,7 @@ class EventHub:
         self._tails: dict[str, EventTail] = {}
         self._tasks: list[asyncio.Task] = []
         self._stop = asyncio.Event()
+        self._pending_bridges: list[tuple[Any, dict[str, Any]]] = []
         self.counters: dict[str, int] = {}
 
     # --- configuration ------------------------------------------------------
@@ -90,17 +93,36 @@ class EventHub:
             if matches(subscriber.scope, envelope):
                 self.store.enqueue(subscriber.id, envelope)
                 self._bump("enqueued")
+        # Bridges are pushed asynchronously by drain(); queueing keeps _route sync.
+        scope = SubscriptionScope(boards=self.boards)
+        for bridge in self.bridges:
+            if matches(scope, envelope):
+                self._pending_bridges.append((bridge, envelope))
+
+    async def _flush_bridges(self) -> None:
+        queued, self._pending_bridges = self._pending_bridges, []
+        for bridge, envelope in queued:
+            try:
+                accepted = await bridge.push(envelope)  # type: ignore[attr-defined]
+            except Exception:
+                accepted = False
+            self.store.audit("-", envelope["eventId"],
+                             "bridge_pushed" if accepted else "bridge_rejected",
+                             None, 0, getattr(bridge, "name", "?"))
+            self._bump("bridge_pushed" if accepted else "bridge_rejected")
 
     # --- webhook draining ---------------------------------------------------
 
     async def drain(self) -> None:
-        """One drain pass: deliver every pending outbox item whose subscriber
-        still passes the delivery-time checks (scope, credential, TTL)."""
-        if self.sender is None:
-            return
+        """One drain pass: flush bridge queues, then deliver every pending
+        outbox item whose subscriber still passes the delivery-time checks
+        (scope, credential, TTL)."""
         import time as _time
 
         now = _time.time()
+        await self._flush_bridges()
+        if self.sender is None:
+            return
         self.store.expire_sweep(now)
         for subscriber in self.store.list(delivery="webhook"):
             if subscriber.revoked or subscriber.expired(now):
