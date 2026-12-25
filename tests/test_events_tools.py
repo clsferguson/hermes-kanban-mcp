@@ -1,0 +1,106 @@
+"""Tests for the event tool pair + policy/annotation parity (design §9 items 1, 16)."""
+
+from __future__ import annotations
+
+import pytest
+
+from hermes_kanban_mcp.client import HermesClient
+from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.store import SubscriberStore, generate_secret
+from hermes_kanban_mcp.server import build_server
+
+from tests.conftest import call
+
+
+@pytest.fixture
+def hub(tmp_path):
+    store = SubscriberStore(str(tmp_path / "store.json"))
+    return EventHub(store, boards=("default",), base_url="http://h.test", token="t")
+
+
+def test_default_surface_unchanged(hermes):
+    """Disabled (default): exactly the v0.2.0 tool set, no event tools."""
+    http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
+    server = build_server(http)
+    names = set(server.kanban_all_tool_specs)
+    assert len(names) == 47
+    assert "kanban_events_list" not in names and "kanban_events_poll" not in names
+
+
+def test_events_tools_additive_and_policed(hermes, hub):
+    http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
+    server = build_server(http, events=hub)
+    names = set(server.kanban_all_tool_specs)
+    assert names == set(build_server(HermesClient("http://x")).kanban_all_tool_specs) | {
+        "kanban_events_list", "kanban_events_poll"}
+    assert len(server.kanban_tool_specs) == 49
+    for name in ("kanban_events_list", "kanban_events_poll"):
+        spec = server.kanban_all_tool_specs[name]
+        assert spec.read_only and spec.idempotent
+
+
+def test_events_tools_honour_exclude_policy(hermes, hub):
+    http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
+    server = build_server(http, events=hub, disabled=["kanban_events_*"])
+    assert "kanban_events_list" not in server.kanban_tool_specs
+    assert len(server.kanban_tool_specs) == 47
+
+
+@pytest.mark.anyio
+async def test_poll_and_list_tools_end_to_end(hermes, hub):
+    http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
+    server = build_server(http, default_author="test-agent", events=hub)
+    from mcp import Client
+
+    async with Client(server) as client:
+        # Feed the hub directly (mock stream): one heartbeat (suppressed) + one completed.
+        hub.feed_rows("default", [
+            {"id": 1, "task_id": "t_0001", "run_id": None, "kind": "heartbeat",
+             "payload": None, "created_at": 1},
+            {"id": 2, "task_id": "t_0001", "run_id": None, "kind": "completed",
+             "payload": {"summary": "ok"}, "created_at": 2},
+        ])
+        is_err, listing = await call(client, "kanban_events_list")
+        assert not is_err
+        assert listing["ok"] is True
+        assert listing["cursor"] == 2
+        assert "kanban.task.completed" in listing["event_types"]
+        assert listing["boards"] == ["default"]
+
+        is_err, polled = await call(client, "kanban_events_poll", {"since": None})
+        assert not is_err
+        assert [e["name"] for e in polled["events"]] == ["kanban.task.completed"]
+        assert polled["next_cursor"] == 2
+        assert polled["truncated"] is False
+        assert polled["nextPollMs"] >= 1000
+
+        # Cursor outside the retained window -> truncated (heartbeat id=1 was
+        # suppressed, so the log starts at id=2).
+        is_err, stale = await call(client, "kanban_events_poll", {"since": 0})
+        assert not is_err and stale["truncated"] is True
+
+        # Scoped poll: task filter excludes the event.
+        is_err, scoped = await call(client, "kanban_events_poll", {"since": 0, "task_id": "t_other"})
+        assert not is_err and scoped["events"] == []
+
+        # Unlisted board rejected.
+        is_err, bad = await call(client, "kanban_events_poll", {"board": "nope"})
+        assert is_err and "configured event boards" in bad
+
+
+@pytest.mark.anyio
+async def test_create_response_carries_events_cursor(hermes, hub):
+    http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
+    server = build_server(http, default_author="test-agent", events=hub)
+    from mcp import Client
+
+    async with Client(server) as client:
+        is_err, created = await call(client, "kanban_create", {"title": "race-safe"})
+        assert not is_err
+        assert created["events_cursor"] == 0  # empty board log
+        # Default build: no events_cursor key at all.
+        plain = build_server(HermesClient("http://hermes.test:9119", token="secret",
+                                          transport=hermes.transport))
+        async with Client(plain) as client2:
+            is_err, created2 = await call(client2, "kanban_create", {"title": "plain"})
+            assert not is_err and "events_cursor" not in created2

@@ -10,6 +10,10 @@ dependencies = [
     "httpx>=0.27",
 ]
 
+[project.optional-dependencies]
+# WebSocket tails for the optional event subsystem (HERMES_KANBAN_EVENTS=1).
+events = ["websockets>=12"]
+
 [project.scripts]
 hermes-kanban-mcp = "hermes_kanban_mcp.server:main"
 

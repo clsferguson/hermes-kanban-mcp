@@ -1,0 +1,401 @@
+# Event Subsystem Design — optional wake-ups for subscribed client conversations
+
+Status: PR-ready design (research deliverable for the implementation card).
+Target: `hermes-kanban-mcp` (upstream `ljohnson20/hermes-kanban-mcp`, v0.2.0 base).
+Sources of truth audited: upstream `main @ e2e0574`; installed Hermes `v1.1.0 @ 064c0c9`
+(`plugins/kanban/dashboard/plugin_api.py`, `hermes_cli/kanban_db*.py`, `hermes_cli/kanban_db_notify.py`,
+`tools/kanban_tools.py`, `hermes_cli/web_server_chat.py`). Protocol docs fetched 2026-12-24 (see §8).
+
+## 1. Goal and non-goals
+
+Goal: when a client harness (e.g. a ChatGPT conversation) creates a Kanban card through this MCP
+server, the card's eventual completion / review / blocked events wake that same subscribed
+conversation — optionally, portably, and with no ChatGPT-only hardcoding.
+
+Non-goals (MVP):
+- No change to Hermes itself (no dispatcher patch, no private SQLite reads, no gateway auth changes).
+- No inbound MCP client authentication work (out of scope; fail-closed rules in §6 instead).
+- No TypeScript rewrite of the server; no advertising of modes a client does not support.
+- No automatic task claiming, tool approval, or model-side actions triggered by an event.
+  Events are notifications; the harness/agent decides what to do.
+
+## 2. Verified current state
+
+### 2.1 Upstream server (v0.2.0, `e2e0574`)
+- `pyproject.toml`: `mcp>=2.3,<3`, `httpx>=0.27`, Python >=3.11, entry `hermes_kanban_mcp.server:main`.
+- 47 typed tools; `EXCLUDED_ROUTES` deliberately excludes the Hermes `("/events", WEBSOCKET)` route
+  ("live event stream; MCP tools are request/response (kanban_show returns a task's events)")
+  plus admin writes. README repeats the exclusion.
+- `HermesClient` is plain httpx with `Authorization: Bearer` (dashboard session token) under
+  `/api/plugins/kanban`. There is **no WebSocket client today**; adding one is the only new
+  runtime dependency question (§7, MVP-3).
+- `build_server(client, enabled/disabled)` supports `HERMES_KANBAN_TOOLS` /
+  `HERMES_KANBAN_EXCLUDE_TOOLS` with `@core` / `@readonly` / `@all` presets; tools carry
+  `ToolAnnotations`. New event tools must respect the same allow/deny policy and discovery.
+- `kanban_show` already returns task events (capped, heartbeat-filtered by default) — the
+  read-path building block for the poll fallback.
+
+### 2.2 Hermes event stream (v1.1.0, `064c0c9`)
+- `@router.websocket("/events")` in `plugins/kanban/dashboard/plugin_api.py`:
+  - Auth: dashboard canonical WS gate (`_ws_auth_ok`: `?token=` constant-time on
+    loopback/`--insecure`, one-use socket ticket on the webapp, `?ticket=` 30s single-use or
+    `?internal=` for server-spawned clients; plus Host/Origin and loopback-peer guard).
+    The MCP server's existing bearer token maps to the `?token=` mode where the deployment
+    allows it; verify per deployment (acceptance test).
+  - `board` pinned at handshake; archived/deleted board slugs are rejected with 1008
+    (no silent resurrection). One WS per board; no multi-board mux.
+  - Cursor semantics (`_since_param`): omitted/garbage `since` → stream starts at the board's
+    current tail (`MAX(task_events.id)`); explicit `since` (including `0`) replays every row
+    with `id > since`.
+  - Delivery: `{"events": [...], "cursor": <int>}` batches of at most 200 rows per 300 ms poll
+    (`_EVENT_POLL_SECONDS = 0.3`), rows `SELECT id, task_id, run_id, kind, payload, created_at
+    FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200`.
+  - No gap, reset, or terminated control events. Board recreation/deletion restarts ids, so a
+    persisted cursor can silently point past a reset table (§5.4).
+- `task_events` is append-only: `id, task_id, run_id (nullable), kind, payload (JSON), created_at`.
+- Kinds observed in source (non-exhaustive; enumerate exactly in tests): `created`,
+  `dependency_wait`, `reprioritized`, `commented`, `promoted`, `promoted_manual`, `claimed`,
+  `claim_rejected`, `reclaimed`, `reclaim_deferred`, `spawned`, `worker_registered`,
+  `worker_bound`, `worker_lost`, `owner_admitted`, `blocked`, `unblocked`, `scheduled`,
+  `review_requested`, `changes_requested`, `completed`, `timed_out`, `gave_up`, `failed`
+  (via `_record_task_failure`), `stale`, `reconciled`, `skipped_nonspawnable`,
+  `respawn_guarded`, `archived`, `archive_worker_termination`, `attached`,
+  `attachment_removed`, `edited`, `linked`, `unlinked`, `model_override_set`, `pr_acceptance`,
+  `heartbeat`, plus notify bookkeeping. `heartbeat` is the dominant noisy kind.
+
+### 2.3 The parity gap this design closes
+- Hermes auto-subscribes the **calling session** to terminal notifications on create
+  (`tools/kanban_tools.py:_maybe_auto_subscribe`, `delivery_mode="notify+wake"` for non-TUI;
+  gateway slash path likewise). The MCP server's `kanban_create` is an HTTP `POST /tasks`
+  with **no calling session**, so no `kanban_notify_subs` row is written; dashboard HTTP
+  creates behave the same. `kanban_home_subscribe` writes a passive notify row only.
+- Conclusion: external harnesses cannot get wake-ups through Hermes notify at all. They need
+  a **durable subscriber identity owned by this MCP server**, fed by the `/events` stream.
+  That is what this design adds.
+
+## 3. Protocol landscape (capability matrix)
+
+All rows fetched/verified 2026-12-24. "Supported" = documented by the vendor; anything marked
+unverified must not be claimed as tested until an end-to-end run proves it.
+
+| Client / harness | Inbound events wire | Delivery available | Session wake target | Notes / source |
+| --- | --- | --- | --- | --- |
+| ChatGPT (cloud tasks, web/desktop) | `events/list`, `events/subscribe`, `events/unsubscribe` over Streamable HTTP; capability advertised via legacy `initialize` (`capabilities.events`) **or** MCP 2.0 `2026-07-28` `server/discover` | **webhook only** (ChatGPT supplies callback URL + `whsec_` secret); poll/stream/`gap`/`terminated` explicitly **not supported** | the subscribed ChatGPT conversation | https://developers.openai.com/plugins/build/mcp-events ; eligible cloud conversations, workspace controls apply |
+| SEP-3415 `io.modelcontextprotocol/events` (beta ext; SEP Final) | `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`; requires `2026-07-28`+ (`server/discover`, per-request capabilities, `subscriptions/listen`) | poll + push + webhook, per event type | client SDK runs the loop; model sees only arrivals | https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md ; https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx |
+| MCP Python SDK v2 (`mcp>=2.3,<3`) | No built-in events extension (only Skills + MCP Apps ship); supported public hook: `Extension` subclass with `methods()`/`MethodBinding`/`settings()` passed to `MCPServer(extensions=[...])`; legacy-client serving supported | server side: implement the extension; client side: `Client(extensions=[...])` / `advertise()` | n/a | https://py.sdk.modelcontextprotocol.io/advanced/writing-extensions/ , /advanced/extensions/ , /whats-new/ |
+| MCP Inspector | Supports the official Events extension (per 2026-07-28 docs); Extension Support Matrix row known out of date (issue #3655) — verify before relying | test harness | n/a | https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector |
+| Claude Code (channels) | Not MCP events: local stdio channel plugin declaring `capabilities.experimental["claude/channel"]`, pushing `notifications/claude/channel` | local HTTP listener inside the channel process → into the **open** session | running Claude Code session | research preview; Anthropic auth required; not on Bedrock/Vertex/Foundry; org `channelsEnabled`; custom channels need `--dangerously-load-development-channels` (ignored in `-p`/SDK mode); no delivery ack — track state server-side. https://code.claude.com/docs/en/channels , /channels-reference |
+| Claude.ai web/Desktop connectors | MCP connectors are tools-only (no documented server→client push) | **poll fallback tool only** | none (no open session to wake) | unverified beyond tool docs; do not claim session wake |
+| Codex app-server | Not MCP: JSON-RPC 2.0 `thread/start`, `turn/start`, `turn/*` notifications over stdio/ws/unix | local bridge: push into a thread via app-server API | a Codex thread (CLI/IDE/remote TUI) | `codex app-server --listen ws://...`; ws auth flags; experimental ws transport. https://developers.openai.com/codex/app-server/ |
+| OpenCode | Local server HTTP API (`session.list/create`, prompt) + plugin system (`ctx.session.prompt`, hooks, experimental push) | bridge via client SDK/plugin | OpenCode session | session-targeting API documented; native MCP events unverified. https://opencode.ai/docs/build/api , /build/plugins/server/ |
+| Qwen Code | `mcpServers` stdio/SSE/streamable-HTTP; `versionNegotiation: auto|legacy` (`server/discover` probe with fallback); `includeTools`/`excludeTools`; `trust` | **poll fallback tool only** | interactive session only while open | https://github.com/QwenLM/qwen-code/blob/main/docs/developers/tools/mcp-server.md |
+| DeepSeek | Provider API (chat/completions) ≠ harness. DeepSeek Harness (`dsh`) is a developer-preview, plugin-first (Cordis) runtime; official MCP client plugin registers server tools on `ctx.tools`; community relay-MCP bridges exist | plugin-side adapter (later); poll fallback today | harness sessions | https://api-docs.deepseek.com/ ; https://deepseekdocs.com/en/docs/features/mcp ; github.com/tonytanglab/deepseek-harness-relay-mcp |
+| Generic tool-only MCP clients | tools | **poll fallback tool** | none | always available |
+
+Consequence: the portable core is **webhook delivery (ChatGPT-compatible wire) + a cursor-based
+poll tool**. Push (`events/stream`) is advertised only where a client is proven to support it;
+Claude/Codex/OpenCode/DeepSeek bridges are separate opt-in adapters (§7).
+
+## 4. Architecture
+
+```
+Hermes dashboard  ──WS /api/plugins/kanban/events?board=&since=──►  EventTail (per board)
+                                                                          │ normalize + filter
+                                                                          ▼
+SubscriberStore (durable: identities, scopes, cursors, outbox) ──►  DeliveryRouter
+                                                                          │
+                        ┌─────────────────────────────────────────────────┼──────────────┐
+                        ▼                                                 ▼              ▼
+                 Webhook plugin (HMAC, SSRF-validated, retries)   Poll tool (any MCP   Push (later,
+                        │                                         client, cursor)      proven clients)
+                        ▼
+                 ChatGPT callback → wakes the subscribed conversation
+```
+
+Components (all inside this MCP server; Hermes untouched):
+
+1. **EventTail** — one WS connection per enabled board, `since=<persisted cursor>`, reconnect
+   with exponential backoff + jitter, 200-row batch handling, board-reset detection (§5.4).
+   Enabled only when the subsystem is on; disabled mode opens no sockets.
+2. **Normalizer** — maps Hermes `kind` → event type (§5.1), builds the immutable envelope
+   (§5.2), applies per-subscriber filters, suppresses `heartbeat` and run-management noise.
+3. **SubscriberStore** — durable state (JSON file or SQLite under a configurable state dir,
+   file mode 0600): subscriber identity, principal, scope filters, callback URL/secret refs,
+   granted TTL/`refreshBefore`, last cursor, delivery outbox/ledger, audit log. Survives
+   restarts; crash recovery resumes from persisted cursors (at-least-once).
+4. **DeliveryRouter** — per event, per matching subscriber: webhook POST (signed), or queue for
+   poll consumption. Quota + rate limits + bounded retries (§6).
+5. **Wire adapters**:
+   - `events/list` / `events/subscribe` / `events/unsubscribe` implemented as a custom SDK
+     `Extension` (`identifier = "io.modelcontextprotocol/events"`), advertised in
+     `server/discover` capabilities (2026-07-28) and in `initialize` capabilities (legacy),
+     exactly as the ChatGPT doc specifies. Delivery subset advertised: `["webhook"]` for the
+     ChatGPT-compatible catalog; the poll tool is the fallback for everyone else.
+   - MCP tools `kanban_events_poll` (+ `kanban_events_list` catalog mirror) for tool-only
+     clients, honoring the existing allow/deny policy and annotations
+     (`read_only_hint=True`, `idempotent_hint=True`).
+6. **Capability manifest** — a small JSON document shipped with the server describing which
+   modes each known client supports (generated from §8-style verification), so adapters can be
+   installed independently and honestly report support. No mode is advertised without a
+   passing test or a documented vendor guarantee.
+
+## 5. Event model
+
+### 5.1 Kind → normalized event type mapping
+
+Categories: `lifecycle` (default-on for wake), `attention` (default-on), `state`, `info`,
+`run` (suppressed by default), `noise` (always suppressed).
+
+| Hermes kind | Event type | Category | Wake default |
+| --- | --- | --- | --- |
+| `created` | `kanban.task.created` | lifecycle | on |
+| `completed` | `kanban.task.completed` | lifecycle | on |
+| `failed`, `gave_up`, `timed_out` | `kanban.task.run_failed` | lifecycle | on (payload distinguishes retry vs terminal; consumers may `kanban_show` for current status — no N+1 fetch at emit) |
+| `reclaimed`, `reclaim_deferred` | `kanban.task.reclaimed` | state | on (retry signal) |
+| `blocked` | `kanban.task.blocked` | attention | on (`needs_input` etc. in payload) |
+| `unblocked` | `kanban.task.unblocked` | attention | on |
+| `review_requested` | `kanban.task.review_requested` | attention | on |
+| `changes_requested` | `kanban.task.changes_requested` | attention | on |
+| `promoted`, `promoted_manual` | `kanban.task.ready` | state | on |
+| `scheduled` | `kanban.task.scheduled` | state | off |
+| `archived`, `archive_worker_termination` | `kanban.task.archived` | state | off |
+| `terminated` (verify exact kind string in tests) | `kanban.task.terminated` | state | off |
+| `commented` | `kanban.task.comment_added` | info | off (loop risk, §6.4) |
+| `attached`, `attachment_removed`, `edited`, `reprioritized`, `linked`, `unlinked`, `model_override_set`, `pr_acceptance` | `kanban.task.updated` family | info | off |
+| `claimed`, `spawned`, `worker_registered`, `worker_bound`, `worker_lost`, `owner_admitted`, `stale`, `reconciled`, `skipped_nonspawnable`, `respawn_guarded`, `dependency_wait`, `claim_rejected` | — | run | suppressed |
+| `heartbeat`, notify bookkeeping | — | noise | always suppressed |
+
+Unknown kinds pass through as `kanban.task.<kind>` in category `info` (never dropped silently;
+forward-compatible per SEP-3415 additive-evolution guidance).
+
+### 5.2 Normalized immutable envelope
+
+One envelope shape for all delivery modes (matches SEP-3415 `EventOccurrence` and the ChatGPT
+webhook body):
+
+```json
+{
+  "eventId": "hbkmcp:<board>:<task_events.id>",
+  "name": "kanban.task.completed",
+  "timestamp": "2026-12-24T21:05:00Z",
+  "data": {
+    "board": "<slug>",
+    "task_id": "t_xxx",
+    "run_id": 48,
+    "kind": "completed",
+    "category": "lifecycle",
+    "cursor": 1234,
+    "summary": "<=200-char redacted one-liner: title, status, scalar payload fields>"
+  },
+  "cursor": "<board>:1234"
+}
+```
+
+Rules:
+- `eventId` is stable and derived from the append-only row id (board-scoped → globally unique
+  without coordination); retries preserve it (ChatGPT requirement); dedup key for consumers.
+- `data` carries **no secrets** (no tokens), **no full comment/log bodies** (payload scalars
+  truncated; `commented` rows only carry `{author, len}` upstream anyway), and **no prompt
+  directives** — event text is data, never instructions to the model.
+- `timestamp` is the row's `created_at` (epoch seconds → ISO 8601 UTC with timezone).
+- `cursor` is opaque to clients; the server persists per-subscriber positions.
+- Envelope budget: ≤256 KiB hard cap (ChatGPT doc), typical <1 KiB.
+
+### 5.3 Subscription scopes and filters
+
+`events/subscribe` arguments (inputSchema): `{board?, task_id?, event_types?[], categories?[]}`
+— narrow filters only; **no blanket board broadcasts**: a subscriber with no `task_id` and no
+explicit `categories` request still gets only wake-default types, and operators can require
+`task_id` via config. Subscription identity is deterministic from
+(principal, callback URL, event name, arguments) per the ChatGPT guidance; idempotent create
+(compare canonical JSON). The harness owns the recipient mapping (conversation ↔ callback);
+the server never guesses it. Model-supplied "caller id" arguments are data, never identity.
+
+### 5.4 Cursor lifecycle, gaps, board recreation, races
+
+- **Disconnect/restart**: resume with persisted `since=<cursor>`; Hermes replays `id > since`
+  in 200-row batches; consumers dedup by `eventId` (at-least-once).
+- **Board reset** (delete+recreate): ids restart; a stale cursor may exceed the new tail.
+  Detection: if a replay returns zero rows while `cursor > 0` and the tail query says the table
+  is empty/smaller, treat as reset → re-baseline: snapshot current tasks via the existing read
+  tools, then subscribe at tail, and emit one `kanban.board.resynced` notice to webhook
+  subscribers. There is **no upstream gap/reset control event** — documented as an upstream gap;
+  this is the only safe reconciliation available through supported APIs.
+- **Create-vs-subscribe race**: `kanban_create`/`kanban_create_task` responses include the
+  board tail cursor at creation time (sourced MCP-side from the live EventTail's last
+  persisted cursor — no Hermes route change, so no conflict with the CreateTaskBody fork
+  branch `feat/createtask-body-fields`); a subsequent `events/subscribe` (or poll) with
+  `since=<that cursor>` replays `created` and everything after. Never rely on omitted-`since`
+  (tail) semantics for a just-created card.
+- **Poll `maxAgeMs`-style window**: poll results may carry `truncated: true` when the cursor
+  fell outside retention/available history, mirroring SEP-3415 semantics.
+
+## 6. Security and reliability
+
+### 6.1 Fail-closed identity (the critical rule)
+Trusted-LAN deployments expose this server's tools **anonymously**. Therefore:
+- Webhook subscription registration (which causes card material to leave the server) requires
+  either (a) a **verified authenticated principal** — e.g. an existing auth reverse proxy whose
+  identity is validated by signature/audience/origin, or the deployment's MCP OAuth where
+  present — or (b) an **operator-configured scoped recipient credential** presented at
+  subscribe time and bound to the subscriber record.
+- Anonymous + neither → reject (`-32015`-class error with categorized reason). Forwarded
+  headers and user-supplied caller IDs are never trusted as identity.
+- Poll subscriptions (no outbound material beyond what the caller can already read via tools)
+  may remain anonymous, scoped by the same credential when provided.
+- Built-in general MCP client auth stays out of scope; no production auth/network changes.
+
+### 6.2 Outbound webhook hardening (per ChatGPT doc + SEP-3415)
+- HTTPS-only callback URLs; no userinfo/fragment; absolute URLs.
+- Resolve DNS at connection time; **all** resolved addresses must be public (block private,
+  loopback, link-local, CGNAT, reserved ranges); dial the validated IP while preserving the
+  hostname for TLS verification (DNS-rebinding safe); **no redirects**; no ambient proxy.
+- Verification challenge before delivery: signed `{"type":"verification","challenge":...}` with
+  unique `webhook-id`, `webhook-timestamp`, `webhook-signature`, `X-MCP-Subscription-Id`;
+  require 2xx + constant-time challenge echo; cache successful verification per
+  (principal, URL) for a bounded period; failure → `-32015 CallbackEndpointError` with reason.
+- Standard Webhooks HMAC-SHA256 signing (`whsec_` base64 secret, 24–64 bytes decoded);
+  sign exactly the serialized bytes sent; `webhook-id` == `eventId`.
+- Payload cap 256 KiB; 10 s timeout; bounded retries with exponential backoff + jitter;
+  per-subscriber and global quotas; drop-and-audit after the retry bound.
+- Secrets: stored 0600 in the state dir, redacted in logs/errors/audit, rotatable by
+  re-subscribe, revocable by `events/unsubscribe` and TTL expiry; `refreshBefore` granted TTL
+  per the ChatGPT contract.
+- Permission checks at delivery time: re-validate scope filters, credential validity, and TTL
+  before every POST.
+
+### 6.3 Reliability semantics
+At-least-once with stable `eventId` dedup; persisted cursors + outbox; crash recovery resumes
+without loss beyond duplicates; no ordering guarantee across boards (board-pinned streams).
+
+### 6.4 Loop and storm prevention
+- `heartbeat` and run-management kinds suppressed at normalization (no storms from 300 ms
+  worker heartbeats).
+- `commented` off by default: a wake that causes the agent to comment would re-wake itself;
+  operators may enable it per subscriber with the loop documented.
+- The server never acts on its own emitted events (no auto-claim, no auto-approve, no tool
+  invocation triggered by delivery); wake = harness decision.
+- Poll floor: clients SHOULD space polls ≥1 s (SEP-3415 recommendation); server returns
+  `nextPollMs`.
+
+### 6.5 Audit and observability
+Append-only delivery audit (subscriber id, eventId, outcome, status code, attempts) with
+redacted bodies; counters for tails connected, events normalized, deliveries, retries, drops,
+resyncs. Disabled mode emits nothing and opens nothing.
+
+### 6.6 Session semantics (explicit distinctions)
+- **Same conversation** (ChatGPT webhook): the harness maps the event to the subscribed
+  conversation; works while the conversation exists, even if idle/closed client-side — delivery
+  is server→ChatGPT-callback, not client→server.
+- **Same active model process** (Claude Code channel, Codex app-server bridge): wake lands in
+  the open session/process; if the process is closed, events are lost unless queued — bridges
+  must persist and drain (channels give no ack).
+- **New session vs resuming**: subscriber records are durable and task-scoped; a resumed
+  conversation re-subscribes with `since` from its last known cursor; nothing assumes session
+  ids survive.
+- **Closed client vs offline**: webhook TTL expiry reclaims server resources; poll cursors
+  persist so an offline client catches up on next poll (bounded by retention/window).
+
+## 7. MVP scope vs later adapters
+
+MVP (implementation card, one PR series, disabled by default):
+1. Normalizer + event catalog + filters (pure functions; mock-row unit tests).
+2. Durable SubscriberStore + cursor/outbox persistence (state dir; 0600; container-volume
+   friendly; minimal permissions).
+3. EventTail WS client **only if** a WebSocket client is already available in the resolved
+   dependency tree (`mcp` SDK deps) — otherwise add an optional extra
+   (`pip install "hermes-kanban-mcp[events]"`); disabled mode must instantiate nothing new.
+   Verify `?token=`/ticket acceptance against the live dashboard (test).
+4. Poll tool pair `kanban_events_list` / `kanban_events_poll` (works with every client today;
+   policy + annotations parity with the 47-tool surface).
+5. Webhook delivery plugin + ChatGPT-compatible `events/*` Extension (list/subscribe/
+   unsubscribe; `delivery:["webhook"]`), challenge verification, HMAC signing, SSRF-safe
+   transport, retries/quota/audit, fail-closed identity (§6.1).
+6. Acceptance tests (§9) with a fake Hermes event stream and a fake authenticated receiver;
+   no live ChatGPT call until Cory approves the end-to-end test.
+
+Later (separate opt-in adapters, independently installable, honest capability manifest):
+- Claude Code channels bridge (TypeScript channel plugin: local stdio server pushing
+  `notifications/claude/channel`; research-preview flags; no-ack drain queue).
+- Codex app-server bridge (push into a thread via `turn/start` on wake).
+- OpenCode plugin adapter (session-targeting via client SDK/plugins).
+- DeepSeek Harness plugin adapter (developer preview; Cordis plugin; verify support first).
+- Push mode (`events/stream`) where a client is proven to support it; SEP-3415 `terminated`
+  handling once ChatGPT supports control events.
+
+## 8. Sources (fetched 2026-12-24)
+
+- https://developers.openai.com/plugins/build/mcp-events (webhook-only; challenge; Standard
+  Webhooks; 256 KiB; HTTPS/public/no-redirect; `-32015`; idempotent subscribe; TTL refresh)
+- https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md
+- https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx
+- https://code.claude.com/docs/en/channels and /channels-reference (research preview;
+  `claude/channel`; `notifications/claude/channel`; allowlist/dev flag; no ack)
+- https://developers.openai.com/codex/app-server/ (thread/start, turn/start, notifications;
+  stdio/ws/unix; ws auth)
+- https://opencode.ai/docs/build/api and /build/plugins/server/ (session list/create/prompt;
+  plugin hooks; experimental push)
+- https://github.com/QwenLM/qwen-code/blob/main/docs/developers/tools/mcp-server.md
+  (mcpServers; versionNegotiation auto/legacy; include/excludeTools; trust)
+- https://api-docs.deepseek.com/ ; https://deepseekdocs.com/en/docs/features/mcp ;
+  github.com/tonytanglab/deepseek-harness-relay-mcp (Harness developer preview; MCP client
+  plugin; relay bridge pattern)
+- https://py.sdk.modelcontextprotocol.io/whats-new/ , /advanced/extensions/ ,
+  /advanced/writing-extensions/ (v2 = 2026-07-28; Extension API; Skills+Apps only built-in)
+- https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector (Inspector supports Events;
+  matrix issue #3655 flags staleness)
+
+## 9. Acceptance tests (mock-based; no live ChatGPT until approved)
+
+1. Default-off: no WS sockets, no outbound requests, no store writes, tool list unchanged
+   (47 + policy parity), `HERMES_KANBAN_TOOLS` still governs event tools.
+2. Kind mapping: every documented kind normalizes to the expected type/category; unknown kinds
+   pass through as `info`; heartbeat/notify kinds never delivered.
+3. Envelope: stable `eventId` across retries; ≤256 KiB; no secrets/full bodies/directives in
+   `data`; ISO timestamps.
+4. Two clients isolation: independent subscriptions, filters, cursors, credentials; no
+   cross-client leakage.
+5. Cross-board denial: board A subscriber never receives board B events; unlisted board
+   rejected at subscribe.
+6. Anonymous denial: webhook subscribe without verified principal or recipient credential
+   fails closed with categorized reason; forwarded headers/caller-id arguments ignored for
+   identity.
+7. Signature challenge: fresh single-use challenge, constant-time echo check, `-32015` on
+   failure; cached verification bounded.
+8. Provider signatures: Standard Webhooks HMAC verifies against reference vectors (Python/Node
+   interop); `webhook-id` == `eventId`; exact-bytes signing.
+9. SSRF/DNS: private/loopback/link-local/CGNAT destinations rejected; multi-address
+   resolution all-validated; dial-by-IP with TLS hostname preserved; redirects refused;
+   invalid destination surfaces as categorized error, not a crash.
+10. Replay/cursor/truncated: disconnect → resume from persisted cursor; board-reset detection
+    re-baselines and emits `kanban.board.resynced`; stale-cursor poll returns `truncated: true`.
+11. Crash recovery: kill/restart mid-stream resumes without gaps beyond at-least-once
+    duplicates; outbox drains idempotently.
+12. Retry/drop: bounded exponential backoff + jitter; quota enforcement; drop-and-audit past
+    the bound; no infinite loop on a persistently failing receiver.
+13. Event storms: heartbeat-heavy board yields zero webhook deliveries by default;
+    `commented`-on subscriber demonstrates the documented self-trigger loop behavior.
+14. Lifecycle semantics: completion / review-requested / changes-requested / blocked /
+    unblocked / ready / archived / terminated map and filter exactly as §5.1;
+    retry-vs-terminal distinction preserved in `run_failed` payloads.
+15. Expiry/refresh/unsubscribe: TTL grant + `refreshBefore`; expiry reclaims; unsubscribe
+    stops delivery immediately; credential rotation/revocation honored at delivery time.
+16. Poll fallback parity: `kanban_events_poll` works for a tool-only client with cursors,
+    filters, and the same envelopes as webhook delivery; discovery/policy parity with the
+    existing tool surface.
+17. Wire compatibility: `events/*` Extension answers on both legacy `initialize` and
+    `2026-07-28` `server/discover` capability advertisement; unsupported modes are never
+    advertised; Inspector round-trip (verify against current Inspector, issue #3655 caveat).
+
+## 10. PR plan (separate commits, PR-ready)
+
+1. `events`: normalizer + catalog + envelope + filters (pure, unit-tested).
+2. `events`: durable subscriber store + cursors/outbox + audit (state dir, 0600).
+3. `events`: EventTail WS client (optional extra if needed) + board-reset detection.
+4. `events`: poll tool pair + policy/annotation parity + docs.
+5. `events`: webhook delivery plugin (challenge, HMAC, SSRF transport, retries/quota).
+6. `events`: ChatGPT-compatible `events/*` Extension + capability manifest + README section.
+7. `tests`: full §9 suite with fake Hermes stream + fake authenticated receiver.
+
+Each commit independently reviewable; disabled-by-default invariant preserved throughout;
+no Hermes-side changes; no publishing/deployment in the PR series.

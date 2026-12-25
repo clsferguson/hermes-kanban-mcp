@@ -163,6 +163,13 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_home_subscribe` | `POST /tasks/{task_id}/home-subscribe/{platform}` | write | Send a task's updates to a platform's home channel. |
 | `kanban_home_unsubscribe` | `DELETE /tasks/{task_id}/home-subscribe/{platform}` | write | Stop sending a task's updates to a platform's home channel. |
 
+#### Events (optional — only when the event subsystem is enabled)
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_events_list` | `WS /events` (internal tail) | read-only | Catalog of normalized event types plus feed state: configured boards, tail cursor, redacted subscriptions, delivery stats. |
+| `kanban_events_poll` | `WS /events` (internal tail) | read-only | Cursor-based event polling for clients without native MCP events. Same envelopes as webhook delivery; dedup on `eventId`; advance with `next_cursor`; `truncated: true` means the cursor fell outside the retained window. |
+
 #### Boards, profiles & orchestration (read-only)
 
 | Tool | Hermes route | Kind | What it does |
@@ -268,6 +275,79 @@ lands in `ready` and can be picked up by a worker immediately.
      `public_url`.
 3. **Comment authors.** With a personal login (OIDC or basic auth) Hermes ignores the `author`
    you send and uses the signed-in identity. With the session token, it keeps your `author`.
+
+## Optional event subscriptions (disabled by default)
+
+When a client harness (e.g. a ChatGPT conversation) creates a Kanban card through this server,
+the card's completion / review / blocked events can wake that same subscribed conversation.
+The subsystem consumes the existing authenticated Hermes dashboard `/events` WebSocket stream
+(board-pinned, cursor replay) — it never reads Hermes' private SQLite and never patches the
+gateway. Design and evidence: `docs/events-subsystem-design.md`; honest per-client capability
+matrix: `src/hermes_kanban_mcp/events/manifest.json`.
+
+**Disabled mode is the default and stays that way:** no WebSocket sockets, no outbound requests,
+no state writes, no new runtime dependencies, and the tool surface is byte-identical to the
+47-tool v0.2.0 set. `HERMES_KANBAN_TOOLS` / `HERMES_KANBAN_EXCLUDE_TOOLS` govern the two event
+tools exactly like the rest.
+
+### Enabling
+
+```sh
+export HERMES_KANBAN_EVENTS=1                      # opt in (1/true/yes/on)
+export HERMES_KANBAN_EVENTS_BOARDS=default        # boards to tail (comma-separated; default HERMES_BOARD)
+export HERMES_KANBAN_EVENTS_STATE_DIR=/data/hkbm  # persistent state (JSON store, 0600)
+export HERMES_KANBAN_EVENTS_CREDENTIALS=ops:RECIPIENT_TOKEN   # operator-owned scoped bridge credentials
+# optional tuning
+export HERMES_KANBAN_EVENTS_TTL_SECONDS=3600      # webhook grant TTL
+export HERMES_KANBAN_EVENTS_REFRESH_WINDOW=300    # refreshBefore lead time
+export HERMES_KANBAN_EVENTS_DRAIN_INTERVAL=1      # outbox drain seconds
+```
+
+Webhook tails need the optional extra: `pip install "hermes-kanban-mcp[events]"` (pulls
+`websockets`). Poll tools need nothing. The dashboard WS gate accepts `?token=` on loopback /
+`--insecure` deployments; ticket modes vary per deployment — verify against your Hermes
+(acceptance-tested against the documented `_ws_auth_reason` semantics).
+
+### Fail-closed identity (the critical rule)
+
+Trusted-LAN deployments expose these tools anonymously, so webhook registration (card material
+leaving the server) requires either (a) a verified authenticated principal from the deployment's
+MCP OAuth, or (b) an operator-configured `name:token` recipient credential presented at
+`events/subscribe` (constant-time matched, bound to the subscriber record). Anonymous + neither
+is rejected with a categorized `-32015`-class error. Forwarded headers and caller-id arguments
+are data, never identity. Poll subscriptions may remain anonymous (they reveal nothing the
+caller cannot already read via tools).
+
+### Delivery modes
+
+- **Webhook (ChatGPT-compatible wire):** `events/list`, `events/subscribe`,
+  `events/unsubscribe` as the `io.modelcontextprotocol/events` beta extension, advertised in
+  both legacy `initialize` and 2026-07-28 `server/discover` capabilities. Delivery is
+  webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only callbacks,
+  fresh single-use challenge verification, Standard Webhooks HMAC-SHA256 signatures with
+  `webhook-id == eventId`, SSRF-safe dial-by-IP with TLS hostname preservation, no redirects,
+  bounded retries with backoff + jitter, per-subscriber and global quotas, TTL expiry and
+  unsubscribe revocation.
+- **Poll (universal fallback):** `kanban_events_poll` for tool-only clients (Claude
+  connectors, Qwen Code, generic MCP clients), with the same envelopes and cursor semantics.
+- Bridges for Claude Code channels, Codex app-server and OpenCode are separate opt-in
+  adapters (see the manifest); none is claimed as tested live compatibility yet.
+
+Event payloads carry no secrets, no full comment/log bodies and no prompt instructions —
+only a redacted <=200-char summary plus board/task/run/kind/category/cursor fields.
+`heartbeat` and run-management events are suppressed by default; `commented` is off by
+default (self-trigger loop risk). The server never acts on its own events: no auto-claim,
+no auto-approve — a wake is a notification the harness decides on.
+
+### Containers and observability
+
+Mount one volume at `HERMES_KANBAN_EVENTS_STATE_DIR` (single JSON store, mode 0600, atomic
+writes, corrupt-store-safe); run as any non-root UID that owns it. `kanban_events_list`
+returns delivery stats; the store keeps an append-only redacted audit trail of every
+delivery attempt (delivered / retry / dropped). Board resets (delete + recreate restarts
+event ids) are detected and re-baselined with a `kanban.board.resynced` notice — there is
+no upstream gap/reset control event, so this is the only reconciliation available through
+supported APIs.
 
 ## Development
 

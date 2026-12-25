@@ -1,0 +1,128 @@
+"""Normalized immutable event envelope (design §5.2).
+
+One envelope shape for every delivery mode. ``eventId`` is derived from the
+append-only ``task_events`` row id (board-scoped, globally unique without
+coordination) and stable across retries, so consumers dedup on it. ``data``
+carries no secrets, no full comment/log bodies and no prompt directives —
+event text is data, never instructions.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from hermes_kanban_mcp.events.catalog import KindRule, normalize_kind
+
+#: Hard cap per the ChatGPT webhook contract (design §5.2 / §6.2).
+ENVELOPE_MAX_BYTES = 256 * 1024
+SUMMARY_MAX_CHARS = 200
+_SCALAR_MAX_CHARS = 60
+#: Payload keys never copied into the summary (secret-ish names).
+_REDACT_KEYS = frozenset({
+    "token", "secret", "password", "api_key", "apikey", "authorization",
+    "private_key", "certificate_key", "credential",
+})
+
+
+def _iso_utc(epoch_seconds: Any) -> str:
+    try:
+        ts = float(epoch_seconds)
+    except (TypeError, ValueError):
+        ts = datetime.now(timezone.utc).timestamp()
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def redact_summary(payload: Any, kind: str) -> str:
+    """<=200-char one-liner built from scalar payload fields only.
+
+    Nested structures are dropped (bodies/logs live behind them), secret-ish
+    keys are skipped, and each scalar is clipped. Never includes full comment
+    or log text and never carries prompt instructions.
+    """
+    parts: list[str] = [kind]
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if key in _REDACT_KEYS or not isinstance(value, (str, int, float, bool)) or value is None:
+                continue
+            text = str(value)
+            if len(text) > _SCALAR_MAX_CHARS:
+                text = text[:_SCALAR_MAX_CHARS - 1] + "…"
+            parts.append(f"{key}={text}")
+            if sum(len(p) for p in parts) >= SUMMARY_MAX_CHARS:
+                break
+    summary = " ".join(parts)
+    if len(summary) > SUMMARY_MAX_CHARS:
+        summary = summary[:SUMMARY_MAX_CHARS - 1] + "…"
+    return summary
+
+
+def make_envelope(board: str, row: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Build the envelope for one Hermes ``task_events`` row.
+
+    Returns ``None`` for suppressed kinds (heartbeat / notify bookkeeping).
+    """
+    kind = str(row.get("kind") or "")
+    rule: KindRule | None = normalize_kind(kind)
+    if rule is None:
+        return None
+    row_id = row.get("id")
+    data: dict[str, Any] = {
+        "board": board,
+        "task_id": row.get("task_id"),
+        "run_id": row.get("run_id"),
+        "kind": kind,
+        "category": rule.category,
+        "cursor": row_id,
+        "wake_default": rule.wake_default,
+        "summary": redact_summary(row.get("payload"), kind),
+    }
+    envelope: dict[str, Any] = {
+        "eventId": f"hbkmcp:{board}:{row_id}",
+        "name": rule.event_type,
+        "timestamp": _iso_utc(row.get("created_at")),
+        "data": data,
+        "cursor": f"{board}:{row_id}",
+    }
+    return _cap(envelope)
+
+
+def make_resync_envelope(board: str, previous_cursor: Any, reason: str) -> dict[str, Any]:
+    """Synthetic ``kanban.board.resynced`` notice emitted after board-reset
+    detection (design §5.4). There is no upstream gap/reset control event;
+    this is the only reconciliation available through supported APIs."""
+    data: dict[str, Any] = {
+        "board": board,
+        "task_id": None,
+        "run_id": None,
+        "kind": "board_resync",
+        "category": "state",
+        "cursor": previous_cursor,
+        "wake_default": True,
+        "summary": f"board {board} reset detected; re-baselined ({reason})",
+    }
+    return _cap({
+        "eventId": f"hbkmcp:{board}:resync:{previous_cursor}",
+        "name": "kanban.board.resynced",
+        "timestamp": _iso_utc(None),
+        "data": data,
+        "cursor": f"{board}:resync:{previous_cursor}",
+    })
+
+
+def _cap(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Enforce the 256 KiB hard cap: shrink the summary first, then mark
+    truncation. The envelope itself is always far below the cap in practice."""
+    encoded = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    if len(encoded) <= ENVELOPE_MAX_BYTES:
+        return envelope
+    data = dict(envelope["data"])
+    data["summary"] = data.get("summary", "")[:SUMMARY_MAX_CHARS]
+    data["truncated"] = True
+    envelope = {**envelope, "data": data}
+    encoded = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    while len(encoded) > ENVELOPE_MAX_BYTES and len(data["summary"]) > 0:
+        data["summary"] = data["summary"][: max(0, len(data["summary"]) - 32)]
+        encoded = json.dumps({**envelope, "data": data}, separators=(",", ":")).encode("utf-8")
+    return {**envelope, "data": data}
