@@ -386,16 +386,19 @@ HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 
 ### Continuous integration
 
-GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commit SHA:
+GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commit SHA.
+Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch triggers):
 
-- **CI** (push to `main`, pull requests): runs the pytest suite in a frozen `uv`
-  environment, builds the Docker image for `linux/amd64` and `linux/arm64` without
-  pushing, and runs an MCP `initialize`/`tools/list` smoke test (`scripts/ci_mcp_smoke.py`,
-  standard library only) against the built image. No secrets are required.
-- **Release** (push a `v*` tag): logs in to GHCR with the workflow token and publishes
-  `ghcr.io/<owner>/<repo>:<version>` — plus `:latest` for stable tags without a `-`
-  prerelease suffix — for both architectures, then smokes the published image.
-  Permissions are scoped to `contents: read` and `packages: write`.
+- **CI** (push to `main`): runs the pytest suite in a frozen `uv` environment, builds the
+  Docker image for `linux/amd64` and `linux/arm64` without pushing, and runs an MCP
+  `initialize`/`tools/list` smoke test (`scripts/ci_mcp_smoke.py`, standard library only)
+  against the built image. No secrets are required.
+- **Publish** (same workflow, gated): only on a `main` push to the canonical fork, and only
+  after the test suite and the image smoke pass for the same commit, logs in to GHCR with
+  the workflow token and publishes `ghcr.io/<owner>/<repo>:latest` plus the immutable
+  `:<commit-sha>` tag for both architectures, records the digest, then smokes the published
+  image. The publish job is the only one holding `packages: write` (its `contents: read`
+  covers the checkout); the CI jobs hold `contents: read` only.
 
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
