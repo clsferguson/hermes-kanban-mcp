@@ -19,11 +19,11 @@ def hub(tmp_path):
 
 
 def test_default_surface_unchanged(hermes):
-    """Disabled (default): exactly the v0.2.0 tool set, no event tools."""
+    """Disabled (default): the v0.2.0 tool set plus the bundled-guide fallback tools, no event tools."""
     http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
     server = build_server(http)
     names = set(server.kanban_all_tool_specs)
-    assert len(names) == 47
+    assert len(names) == 49
     assert "kanban_events_list" not in names and "kanban_events_poll" not in names
 
 
@@ -33,7 +33,7 @@ def test_events_tools_additive_and_policed(hermes, hub):
     names = set(server.kanban_all_tool_specs)
     assert names == set(build_server(HermesClient("http://x")).kanban_all_tool_specs) | {
         "kanban_events_list", "kanban_events_poll"}
-    assert len(server.kanban_tool_specs) == 49
+    assert len(server.kanban_tool_specs) == 51
     for name in ("kanban_events_list", "kanban_events_poll"):
         spec = server.kanban_all_tool_specs[name]
         assert spec.read_only and spec.idempotent
@@ -43,7 +43,7 @@ def test_events_tools_honour_exclude_policy(hermes, hub):
     http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
     server = build_server(http, events=hub, disabled=["kanban_events_*"])
     assert "kanban_events_list" not in server.kanban_tool_specs
-    assert len(server.kanban_tool_specs) == 47
+    assert len(server.kanban_tool_specs) == 49
 
 
 @pytest.mark.anyio
