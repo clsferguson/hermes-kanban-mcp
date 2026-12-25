@@ -81,8 +81,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8000/mcp",
                         help="streamable-HTTP MCP endpoint URL")
-    parser.add_argument("--expect-tools", type=int, default=47,
-                        help="expected number of exposed tools (default: 47, the full surface)")
+    parser.add_argument("--expect-tools", type=int, default=49,
+                        help="expected number of exposed tools (default: 49, the full integrated "
+                             "surface: 47 catalogued tools + the two bundled guide tools)")
     parser.add_argument("--require", default="kanban_list,kanban_show,kanban_create,kanban_comment,kanban_unblock",
                         help="comma-separated tool names that must be present")
     args = parser.parse_args(argv)
