@@ -1,0 +1,255 @@
+"""Webhook delivery plugin: challenge, Standard Webhooks HMAC, SSRF-safe transport (design §6.2).
+
+Outbound hardening per the ChatGPT MCP-events contract and SEP-3415:
+- HTTPS-only absolute callback URLs, no userinfo/fragment.
+- DNS resolved at dial time; **all** resolved addresses must be public
+  (private/loopback/link-local/CGNAT/reserved rejected); the validated IP is
+  dialed while the hostname is preserved for TLS (SNI + cert check), so a
+  rebinding answer cannot redirect the connection to an internal host.
+- No redirects, no ambient proxy env.
+- Fresh single-use verification challenge before delivery; success cached per
+  (principal, URL) for a bounded period.
+- Standard Webhooks HMAC-SHA256: ``webhook-id`` == envelope ``eventId``,
+  signature over exactly the serialized bytes sent.
+- 10 s timeout, bounded exponential backoff + jitter, per-subscriber and
+  global quotas, drop-and-audit past the bound.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import time
+import urllib.parse
+from typing import Any, Awaitable, Callable, Optional
+
+import httpx
+
+from hermes_kanban_mcp.events.store import Subscriber, validate_secret
+
+#: Per-subscriber and global delivery quotas (design §6.2).
+PER_SUBSCRIBER_QUOTA = 60
+GLOBAL_QUOTA = 300
+QUOTA_WINDOW_SECONDS = 60.0
+DEFAULT_MAX_ATTEMPTS = 5
+DEFAULT_TIMEOUT = 10.0
+VERIFICATION_CACHE_SECONDS = 3600.0
+
+
+class WebhookDestinationError(Exception):
+    """A callback URL that fails validation or SSRF policy, with a category."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        self.reason = reason  # url_scheme | url_shape | dns | not_public | connect
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def validate_callback_url(url: str) -> urllib.parse.SplitResult:
+    """HTTPS-only, absolute, no userinfo, no fragment, no query tricks."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise WebhookDestinationError("url_shape", str(exc)) from exc
+    if parsed.scheme != "https":
+        raise WebhookDestinationError("url_scheme", f"scheme {parsed.scheme!r}, need https")
+    if not parsed.hostname:
+        raise WebhookDestinationError("url_shape", "missing host")
+    if parsed.username or parsed.password:
+        raise WebhookDestinationError("url_shape", "userinfo not allowed")
+    if parsed.fragment:
+        raise WebhookDestinationError("url_shape", "fragment not allowed")
+    return parsed
+
+
+def is_public_address(address: str) -> bool:
+    """True only for globally routable, non-private/non-reserved addresses."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return bool(ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local
+                                      or ip.is_reserved or ip.is_multicast))
+
+
+class SsrfSafeTransport(httpx.AsyncBaseTransport):
+    """Resolves, validates and pins the destination IP (see module docstring)."""
+
+    def __init__(self, inner: Optional[httpx.AsyncBaseTransport] = None,
+                 resolver: Optional[Callable[..., Any]] = None):
+        self._inner = inner if inner is not None else httpx.AsyncHTTPTransport(
+            trust_env=False, retries=0)
+        self._resolver = resolver or socket.getaddrinfo
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        port = request.url.port
+        try:
+            infos = await asyncio.to_thread(self._resolver, host, port)
+        except OSError as exc:
+            raise WebhookDestinationError("dns", f"{host}: {exc}") from exc
+        addresses = sorted({info[4][0] for info in infos})
+        if not addresses:
+            raise WebhookDestinationError("dns", f"no addresses for {host}")
+        for address in addresses:
+            if not is_public_address(address):
+                raise WebhookDestinationError("not_public", f"{host} -> {address}")
+        pinned = addresses[0]
+        host_header = host if port in (None, 443) else f"{host}:{port}"
+        headers = {str(k).lower(): v for k, v in request.headers.items()}
+        headers["host"] = host_header
+        rewrited = request.url.copy_with(host=pinned)
+        extensions = dict(request.extensions)
+        extensions["sni_hostname"] = host  # TLS verification keeps the hostname
+        pinned_request = httpx.Request(
+            method=request.method, url=rewrited, headers=headers,
+            stream=request.stream, extensions=extensions)
+        return await self._inner.handle_async_request(pinned_request)
+
+
+def sign(secret: str, webhook_id: str, timestamp: str, body: bytes) -> str:
+    """Standard Webhooks signature: HMAC-SHA256 over ``id.timestamp.body``.
+
+    Signs exactly the serialized bytes that are sent (design §6.2).
+    """
+    key = base64.b64decode(secret[len("whsec_"):])
+    signed = f"{webhook_id}.{timestamp}.".encode() + body
+    return "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+
+
+def verify_signature(secret: str, webhook_id: str, timestamp: str, body: bytes, signature: str) -> bool:
+    expected = sign(secret, webhook_id, timestamp, body)
+    return hmac.compare_digest(expected, signature)
+
+
+class WebhookSender:
+    """Delivers envelopes to verified HTTPS webhook endpoints."""
+
+    def __init__(self, *, store: Any = None, inner_transport: Optional[httpx.AsyncBaseTransport] = None,
+                 resolver: Optional[Callable[..., Any]] = None, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+                 timeout: float = DEFAULT_TIMEOUT,
+                 verification_ttl: float = VERIFICATION_CACHE_SECONDS,
+                 clock: Callable[[], float] = time.time):
+        self.store = store
+        self.max_attempts = max_attempts
+        self.timeout = timeout
+        self.verification_ttl = verification_ttl
+        self._clock = clock
+        self._quota: dict[str, list[float]] = {}
+        self._global_quota: list[float] = []
+        self._client = httpx.AsyncClient(
+            transport=SsrfSafeTransport(inner=inner_transport, resolver=resolver),
+            follow_redirects=False, timeout=timeout)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    # --- quotas ---------------------------------------------------------------
+
+    def _quota_ok(self, subscriber_id: str) -> bool:
+        now = self._clock()
+        recent = [t for t in self._quota.get(subscriber_id, []) if now - t < QUOTA_WINDOW_SECONDS]
+        globe = [t for t in self._global_quota if now - t < QUOTA_WINDOW_SECONDS]
+        if len(recent) >= PER_SUBSCRIBER_QUOTA or len(globe) >= GLOBAL_QUOTA:
+            self._quota[subscriber_id] = recent
+            self._global_quota = globe
+            return False
+        recent.append(now)
+        globe.append(now)
+        self._quota[subscriber_id] = recent
+        self._global_quota = globe
+        return True
+
+    def retry_delay(self, attempts: int) -> float:
+        """Exponential backoff with jitter (design §6.2): 2^attempts seconds,
+        capped, +/-25% jitter."""
+        delay = min(60.0, float(2 ** max(0, attempts - 1)))
+        return delay * (0.75 + 0.5 * os.urandom(1)[0] / 255.0)
+
+    # --- challenge verification -------------------------------------------------
+
+    async def verify_endpoint(self, subscriber: Subscriber) -> tuple[bool, str]:
+        """Send a fresh single-use challenge; require 2xx + constant-time echo.
+        Results cache per (principal, URL) for a bounded period."""
+        cache_key = f"{subscriber.principal or 'cred'}|{subscriber.callback_url}"
+        if self.store is not None and self.store.get_verification(cache_key, self._clock()):
+            return True, "cached"
+        challenge = secrets.token_hex(16)
+        payload = {"type": "verification", "challenge": challenge}
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        outcome, status, echoed = await self._post(
+            subscriber, body, f"evt_{secrets.token_hex(8)}")
+        if outcome != "delivered" or status is None or not (200 <= status < 300):
+            return False, f"challenge_failed(status={status})"
+        if not echoed:
+            return False, "challenge_not_echoed"
+        if not hmac.compare_digest(str(echoed), challenge):
+            return False, "challenge_mismatch"
+        if self.store is not None:
+            self.store.set_verification(cache_key, self._clock() + self.verification_ttl)
+            subscriber.verified = True
+            subscriber.verified_until = self._clock() + self.verification_ttl
+        return True, "verified"
+
+    # --- delivery ----------------------------------------------------------------
+
+    async def deliver(self, subscriber: Subscriber, envelope: dict[str, Any]) -> tuple[str, Optional[int]]:
+        """One delivery attempt outcome: delivered | retry | drop."""
+        if not subscriber.callback_url or not validate_secret(subscriber.secret or ""):
+            return "drop", None
+        if not self._quota_ok(subscriber.id):
+            return "retry", None
+        if subscriber.delivery == "webhook":
+            cache_key = f"{subscriber.principal or 'cred'}|{subscriber.callback_url}"
+            verified = (self.store is not None and self.store.get_verification(cache_key, self._clock())) \
+                or subscriber.verified
+            if not verified:
+                ok, _reason = await self.verify_endpoint(subscriber)
+                if not ok:
+                    return "drop", None
+        # Sign exactly the serialized bytes sent: the envelope itself.
+        body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+        outcome, status, _echoed = await self._post(subscriber, body, str(envelope["eventId"]))
+        if outcome == "delivered" and status is not None and 200 <= status < 300:
+            return "delivered", status
+        if outcome == "delivered" and status is not None and status >= 500:
+            return "retry", status
+        if outcome == "delivered" and status == 429:
+            return "retry", status
+        if outcome == "delivered":
+            return "drop", status  # 4xx other than 429: permanent for this event
+        return "retry", None      # transport/destination error: retryable
+
+    async def _post(self, subscriber: Subscriber, body: bytes,
+                    webhook_id: str) -> tuple[str, Optional[int], Any]:
+        """POST signed bytes. Returns (outcome, status, echoed_challenge)."""
+        timestamp = str(int(self._clock()))
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "hermes-kanban-mcp-events/1",
+            "webhook-id": webhook_id,
+            "webhook-timestamp": timestamp,
+            "webhook-signature": sign(subscriber.secret or "", webhook_id, timestamp, body),
+        }
+        try:
+            validate_callback_url(subscriber.callback_url or "")
+            response = await self._client.post(subscriber.callback_url or "", content=body,
+                                               headers=headers)
+        except WebhookDestinationError:
+            return "error", None, None
+        except httpx.HTTPError:
+            return "error", None, None
+        echoed: Any = None
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                echoed = parsed.get("challenge")
+        except Exception:
+            echoed = response.text if response.text else None
+        return "delivered", response.status_code, echoed
