@@ -29,6 +29,8 @@ from pydantic import Field
 
 from hermes_kanban_mcp import __version__
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
+from hermes_kanban_mcp.events.filters import SubscriptionScope, scope_boards
+from hermes_kanban_mcp.events.hub import EventHub
 
 # Mirrors hermes_cli.kanban_workflow.DEFAULT_WORKFLOW column keys + ARCHIVED.
 TaskStatus = Literal["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"]
@@ -58,7 +60,8 @@ TOOL_NAMES = CORE_TOOLS
 _ADMIN = "Hermes administration, not agent work: use the dashboard (or the hermes CLI)"
 EXCLUDED_ROUTES: dict[tuple[str, str], str] = {
     ("WEBSOCKET", "/events"): "live event stream; MCP tools are request/response "
-                              "(kanban_show returns a task's events)",
+                              "(kanban_show returns a task's events); consumed internally by "
+                              "the optional event tailer (HERMES_KANBAN_EVENTS)",
     ("POST", "/boards"): _ADMIN,
     ("PATCH", "/boards/{slug}"): _ADMIN,
     ("DELETE", "/boards/{slug}"): _ADMIN + "; can hard-delete a whole board",
@@ -135,9 +138,13 @@ def build_server(
     llm_timeout: float = DEFAULT_LLM_TIMEOUT,
     enabled: Optional[Iterable[str]] = None,
     disabled: Optional[Iterable[str]] = None,
+    events: Optional[EventHub] = None,
 ) -> MCPServer:
     """Build the server. ``enabled`` / ``disabled`` take tool names, fnmatch globs, or the presets
-    ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``."""
+    ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``.
+    ``events`` wires the optional event subsystem (design ``docs/events-subsystem-design.md``):
+    two read-only poll tools and an ``events_cursor`` on create responses. When omitted
+    (the default) the tool surface is byte-identical to v0.2.0."""
     mcp = MCPServer("hermes-kanban", instructions=INSTRUCTIONS, version=__version__)
     reg = _Registry()
 
@@ -272,6 +279,11 @@ def build_server(
         out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"), "task": task}
         if data.get("warning"):
             out["warning"] = data["warning"]
+        if events is not None:
+            # Race-safe subscribe (design §5.4): the board tail cursor at creation
+            # time, so a later events/subscribe or poll with since=<this> replays
+            # `created` and everything after it.
+            out["events_cursor"] = events.store.board_cursor(board or client.default_board or "")
         return out
 
     @tool(("POST", "/tasks/{task_id}/comments"))
@@ -354,6 +366,11 @@ def build_server(
         out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"), "task": task}
         if data.get("warning"):
             out["warning"] = data["warning"]
+        if events is not None:
+            # Race-safe subscribe (design §5.4): the board tail cursor at creation
+            # time, so a later events/subscribe or poll with since=<this> replays
+            # `created` and everything after it.
+            out["events_cursor"] = events.store.board_cursor(board or client.default_board or "")
         return out
 
     @tool(("PATCH", "/tasks/{task_id}"), idempotent=True)
@@ -846,6 +863,72 @@ def build_server(
         return await api("GET", "/orchestration", scoped=False)
 
     # ===================================================================================
+
+    # ===================================================================================
+    # Event subsystem (optional: only registered when an EventHub is wired in)
+    # ===================================================================================
+
+    def _events_board(board: Optional[str]) -> str:
+        configured = tuple(events.boards)
+        chosen = board or (configured[0] if len(configured) == 1 else client.default_board)
+        if not chosen or chosen not in configured:
+            raise ToolError(f"board {chosen!r} is not among this server's configured event boards "
+                            f"({', '.join(configured) or 'none'})")
+        return chosen
+
+    if events is not None:
+        @tool(("WEBSOCKET", "/events"), read_only=True, idempotent=True)
+        async def kanban_events_list(
+            board: BoardArg = None,
+            task_id: Annotated[Optional[str], Field(description="Only report events for this task.")] = None,
+            event_types: Annotated[Optional[list[str]], Field(
+                description="Glob patterns of event names to scope the report (e.g. kanban.task.review_*).")] = None,
+            categories: Annotated[Optional[list[str]], Field(
+                description="Scope to these categories: lifecycle, attention, state, info, run.")] = None,
+        ) -> dict[str, Any]:
+            """Catalog of normalized Kanban event types plus the feed's state: configured board,
+            current tail cursor, redacted subscriptions and delivery stats. Read-only; safe to
+            call any time the subsystem is enabled."""
+            resolved = _events_board(board)
+            scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
+                                                 "categories": categories})
+            from hermes_kanban_mcp.events.catalog import KIND_CATALOG
+
+            subscriptions = [{
+                "id": s.id, "delivery": s.delivery, "boards": sorted(s.scope.boards),
+                "task_id": s.scope.task_id, "event_types": sorted(s.scope.event_types),
+                "categories": sorted(s.scope.categories), "expires_at": s.expires_at,
+                "revoked": s.revoked, "last_cursor": s.last_cursor,
+            } for s in events.store.list()]
+            return {"ok": True, "board": resolved, "boards": [resolved],
+                    "cursor": events.store.board_cursor(resolved),
+                    "event_types": sorted({r.event_type for r in KIND_CATALOG.values()}),
+                    "categories": sorted({r.category for r in KIND_CATALOG.values()}),
+                    "subscriptions": subscriptions, "stats": events.store.stats()}
+
+        @tool(("WEBSOCKET", "/events"), read_only=True, idempotent=True)
+        async def kanban_events_poll(
+            board: BoardArg = None,
+            since: Annotated[Optional[int], Field(
+                description="Return only events with a row id greater than this cursor "
+                            "(from a previous poll's next_cursor, or a create response's events_cursor).")] = None,
+            limit: Annotated[int, Field(ge=1, le=200, description="Maximum envelopes to return.")] = 50,
+            task_id: Annotated[Optional[str], Field(description="Only events for this task.")] = None,
+            event_types: Annotated[Optional[list[str]], Field(
+                description="Glob patterns of event names (e.g. kanban.task.completed).")] = None,
+            categories: Annotated[Optional[list[str]], Field(
+                description="Scope to these categories: lifecycle, attention, state, info, run.")] = None,
+        ) -> dict[str, Any]:
+            """Poll normalized Kanban lifecycle events (cursor-based, at-least-once). The
+            universal fallback for clients without native MCP events: same envelopes as
+            webhook delivery, dedup on ``eventId``, advance with ``next_cursor``; space
+            polls >= 1s (``nextPollMs``). ``truncated: true`` means your cursor fell
+            outside the retained window."""
+            resolved = _events_board(board)
+            scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
+                                                 "categories": categories})
+            result = events.store.poll(resolved, since, scope, limit)
+            return {"ok": True, "board": resolved, **result}
 
     selected = select_tools(reg.specs, enabled, disabled)
     for name in list(reg.specs):
