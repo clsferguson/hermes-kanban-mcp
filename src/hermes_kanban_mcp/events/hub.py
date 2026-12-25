@@ -1,0 +1,195 @@
+"""EventHub: normalizes tail batches, persists envelopes, routes delivery (design §4).
+
+One hub per running server; it owns one :class:`EventTail` per enabled board
+and the delivery fan-out to webhook subscribers (via the injected
+:class:`WebhookSender`) and poll clients (the bounded board log in the store).
+The server never acts on its own emitted events: no auto-claim, no tool
+invocation — events are notifications (design §6.4).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Awaitable, Callable, Optional, Sequence
+
+from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
+from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
+from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.events.tailer import EventTail
+
+
+class EventHub:
+    def __init__(
+        self,
+        store: SubscriberStore,
+        *,
+        boards: Sequence[str],
+        base_url: str,
+        token: Optional[str] = None,
+        sender: Optional[Any] = None,
+        ws_factory: Optional[Callable[[str], Any]] = None,
+        latest_event_fetcher: Optional[Callable[[], Awaitable[int] | int]] = None,
+        default_ttl: float = 3600.0,
+        refresh_window: float = 300.0,
+        drain_interval: float = 1.0,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ):
+        self.store = store
+        self.boards = tuple(boards)
+        self.base_url = base_url
+        self.token = token
+        self.sender = sender
+        self.ws_factory = ws_factory
+        self.latest_event_fetcher = latest_event_fetcher
+        self.default_ttl = default_ttl
+        self.refresh_window = refresh_window
+        self.drain_interval = drain_interval
+        self._sleep = sleep
+        self._tails: dict[str, EventTail] = {}
+        self._tasks: list[asyncio.Task] = []
+        self._stop = asyncio.Event()
+        self.counters: dict[str, int] = {}
+
+    # --- configuration ------------------------------------------------------
+
+    @property
+    def default_scope(self) -> SubscriptionScope:
+        return SubscriptionScope(boards=self.boards)
+
+    def _bump(self, name: str, amount: int = 1) -> None:
+        self.counters[name] = self.counters.get(name, 0) + amount
+
+    # --- ingestion ----------------------------------------------------------
+
+    def feed_rows(self, board: str, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Normalize raw ``task_events`` rows into envelopes, persist them to
+        the board poll log and fan out to matching webhook subscribers."""
+        envelopes: list[dict[str, Any]] = []
+        for row in rows:
+            envelope = make_envelope(board, row)
+            if envelope is None:
+                self._bump("suppressed")
+                continue
+            self.store.record_board_event(board, envelope)
+            self._bump("normalized")
+            self._route(envelope)
+            envelopes.append(envelope)
+        return envelopes
+
+    def emit_resync(self, board: str, previous_cursor: Any) -> dict[str, Any]:
+        envelope = make_resync_envelope(board, previous_cursor, "ids restarted")
+        self.store.record_board_event(board, envelope)
+        self._route(envelope)
+        self._bump("resynced")
+        return envelope
+
+    def _route(self, envelope: dict[str, Any]) -> None:
+        for subscriber in self.store.list(delivery="webhook"):
+            if subscriber.revoked or subscriber.expired():
+                continue
+            if matches(subscriber.scope, envelope):
+                self.store.enqueue(subscriber.id, envelope)
+                self._bump("enqueued")
+
+    # --- webhook draining ---------------------------------------------------
+
+    async def drain(self) -> None:
+        """One drain pass: deliver every pending outbox item whose subscriber
+        still passes the delivery-time checks (scope, credential, TTL)."""
+        if self.sender is None:
+            return
+        import time as _time
+
+        now = _time.time()
+        self.store.expire_sweep(now)
+        for subscriber in self.store.list(delivery="webhook"):
+            if subscriber.revoked or subscriber.expired(now):
+                continue
+            for item in self.store.pending(subscriber.id, now):
+                outcome, status = await self.sender.deliver(subscriber, item["envelope"])
+                event_id = item["event_id"]
+                if outcome == "delivered":
+                    self.store.mark_delivered(subscriber.id, event_id, status)
+                    self.store.audit(subscriber.id, event_id, "delivered", status,
+                                     item["attempts"] + 1)
+                    subscriber.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
+                    self._bump("delivered")
+                elif outcome == "retry":
+                    delay = self.sender.retry_delay(item["attempts"] + 1)
+                    self.store.schedule_retry(subscriber.id, event_id, delay, status)
+                    self.store.audit(subscriber.id, event_id, "retry", status, item["attempts"] + 1)
+                    self._bump("retried")
+                else:
+                    self.store.drop(subscriber.id, event_id, status)
+                    self._bump("dropped")
+
+    async def _drain_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.drain()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.drain_interval)
+            except asyncio.TimeoutError:
+                pass
+
+    # --- tails ---------------------------------------------------------------
+
+    def _tail_for(self, board: str) -> EventTail:
+        tail = EventTail(
+            base_url=self.base_url,
+            board=board,
+            since=self.store.board_cursor(board) or None,
+            token=self.token,
+            on_batch=lambda events, cursor: self._on_batch(board, events),
+            on_reset=lambda prev: self._on_reset(board, prev),
+            latest_event_fetcher=self.latest_event_fetcher,
+            ws_factory=self.ws_factory,
+            sleep=self._sleep,
+        )
+        self._tails[board] = tail
+        return tail
+
+    def _on_batch(self, board: str, events: list[dict[str, Any]]) -> None:
+        self.feed_rows(board, events)
+        self._bump("batches")
+
+    async def _on_reset(self, board: str, previous_cursor: Any) -> None:
+        self.emit_resync(board, previous_cursor)
+
+    async def start(self) -> None:
+        self._stop.clear()
+        for board in self.boards:
+            tail = self._tail_for(board)
+            self._tasks.append(asyncio.create_task(self._run_tail(tail, board)))
+        self._tasks.append(asyncio.create_task(self._drain_loop()))
+
+    async def _run_tail(self, tail: EventTail, board: str) -> None:
+        from hermes_kanban_mcp.events.tailer import BoardGone
+
+        while not self._stop.is_set():
+            try:
+                await tail.run(self._stop)
+            except BoardGone:
+                return  # archived slug: stop, do not resurrect
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            # Restart at the (possibly re-baselined) persisted tail.
+            tail.since = self.store.board_cursor(board) or None
+            if self._stop.is_set():
+                return
+            await self._sleep(min(30.0, tail.backoff_base * (2 ** tail.attempts)))
+
+    async def stop(self) -> None:
+        self._stop.set()
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._tasks.clear()

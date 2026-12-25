@@ -9,6 +9,7 @@ log/error/audit path via :func:`redact_text`.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -32,16 +33,15 @@ MAX_SECRET_BYTES = 64
 def generate_secret() -> str:
     """Standard Webhooks style ``whsec_`` secret: base64 of 32 random bytes
     (32 decoded bytes, within the 24-64 byte contract)."""
-    return SECRET_PREFIX + secrets.token_urlsafe(32).replace("+", "").replace("/", "")[:43]
+    return SECRET_PREFIX + base64.b64encode(secrets.token_bytes(32)).decode("ascii")
 
 
 def validate_secret(secret: str) -> bool:
     if not secret.startswith(SECRET_PREFIX):
         return False
+    body = secret[len(SECRET_PREFIX):]
     try:
-        import base64
-
-        raw = base64.b64decode(secret[len(SECRET_PREFIX):] + "==", validate=False)
+        raw = base64.b64decode(body + "=" * (-len(body) % 4), validate=True)
     except Exception:
         return False
     return MIN_SECRET_BYTES <= len(raw) <= MAX_SECRET_BYTES
@@ -303,10 +303,8 @@ class SubscriberStore:
                 if not item["dropped"] and item["next_try"] <= now]
 
     def mark_delivered(self, sid: str, event_id: str, status: Optional[int]) -> None:
-        for item in self._outbox.get(sid, []):
-            if item["event_id"] == event_id:
-                item["next_try"] = 0.0
-                item["last_status"] = status
+        queue = self._outbox.get(sid, [])
+        self._outbox[sid] = [item for item in queue if item["event_id"] != event_id]
         self.save()
 
     def schedule_retry(self, sid: str, event_id: str, delay: float, status: Optional[int]) -> None:
