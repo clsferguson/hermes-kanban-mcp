@@ -10,7 +10,7 @@ from mcp import Client
 
 from hermes_kanban_mcp.client import HermesClient
 from hermes_kanban_mcp.server import (DISCOVER_MAX_RESULTS, META_TOOL_NAMES, TOOL_CATEGORIES,
-                                      _bulk_policy_violations, build_server)
+                                      _meta_bulk_violations, build_server)
 from tests.conftest import call
 from tests.fake_hermes import FakeHermes
 
@@ -44,7 +44,7 @@ async def test_meta_surface_is_exactly_the_two_meta_tools(hermes):
 async def test_typed_mode_default_is_unchanged(hermes):
     async with _client(hermes) as client:
         names = {t.name for t in (await client.list_tools()).tools}
-        assert len(names) == 47
+        assert len(names) == len(TOOL_CATEGORIES)
         assert not names & set(META_TOOL_NAMES)
 
 
@@ -63,7 +63,7 @@ async def test_categories_cover_the_whole_catalogue(hermes):
     assert set(TOOL_CATEGORIES) == set(all_specs)
     assert set(TOOL_CATEGORIES.values()) == {"core", "create-edit", "status", "dependencies",
                                              "workers-runs", "board-reads", "llm", "attachments",
-                                             "notifications"}
+                                             "notifications", "guides"}
 
 
 # --- kanban_discover ---------------------------------------------------------
@@ -72,8 +72,8 @@ async def test_discover_empty_query_lists_category_index(hermes):
     async with _client(hermes, meta_tools=True) as client:
         err, out = await call(client, "kanban_discover")
         assert not err and out["ok"] and out["mode"] == "categories"
-        assert out["total"] == 47
-        assert sum(c["count"] for c in out["categories"].values()) == 47
+        assert out["total"] == len(TOOL_CATEGORIES)
+        assert sum(c["count"] for c in out["categories"].values()) == len(TOOL_CATEGORIES)
         assert "tools" not in out  # index only; schemas come with a search
 
 
@@ -108,7 +108,7 @@ async def test_discover_results_are_bounded(hermes):
     async with _client(hermes, meta_tools=True) as client:
         _, out = await call(client, "kanban_discover", {"query": "kanban"})
         assert out["count"] == DISCOVER_MAX_RESULTS == 20
-        assert out["total_matching"] == 47 and out["truncated"] is True
+        assert out["total_matching"] == len(TOOL_CATEGORIES) and out["truncated"] is True
 
 
 async def test_discover_never_shows_disabled_tools(hermes):
@@ -128,7 +128,7 @@ async def test_call_unknown_tool_suggests_close_matches(hermes):
         _, out = await call(client, "kanban_call", {"tool": "kanban_lst"})
         assert out["ok"] is False and out["error_type"] == "unknown_tool"
         assert "kanban_list" in out["close_matches"]
-        assert out["known_tool_count"] == 47
+        assert out["known_tool_count"] == len(TOOL_CATEGORIES)
 
 
 async def test_call_cannot_recurse_into_the_meta_tools(hermes):
@@ -218,15 +218,15 @@ async def test_bulk_bypass_cannot_reach_disabled_verbs(hermes):
 
 def test_bulk_policy_violations_unit():
     selected = {"kanban_list", "kanban_move"}
-    assert _bulk_policy_violations({"status": "done"}, selected) == [
+    assert _meta_bulk_violations({"status": "done"}, selected) == [
         {"feature": "status=done", "disabled_tool": "kanban_complete"}]
-    assert _bulk_policy_violations({"ids": ["x"], "status": "ready"}, selected) == []
+    assert _meta_bulk_violations({"ids": ["x"], "status": "ready"}, selected) == []
     # False/None features are off, so they cannot bypass anything.
-    assert _bulk_policy_violations({"ids": ["x"], "archive": False, "reclaim_first": False},
-                                   selected) == []
-    assert _bulk_policy_violations({"ids": ["x"], "archive": True},
-                                   selected) == [{"feature": "archive",
-                                                  "disabled_tool": "kanban_archive"}]
+    assert _meta_bulk_violations({"ids": ["x"], "archive": False, "reclaim_first": False},
+                                 selected) == []
+    assert _meta_bulk_violations({"ids": ["x"], "archive": True},
+                                 selected) == [{"feature": "archive",
+                                                "disabled_tool": "kanban_archive"}]
 
 
 async def test_denied_meta_tool_is_removed_and_globs_validate(hermes):

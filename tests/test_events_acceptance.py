@@ -31,7 +31,7 @@ def test_main_disabled_by_default(monkeypatch, capsys):
     monkeypatch.setattr(srv.MCPServer, "run", lambda self, *a, **k: None)
     srv.main([])
     err = capsys.readouterr().err
-    assert "47 tools enabled" in err
+    assert f"{len(srv.TOOL_CATEGORIES)} tools enabled" in err
     assert "events: on" not in err
 
 
@@ -44,7 +44,7 @@ def test_main_enabled(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(srv.MCPServer, "run", lambda self, *a, **k: None)
     srv.main([])
     err = capsys.readouterr().err
-    assert "49 tools enabled" in err
+    assert f"{len(srv.TOOL_CATEGORIES) + 2} tools enabled" in err
     assert "events: on for boards default" in err
 
 

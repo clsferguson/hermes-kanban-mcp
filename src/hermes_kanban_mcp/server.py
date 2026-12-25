@@ -112,6 +112,9 @@ _BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
     "reasoning_effort": ("kanban_edit",),
     "clear_model_override": ("kanban_edit",),
     "clear_reasoning_effort": ("kanban_edit",),
+    "result": ("kanban_complete",),
+    "summary": ("kanban_complete",),
+    "metadata": ("kanban_complete",),
 }
 
 
@@ -188,7 +191,7 @@ INSTRUCTIONS = (
     "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
     "domain; the same guides are MCP resources under kanban://guides/*."
 )
-# Discovery mode (HERMES_KANBAN_META_TOOLS=true): the 47 catalogued tools collapse to two meta tools.
+# Discovery mode (HERMES_KANBAN_META_TOOLS=true): the catalogued tools collapse to two meta tools.
 META_INSTRUCTIONS = (
     "Tools for a Hermes Agent Kanban board, in discovery mode. Some catalogued tools may be disabled "
     "by the operator.\n"
@@ -235,37 +238,28 @@ TOOL_CATEGORIES: dict[str, str] = {
     "kanban_upload_attachment": "attachments", "kanban_delete_attachment": "attachments",
     "kanban_home_channels": "notifications", "kanban_home_subscribe": "notifications",
     "kanban_home_unsubscribe": "notifications",
+    "kanban_guide_list": "guides", "kanban_guide_get": "guides",
 }
 
-# Meta-dispatch bulk policy: the per-verb tool each kanban_bulk_update feature stands in for, so a
-# disabled verb cannot be reached through the bulk bypass. Typed mode keeps the documented upstream
-# bypass; only kanban_call enforces this.
-_BULK_STATUS_TOOLS = {"done": "kanban_complete", "review": "kanban_request_review",
-                      "blocked": "kanban_block", "scheduled": "kanban_schedule",
-                      "triage": "kanban_move", "todo": "kanban_move", "ready": "kanban_move"}
-_BULK_FIELD_TOOLS = {"archive": "kanban_archive", "assignee": "kanban_assign",
-                     "reclaim_first": "kanban_reclaim", "priority": "kanban_edit",
-                     "model_override": "kanban_edit", "provider_override": "kanban_edit",
-                     "clear_model_override": "kanban_edit", "reasoning_effort": "kanban_edit",
-                     "clear_reasoning_effort": "kanban_edit", "result": "kanban_complete",
-                     "summary": "kanban_complete", "metadata": "kanban_complete"}
+def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
+    """Bulk features whose per-verb tools are all outside ``selected`` (meta dispatch only).
 
-
-def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
-    """Bulk features whose per-verb tool is not in ``selected`` (meta dispatch only)."""
-    selected = set(selected)
+    Uses the same union table as strict mode; reported as ``{"feature", "disabled_tool"}`` dicts
+    whose ``disabled_tool`` is the first allowed per-verb tool for the feature. Typed mode keeps
+    the documented upstream bypass; only kanban_call enforces this."""
+    chosen = set(selected)
     violations: list[dict[str, Any]] = []
     status = payload.get("status")
     if status:
-        verb = _BULK_STATUS_TOOLS.get(status)
-        if verb and verb not in selected:
-            violations.append({"feature": f"status={status}", "disabled_tool": verb})
-    for key, verb in _BULK_FIELD_TOOLS.items():
-        value = payload.get(key)
+        allowed = _BULK_STATUS_TOOLS.get(str(status), ())
+        if allowed and not any(t in chosen for t in allowed):
+            violations.append({"feature": f"status={status}", "disabled_tool": allowed[0]})
+    for field, allowed in _BULK_FIELD_TOOLS.items():
+        value = payload.get(field)
         if value is None or value is False:
             continue
-        if verb not in selected:
-            violations.append({"feature": key, "disabled_tool": verb})
+        if not any(t in chosen for t in allowed):
+            violations.append({"feature": field, "disabled_tool": allowed[0]})
     return violations
 
 
@@ -1288,7 +1282,7 @@ def build_server(
                 return _meta_error(f"Arguments failed validation for '{name}'.",
                                    error_type="validation_error", tool=name, issues=issues)
             if name == "kanban_bulk_update":
-                violations = _bulk_policy_violations(validated, typed_selected)
+                violations = _meta_bulk_violations(validated, typed_selected)
                 if violations:
                     return _meta_error("Bulk update would bypass disabled per-verb tools.",
                                        error_type="bulk_policy", tool=name, violations=violations)

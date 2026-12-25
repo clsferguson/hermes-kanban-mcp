@@ -45,7 +45,7 @@ toggles. Only enable it for agents you'd also trust with `kanban_complete` and `
 
 ## Discovery mode (optional)
 
-`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 47-tool surface to two meta
+`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 49-tool typed surface to two meta
 tools, for clients that struggle with a large tool list:
 
 - `kanban_discover(query, category)` — searches the tool catalog: names, descriptions, input
@@ -310,9 +310,9 @@ gateway. Design and evidence: `docs/events-subsystem-design.md`; honest per-clie
 matrix: `src/hermes_kanban_mcp/events/manifest.json`.
 
 **Disabled mode is the default and stays that way:** no WebSocket sockets, no outbound requests,
-no state writes, no new runtime dependencies, and the tool surface is byte-identical to the
-47-tool v0.2.0 set. `HERMES_KANBAN_TOOLS` / `HERMES_KANBAN_EXCLUDE_TOOLS` govern the two event
-tools exactly like the rest.
+no state writes, no new runtime dependencies, and the tool surface is byte-identical to the base
+set (the 47-tool v0.2.0 set plus the two bundled guide tools). `HERMES_KANBAN_TOOLS` /
+`HERMES_KANBAN_EXCLUDE_TOOLS` govern the two event tools exactly like the rest.
 
 ### Enabling
 
