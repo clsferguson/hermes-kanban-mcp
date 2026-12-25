@@ -39,6 +39,7 @@ class HermesClient:
         # Keep any path prefix the operator mounted Hermes under (e.g. behind a reverse proxy).
         self.base_url = base_url.rstrip("/")
         self.default_board = default_board or None
+        self.token = token or None
         headers = {"Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"

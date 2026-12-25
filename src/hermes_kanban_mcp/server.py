@@ -19,6 +19,7 @@ import base64
 import fnmatch
 import os
 import sys
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Iterable, Literal, Optional
 
@@ -131,6 +132,29 @@ INSTRUCTIONS = (
 )
 
 
+def _event_extensions(events: Optional[EventHub],
+                      credentials: Optional[dict[str, str]]) -> list:
+    """The ChatGPT-compatible ``events/*`` extension, only when the hub is wired."""
+    if events is None:
+        return []
+    from hermes_kanban_mcp.events.extension import KanbanEventsExtension
+
+    return [KanbanEventsExtension(events, credentials=credentials)]
+
+
+def _events_lifespan(events: EventHub):
+    """Start the tails + drain loop with the server; stop them on shutdown."""
+    @asynccontextmanager
+    async def _lifespan(server):
+        await events.start()
+        try:
+            yield None
+        finally:
+            await events.stop()
+
+    return _lifespan
+
+
 def build_server(
     client: HermesClient,
     *,
@@ -139,13 +163,16 @@ def build_server(
     enabled: Optional[Iterable[str]] = None,
     disabled: Optional[Iterable[str]] = None,
     events: Optional[EventHub] = None,
+    events_credentials: Optional[dict[str, str]] = None,
 ) -> MCPServer:
     """Build the server. ``enabled`` / ``disabled`` take tool names, fnmatch globs, or the presets
     ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``.
     ``events`` wires the optional event subsystem (design ``docs/events-subsystem-design.md``):
     two read-only poll tools and an ``events_cursor`` on create responses. When omitted
     (the default) the tool surface is byte-identical to v0.2.0."""
-    mcp = MCPServer("hermes-kanban", instructions=INSTRUCTIONS, version=__version__)
+    mcp = MCPServer("hermes-kanban", instructions=INSTRUCTIONS, version=__version__,
+                    extensions=_event_extensions(events, events_credentials),
+                    lifespan=_events_lifespan(events) if events is not None else None)
     reg = _Registry()
 
     def tool(*routes: tuple[str, str], read_only: bool = False, destructive: bool = False,
@@ -1041,13 +1068,34 @@ def main(argv: Optional[list[str]] = None) -> None:
     # The token is env-only so it never shows up in a process listing.
     client = HermesClient(args.hermes_url, token=env.get("HERMES_TOKEN") or None,
                           default_board=args.board, timeout=args.timeout)
+    # Optional event subsystem: disabled by default; enabled mode opens the
+    # dashboard /events tails, persists state under the state dir and wires
+    # the events/* extension plus the two poll tools.
+    from hermes_kanban_mcp.events.config import EventsConfig
+
+    config = EventsConfig.from_env(env, default_board=args.board)
+    events = None
+    if config.enabled:
+        from hermes_kanban_mcp.events.hub import EventHub
+        from hermes_kanban_mcp.events.store import SubscriberStore
+        from hermes_kanban_mcp.events.webhook import WebhookSender
+
+        store = SubscriberStore(os.path.join(config.state_dir, "events-store.json"))
+        events = EventHub(store, boards=config.boards, base_url=args.hermes_url,
+                          token=client.token, sender=WebhookSender(store=store),
+                          default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
+                          drain_interval=config.drain_interval)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
-                              enabled=_split(args.tools), disabled=_split(args.exclude_tools))
+                              enabled=_split(args.tools), disabled=_split(args.exclude_tools),
+                              events=events, events_credentials=config.recipient_credentials)
     except ValueError as exc:
         p.error(str(exc))
     print(f"hermes-kanban-mcp {__version__}: {len(server.kanban_tool_specs)} tools enabled",  # type: ignore[attr-defined]
           file=sys.stderr)
+    if events is not None:
+        print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}",
+              file=sys.stderr)
     if args.transport == "stdio":
         server.run("stdio")
     else:
