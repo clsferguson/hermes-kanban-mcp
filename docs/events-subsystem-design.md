@@ -491,3 +491,46 @@ record. Forwarded headers alone are data, never identity; no principal is
 manufactured and Cloudflare is unchanged by this fix. Anonymous registration
 stays rejected end-to-end (verified on the wire in CI and in
 `tests/test_events_wire.py`).
+
+### 11.5 Optional MCP-level bearer auth (implemented; design input t_e6f25521 #233)
+
+The selected route is the proven NPM origin-injection pattern plus an app-side
+static verifier: a reverse proxy overwrites `Authorization` with the app bearer
+only for tunnel-peer requests carrying the Cloudflare Access JWT assertion, and
+the application verifies that bearer itself. ChatGPT custom headers are neither
+required nor proven.
+
+- App side (`src/hermes_kanban_mcp/auth.py`): optional
+  `HERMES_KANBAN_MCP_ACCESS_TOKEN` (>=32 chars, fail-fast on a short value).
+  `StaticTokenVerifier` implements the SDK `TokenVerifier` protocol
+  (`secrets.compare_digest`) and yields
+  `AccessToken(client_id="bearer:kanban-mcp", scopes=[])`; `build_server` passes
+  `token_verifier` + `AuthSettings(issuer_url=resource_server_url=<public URL>,
+  validate_token_resource=False)` so the SDK's `RequireAuthMiddleware` gates
+  every MCP route (structured `401`, `WWW-Authenticate` with resource metadata).
+  Unset → no verifier, byte-identical trusted-LAN behavior, credential route
+  unchanged. The public URL defaults to the bind `http://<host>:<port>`;
+  `HERMES_KANBAN_MCP_PUBLIC_URL` overrides it.
+- Principal binding: `authenticated_principal` yields the stable
+  credential-bound principal; the extension binds subscribe/refresh/unsubscribe
+  owners with zero extension changes and no additive `credential` parameter.
+- Ownership hardening: legacy unsubscribe by `subscription_id` re-proves
+  ownership (owning credential or verified principal; anonymous → `-32015`,
+  mismatch → `-32024`); cross-principal refresh stays a new deterministic
+  identity, so no principal can refresh or revoke another's subscription.
+- Diagnostics: `events/list` `view: "diagnostics"` returns redacted
+  per-subscription categories (owner kind, lifecycle state, delivery health,
+  challenge verification, store counters) with no URLs, secrets or auth values.
+- Trust model: only app-side bearer verification grants a principal. The Access
+  JWT is not parsed; no caller-supplied identity header is trusted. Cloudflare
+  Access gates the edge; the bearer gate is the app principal (established
+  separately, per the P30 directive). Per-user identity (JWT validation) is
+  deferred and explicitly out of scope.
+- LAN compatibility: auth enabled → LAN clients must send the bearer explicitly
+  (non-tunnel peers are never injected; fail closed); auth disabled → nothing
+  changes.
+- Negative matrix (`tests/test_mcp_auth.py`): missing/wrong bearer `401` on
+  initialize; valid bearer `200` + events surface; principal != `credential:*`;
+  ownership isolation; legacy fail-closed; auth-disabled regression
+  byte-identical; token never in stderr. Proxy-side injection probes belong to
+  the staging card (t_3124cffc), not this change.

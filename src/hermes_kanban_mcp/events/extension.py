@@ -92,7 +92,9 @@ class WebhookDelivery(BaseModel):
 class EventsListParams(RequestParams):
     cursor: Optional[str] = Field(default=None, description="Pagination cursor (single page).")
     view: Optional[str] = Field(default=None,
-                                description='"state" returns the legacy aggregate view.')
+                                description='"state" returns the legacy aggregate view; '
+                                            '"diagnostics" returns redacted subscription '
+                                            'diagnostic categories.')
 
 
 class EventsSubscribeParams(RequestParams):
@@ -199,6 +201,8 @@ class KanbanEventsExtension(Extension):
     async def _list(self, ctx: Any, params: EventsListParams) -> dict[str, Any]:
         if params.view == "state":
             return self._legacy_state()
+        if params.view == "diagnostics":
+            return self._diagnostics()
         return {"events": event_definitions(), "resultType": "complete"}
 
     def _legacy_state(self) -> dict[str, Any]:
@@ -224,6 +228,39 @@ class KanbanEventsExtension(Extension):
             "boards": list(self.hub.boards),
             "cursor": self.hub.store.board_cursor(self.hub.boards[0]) if self.hub.boards else 0,
         }
+
+    def _diagnostics(self) -> dict[str, Any]:
+        """Redacted RPC-level subscription diagnostic categories: per-subscription
+        owner kind, lifecycle state, delivery-health and challenge-verification
+        categories plus store counters. Callback URLs, signing secrets and auth
+        values are intentionally absent (secret redaction matches the state view)."""
+        subscriptions = []
+        for s in self.hub.store.list():
+            principal = s.principal or ""
+            if principal.startswith("credential:"):
+                kind = "credential"
+            elif principal:
+                kind = "bearer"
+            else:
+                kind = "anonymous"
+            subscriptions.append({
+                "subscriptionId": s.id,
+                "principalKind": kind,
+                "delivery": s.delivery,
+                "state": ("revoked" if s.revoked else
+                          "expired" if s.expired() else
+                          "refresh_due" if s.needs_refresh() else "active"),
+                "boards": sorted(s.scope.boards),
+                "taskId": s.scope.task_id,
+                "eventTypes": sorted(s.scope.event_types),
+                "categories": sorted(s.scope.categories),
+                "challengeVerified": s.verified,
+                "verificationCachedUntil": _iso(s.verified_until),
+                "deliveryStatus": self.hub.store.delivery_status(s.id),
+            })
+        return {"subscriptions": subscriptions,
+                "counters": self.hub.store.stats(),
+                "resultType": "complete"}
 
     async def _subscribe(self, ctx: Any, params: EventsSubscribeParams) -> dict[str, Any]:
         if params.delivery is not None:
@@ -358,15 +395,16 @@ class KanbanEventsExtension(Extension):
         if record is None:
             raise self._fail("subscription_not_found",
                              f"no subscription {params.subscription_id!r}")
-        if params.credential is not None and (record.principal or "").startswith("credential:"):
-            matched = False
-            for token in self.credentials.values():
-                if _secrets.compare_digest(params.credential, token):
-                    matched = True
-                    break
-            if not matched:
-                raise self._fail("credential_mismatch",
-                                 "credential does not match this subscription")
+        # Ownership fail-closed: a bare subscription_id is not an identity. The
+        # record's owner (verified principal or credential:<name>) must be
+        # re-proved here; another principal's credential cannot stop it.
+        principal, reason = self._resolve_principal(ctx, params.credential)
+        if principal is None:
+            raise self._fail(reason,
+                             "legacy unsubscribe needs the owning credential or verified principal")
+        if record.principal != principal:
+            raise MCPError(FORBIDDEN_ERROR, "subscription belongs to another principal",
+                           data={"reason": "unauthorized"})
         self.hub.store.revoke(record.id)
         return {"ok": True, "subscriptionId": record.id}
 

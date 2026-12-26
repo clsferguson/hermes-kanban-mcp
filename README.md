@@ -255,6 +255,8 @@ not support resources ignore them. Guides are documentation only; no board state
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
 | `MCP_PORT`          | `--port`        | `8000`        | Port for the HTTP transports. The MCP endpoint path is `/mcp`. |
+| `HERMES_KANBAN_MCP_ACCESS_TOKEN` | (env only) | none | Optional NPM-style bearer gate for the HTTP transports (>=32 chars; a short value fails fast at startup). When set, every MCP request must carry `Authorization: Bearer <token>`; unset keeps the anonymous trusted-LAN default. |
+| `HERMES_KANBAN_MCP_PUBLIC_URL` | (env only) | `http://<host>:<port>` | Public endpoint URL for the protected-resource metadata when the access token is set, e.g. `https://<your-host>`. |
 
 ### Hermes-side requirements
 
@@ -337,14 +339,35 @@ the feature itself stays disabled by default. The dashboard WS gate accepts `?to
 ### Fail-closed identity (the critical rule)
 
 Trusted-LAN deployments expose these tools anonymously, so webhook registration (card material
-leaving the server) requires either (a) a verified authenticated principal from the deployment's
-MCP OAuth, or (b) an operator-configured `name:token` recipient credential presented at
-`events/subscribe` (constant-time matched, bound to the subscriber record). Anonymous + neither
-is rejected with a categorized `-32015`-class error. Forwarded headers and caller-id arguments
-are data, never identity. Poll subscriptions may remain anonymous (they reveal nothing the
-caller cannot already read via tools). Per-user (principal-bound) ChatGPT registration would
-additionally require MCP-level auth on the endpoint so a verified principal exists; see
-`docs/events-subsystem-design.md` §11.4 for the deployment identity assessment.
+leaving the server) requires either (a) a verified authenticated principal — from the optional
+MCP-level bearer auth below, or the deployment's MCP OAuth where present — or (b) an
+operator-configured `name:token` recipient credential presented at `events/subscribe`
+(constant-time matched, bound to the subscriber record). Anonymous + neither is rejected with
+a categorized `-32015`-class error. Forwarded headers and caller-id arguments are data, never
+identity. Poll subscriptions may remain anonymous (they reveal nothing the caller cannot
+already read via tools). See `docs/events-subsystem-design.md` §11.4/§11.5 for the deployment
+identity assessment and the implemented auth route.
+
+### Optional MCP-level bearer auth (NPM pattern)
+
+`HERMES_KANBAN_MCP_ACCESS_TOKEN` (>=32 chars; a short value fails fast at startup) turns on a
+bearer gate for the HTTP transports: every MCP request — `initialize` included — must carry
+`Authorization: Bearer <token>`, matched in constant time; missing or wrong tokens get a
+structured `401`. The validated credential maps to one stable server-configured principal
+(`bearer:kanban-mcp`), which the events extension binds as the subscribe/refresh/unsubscribe
+owner with no additive `credential` parameter. Unset, the server stays byte-identical to the
+anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route is unchanged.
+
+- The token is never logged (startup banner, errors and audit redact it); no forwarded-header
+  identity is trusted; malformed configuration fails at startup.
+- LAN compatibility: with auth enabled, LAN clients that need the endpoint must send the
+  bearer header explicitly (a proxy injects it only for tunnel peers carrying the Access JWT
+  assertion — a staging concern, `docs/events-subsystem-design.md` §11.5); with auth disabled
+  nothing changes.
+- Ownership is fail-closed on both routes: cross-principal refresh creates a new identity,
+  and unsubscribe (documented and legacy) requires the owning principal or credential.
+- `HERMES_KANBAN_MCP_PUBLIC_URL` (optional) sets the public endpoint URL used for the
+  protected-resource metadata; it defaults to `http://<host>:<port>` of the bind address.
 
 ### Delivery modes
 
@@ -364,6 +387,11 @@ additionally require MCP-level auth on the endpoint so a verified principal exis
   backoff + jitter, per-subscriber and global quotas, TTL expiry and unsubscribe revocation.
   The pre-contract generic shapes stay on an explicit compatibility route (subscribe by
   `callback_url`, unsubscribe by `subscription_id`, `events/list` with `view: "state"`).
+  Legacy unsubscribe by `subscription_id` is ownership-checked (the owning credential or
+  verified principal must be presented; anonymous and cross-principal attempts fail closed),
+  and `events/list` with `view: "diagnostics"` returns redacted subscription diagnostic
+  categories (owner kind, lifecycle state, delivery health, counters — no URLs, secrets or
+  auth values).
 - **Poll (universal fallback):** `kanban_events_poll` for tool-only clients (Claude
   connectors, Qwen Code, generic MCP clients), with the same envelopes and cursor semantics.
 - Bridges for Claude Code channels, Codex app-server and OpenCode are separate opt-in

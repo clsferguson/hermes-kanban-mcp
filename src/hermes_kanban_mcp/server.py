@@ -33,6 +33,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, ValidationError
 
 from hermes_kanban_mcp import __version__
+from hermes_kanban_mcp.auth import McpAuthConfig
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
 from hermes_kanban_mcp.events.filters import SubscriptionScope, scope_boards
 from hermes_kanban_mcp.events.hub import EventHub
@@ -297,6 +298,7 @@ def build_server(
     meta_tools: bool = False,
     events: Optional[EventHub] = None,
     events_credentials: Optional[dict[str, str]] = None,
+    mcp_auth: Optional[McpAuthConfig] = None,
 ) -> MCPServer:
     """Build the server. ``enabled`` / ``disabled`` take tool names, fnmatch globs, or the presets
     ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``.
@@ -307,12 +309,22 @@ def build_server(
     same selection policy applies. Typed mode is the compatibility default.
     ``events`` wires the optional event subsystem (design ``docs/events-subsystem-design.md``):
     two read-only poll tools and an ``events_cursor`` on create responses. When omitted
-    (the default) the tool surface is byte-identical to v0.2.0."""
+    (the default) the tool surface is byte-identical to v0.2.0.
+    ``mcp_auth`` enables the optional NPM-style bearer gate on the HTTP transports
+    (``HERMES_KANBAN_MCP_ACCESS_TOKEN``); when omitted or disabled the server keeps the
+    byte-identical anonymous trusted-LAN default and the credential route."""
+    auth_kwargs: dict[str, Any] = {}
+    if mcp_auth is not None and mcp_auth.enabled:
+        from hermes_kanban_mcp.auth import StaticTokenVerifier, auth_settings_for
+
+        auth_kwargs["token_verifier"] = StaticTokenVerifier(mcp_auth.token)
+        auth_kwargs["auth"] = auth_settings_for(mcp_auth.public_url)
     mcp = MCPServer("hermes-kanban",
                     instructions=META_INSTRUCTIONS if meta_tools else INSTRUCTIONS,
                     version=__version__,
                     extensions=_event_extensions(events, events_credentials),
-                    lifespan=_events_lifespan(events) if events is not None else None)
+                    lifespan=_events_lifespan(events) if events is not None else None,
+                    **auth_kwargs)
     if events is not None:
         # Documented ChatGPT discovery: advertise capabilities.events on the
         # initialize / server/discover handshake results (SDK ServerCapabilities
@@ -1449,6 +1461,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     # The token is env-only so it never shows up in a process listing.
     client = HermesClient(args.hermes_url, token=env.get("HERMES_TOKEN") or None,
                           default_board=args.board, timeout=args.timeout)
+    # Optional NPM-style bearer gate for the HTTP transports: unset keeps the
+    # anonymous trusted-LAN default byte-identical; a short token fails fast.
+    try:
+        mcp_auth = McpAuthConfig.from_env(env, default_public_url=f"http://{args.host}:{args.port}")
+    except ValueError as exc:
+        p.error(str(exc))
     # Optional event subsystem: disabled by default; enabled mode opens the
     # dashboard /events tails, persists state under the state dir and wires
     # the events/* extension plus the two poll tools.
@@ -1471,7 +1489,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),
                               bulk_strict=args.bulk_strict,
                               meta_tools=args.meta_tools,
-                              events=events, events_credentials=config.recipient_credentials)
+                              events=events, events_credentials=config.recipient_credentials,
+                              mcp_auth=mcp_auth)
     except ValueError as exc:
         p.error(str(exc))
     if getattr(server, "kanban_meta_mode", False):  # type: ignore[attr-defined]
@@ -1484,6 +1503,13 @@ def main(argv: Optional[list[str]] = None) -> None:
     if events is not None:
         print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}",
               file=sys.stderr)
+    if mcp_auth.enabled:
+        if args.transport == "stdio":
+            print("mcp auth: token set; stdio transport is unauthenticated "
+                  "(events credential route applies)", file=sys.stderr)
+        else:
+            print(f"mcp auth: on for {args.transport} - bearer required on every MCP request",
+                  file=sys.stderr)
     if args.transport == "stdio":
         server.run("stdio")
     else:

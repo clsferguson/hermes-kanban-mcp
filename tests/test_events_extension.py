@@ -171,7 +171,8 @@ async def test_list_redacts_secrets_and_unsubscribe_stops_delivery(hub):
                                "payload": None, "created_at": 1}])
     assert hub.store.pending(sub["subscriptionId"])
 
-    unsub = await _call(ext, "events/unsubscribe", subscription_id=sub["subscriptionId"])
+    unsub = await _call(ext, "events/unsubscribe", subscription_id=sub["subscriptionId"],
+                        credential=OPS_CRED)
     assert unsub["ok"] is True
     # Unsubscribe stops delivery immediately: pending items are reclaimed and
     # later events are not enqueued.
