@@ -63,7 +63,11 @@ rejected by `kanban_call`. Only an explicit deny removes a meta tool itself.
 One tightening applies in discovery mode: `kanban_call` enforces the bulk policy, so a
 `kanban_bulk_update` whose verbs map to disabled tools (e.g. `status=done` while
 `kanban_complete` is off) is refused with a `bulk_policy` error — the bulk path cannot bypass
-per-verb toggles. Typed `kanban_bulk_update` keeps its documented bypass.
+per-verb toggles. The check is state-sensitive and fails closed: the bulk endpoint carries no
+per-id status guard, so a target status requires ALL the per-verb tools the core dispatch can
+invoke for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled);
+`result`/`summary`/`metadata` are required only of the verb that consumes them for the
+payload's status. Typed `kanban_bulk_update` keeps its documented bypass.
 
 Meta annotations are conservative: `kanban_discover` is read-only and idempotent (catalog
 lookup only); `kanban_call` is non-read-only and potentially destructive, because it can run
@@ -105,7 +109,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_move` | `PATCH /tasks/{task_id}` | write | Move an open task between triage, todo and ready (e.g. |
 | `kanban_reopen` | `PATCH /tasks/{task_id}` | **destructive** | Reopen finished (done or archived) work. |
 | `kanban_archive` | `PATCH /tasks/{task_id}` | **destructive** | Archive a task (hidden from the board, kept in history). |
-| `kanban_bulk_update` | `POST /tasks/bulk` | **destructive** | Apply one change to many tasks; returns a per-id ok/error list (not atomic — a failed id does not abort its siblings). With `HERMES_KANBAN_BULK_STRICT`, operations whose per-verb tool is disabled are rejected instead of bypassing it. |
+| `kanban_bulk_update` | `POST /tasks/bulk` | **destructive** | Apply one change to many tasks; returns a per-id ok/error list (not atomic — a failed id does not abort its siblings). With `HERMES_KANBAN_BULK_STRICT`, operations whose per-verb tools are disabled are rejected instead of bypassing it (state-sensitive fail-closed union). |
 
 #### Dependencies
 
@@ -214,12 +218,21 @@ A small race remains: the status could change between the read and the PATCH.
 
 `kanban_bulk_update` bypasses these guards by design (it can complete, reopen, reclaim or
 archive many tasks at once). Set `HERMES_KANBAN_BULK_STRICT=true` (or `--bulk-strict`) to make
-it reject any operation whose per-verb tool is disabled — the per-verb guards then apply to
-bulk too. Default off preserves the documented bypass.
+it reject any operation whose per-verb tools are disabled — the per-verb guards then apply to
+bulk too. The check is state-sensitive and fails closed: the bulk endpoint carries no per-id
+status guard, so a target status requires ALL the per-verb tools the core dispatch can invoke
+for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled), and
+`result`/`summary`/`metadata` are required only of the verb that consumes them for the
+payload's status (`done` → complete, `review` → request_review). Default off preserves the
+documented bypass.
 
 `kanban_create` always files into Triage and has no assignee argument, so you can enable it
 without allowing dispatch. `kanban_create_task` has every option; an assigned, ungated task
-lands in `ready` and can be picked up by a worker immediately.
+lands in `ready` and can be picked up by a worker immediately. Its four newer options
+(`completion_contract`, `initial_status`, `max_retries`, `branch_name`) are refused before
+creation unless the Hermes OpenAPI probe positively establishes that this core's
+`CreateTaskBody` accepts them — never create-then-detect, which would let the dispatcher race
+a silently dropped field.
 
 ## Workflow guides (bundled skills)
 
@@ -250,7 +263,7 @@ not support resources ignore them. Guides are documentation only; no board state
 | `HERMES_LLM_TIMEOUT` | `--llm-timeout` | `180`        | Timeout for the auxiliary-LLM tools (specify, decompose, estimate). |
 | `HERMES_KANBAN_TOOLS` | `--tools`     | all tools     | Allowlist: names, globs, `@core`, `@readonly`, `@all`. |
 | `HERMES_KANBAN_EXCLUDE_TOOLS` | `--exclude-tools` | none | Denylist, same syntax. |
-| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tool is disabled. |
+| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tools are disabled (state-sensitive fail-closed union). |
 | `HERMES_KANBAN_META_TOOLS` | `--meta-tools` / `--no-meta-tools` | off | Discovery mode: expose `kanban_discover` + `kanban_call` only (see above). |
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
