@@ -296,25 +296,27 @@ TOOL_CATEGORIES: dict[str, str] = {
     "kanban_guide_list": "guides", "kanban_guide_get": "guides",
 }
 
-def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
-    """Bulk features whose per-verb tools are all outside ``selected`` (meta dispatch only).
+# Meta-dispatch bulk policy: the per-verb tools each kanban_bulk_update feature stands in
+# for, resolved state-sensitively against the real Hermes bulk dispatch (plugin_api.py
+# _STATUS_HANDLERS/_drag_to/_set_status_direct/_bulk_apply_one), so a disabled verb cannot
+# be reached through the bulk bypass. Typed mode keeps the documented upstream bypass; only
+# kanban_call enforces this. Shares the state-sensitive table, _BULK_HANDOFF_VERBS and
+# _bulk_policy_gaps with the strict bulk policy above — one policy, two report formats.
 
-    Uses the same union table as strict mode; reported as ``{"feature", "disabled_tool"}`` dicts
-    whose ``disabled_tool`` is the first allowed per-verb tool for the feature. Typed mode keeps
-    the documented upstream bypass; only kanban_call enforces this."""
+def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
+    """Bulk features whose per-verb tools are not all in ``selected`` (meta dispatch only).
+
+    Reported as ``{"feature", "disabled_tool"}`` dicts whose ``disabled_tool`` is the first
+    missing per-verb tool for the feature; unknown statuses fail closed.
+    """
     chosen = set(selected)
     violations: list[dict[str, Any]] = []
-    status = payload.get("status")
-    if status:
-        allowed = _BULK_STATUS_TOOLS.get(str(status), ())
-        if allowed and not any(t in chosen for t in allowed):
-            violations.append({"feature": f"status={status}", "disabled_tool": allowed[0]})
-    for field, allowed in _BULK_FIELD_TOOLS.items():
-        value = payload.get(field)
-        if value is None or value is False:
-            continue
-        if not any(t in chosen for t in allowed):
-            violations.append({"feature": field, "disabled_tool": allowed[0]})
+    for gap in _bulk_policy_gaps(payload):
+        required = gap["required"]
+        missing = [t for t in required if t not in chosen] if required else ["(no per-verb mapping)"]
+        if missing:
+            violations.append({"feature": gap["feature"], "disabled_tool": missing[0]})
+    return violations
     return violations
 
 
