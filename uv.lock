@@ -264,6 +264,7 @@ events = [
 dev = [
     { name = "anyio" },
     { name = "pytest" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -278,6 +279,7 @@ provides-extras = ["events"]
 dev = [
     { name = "anyio", specifier = ">=4" },
     { name = "pytest", specifier = ">=8" },
+    { name = "websockets", specifier = ">=12" },
 ]
 
 [[package]]
