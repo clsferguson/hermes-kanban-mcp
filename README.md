@@ -63,7 +63,11 @@ rejected by `kanban_call`. Only an explicit deny removes a meta tool itself.
 One tightening applies in discovery mode: `kanban_call` enforces the bulk policy, so a
 `kanban_bulk_update` whose verbs map to disabled tools (e.g. `status=done` while
 `kanban_complete` is off) is refused with a `bulk_policy` error — the bulk path cannot bypass
-per-verb toggles. Typed `kanban_bulk_update` keeps its documented bypass.
+per-verb toggles. The check is state-sensitive and fails closed: the bulk endpoint carries no
+per-id status guard, so a target status requires ALL the per-verb tools the core dispatch can
+invoke for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled);
+`result`/`summary`/`metadata` are required only of the verb that consumes them for the
+payload's status. Typed `kanban_bulk_update` keeps its documented bypass.
 
 Meta annotations are conservative: `kanban_discover` is read-only and idempotent (catalog
 lookup only); `kanban_call` is non-read-only and potentially destructive, because it can run

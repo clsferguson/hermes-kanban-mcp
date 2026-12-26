@@ -180,35 +180,88 @@ TOOL_CATEGORIES: dict[str, str] = {
     "kanban_home_unsubscribe": "notifications",
 }
 
-# Meta-dispatch bulk policy: the per-verb tool each kanban_bulk_update feature stands in for, so a
-# disabled verb cannot be reached through the bulk bypass. Typed mode keeps the documented upstream
-# bypass; only kanban_call enforces this.
-_BULK_STATUS_TOOLS = {"done": "kanban_complete", "review": "kanban_request_review",
-                      "blocked": "kanban_block", "scheduled": "kanban_schedule",
-                      "triage": "kanban_move", "todo": "kanban_move", "ready": "kanban_move"}
-_BULK_FIELD_TOOLS = {"archive": "kanban_archive", "assignee": "kanban_assign",
-                     "reclaim_first": "kanban_reclaim", "priority": "kanban_edit",
-                     "model_override": "kanban_edit", "provider_override": "kanban_edit",
-                     "clear_model_override": "kanban_edit", "reasoning_effort": "kanban_edit",
-                     "clear_reasoning_effort": "kanban_edit", "result": "kanban_complete",
-                     "summary": "kanban_complete", "metadata": "kanban_complete"}
+# Meta-dispatch bulk policy: the per-verb tools each kanban_bulk_update feature stands in
+# for, resolved state-sensitively against the real Hermes bulk dispatch (plugin_api.py
+# _STATUS_HANDLERS/_drag_to/_set_status_direct/_bulk_apply_one), so a disabled verb cannot
+# be reached through the bulk bypass. Typed mode keeps the documented upstream bypass; only
+# kanban_call enforces this.
+#
+# Each target status maps to EVERY per-verb tool the bulk endpoint can invoke for it,
+# depending on each task's current status at apply time:
+#   ready:  blocked/scheduled -> unblock, review -> reopen_review, done/archived -> reopen,
+#           running -> reclaim (the direct write ends the run), else move
+#   todo:   review -> reopen_review, done/archived -> reopen, running -> reclaim, else move
+#   triage: done/archived -> reopen, running -> reclaim, else move (the core never queries
+#           the current status for triage, but the direct write still duplicates those verbs)
+# BulkTaskBody carries no per-id expected-status guard, so the check fails closed: ALL
+# candidate verbs of the target status must be enabled (a pre-read would race the
+# dispatcher). result/summary/metadata resolve against the payload's own status (done ->
+# complete, review -> request_review; any other status the core ignores them). reclaim_first
+# is the task-scoped kanban_reclaim (core reassign_task -> reclaim_task + assign_task),
+# consumed only when assignee is set. Archive precedence is mirrored (the core skips the
+# status verb when archive is set); unknown statuses fail closed.
+_BULK_STATUS_TOOLS: dict[str, tuple[str, ...]] = {
+    "done": ("kanban_complete",),
+    "review": ("kanban_request_review",),
+    "blocked": ("kanban_block",),
+    "scheduled": ("kanban_schedule",),
+    "triage": ("kanban_move", "kanban_reopen", "kanban_reclaim"),
+    "todo": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim"),
+    "ready": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim",
+              "kanban_unblock"),
+}
+_BULK_HANDOFF_VERBS = {"done": "kanban_complete", "review": "kanban_request_review"}
+_BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
+    "archive": ("kanban_archive",),
+    "assignee": ("kanban_assign",),
+    "reclaim_first": ("kanban_reclaim",),
+    "priority": ("kanban_edit",),
+    "model_override": ("kanban_edit",),
+    "provider_override": ("kanban_edit",),
+    "reasoning_effort": ("kanban_edit",),
+    "clear_model_override": ("kanban_edit",),
+    "clear_reasoning_effort": ("kanban_edit",),
+}
+
+
+def _bulk_policy_gaps(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """State-sensitive verb requirements implied by a bulk payload.
+
+    Each gap is ``{"feature", "required": tuple[str, ...]}``; an empty ``required`` marks an
+    unmapped (unknown) status, which callers report as a fail-closed violation. Shared by the
+    strict and meta formatters so both enforce one policy.
+    """
+    gaps: list[dict[str, Any]] = []
+    status = payload.get("status")
+    archive = bool(payload.get("archive"))
+    if status is not None and not archive:  # core precedence: archive skips the status verb
+        gaps.append({"feature": f"status={status}",
+                     "required": _BULK_STATUS_TOOLS.get(str(status), ())})
+    for field, required in _BULK_FIELD_TOOLS.items():
+        value = payload.get(field)
+        if value is None or value is False:
+            continue
+        if field == "reclaim_first" and payload.get("assignee") is None:
+            continue  # core consumes reclaim_first only inside the assignee branch
+        gaps.append({"feature": field, "required": required})
+    for field in ("result", "summary", "metadata"):
+        if payload.get(field) is None or archive:
+            continue  # the core ignores handoff fields without a done/review status
+        consumer = _BULK_HANDOFF_VERBS.get(str(status) if status is not None else "")
+        if consumer is not None:
+            gaps.append({"feature": field, "required": (consumer,)})
+    return gaps
 
 
 def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
-    """Bulk features whose per-verb tool is not in ``selected`` (meta dispatch only)."""
-    selected = set(selected)
+    """Bulk features whose per-verb tools are not all in ``selected`` (meta dispatch only)."""
+    chosen = set(selected)
     violations: list[dict[str, Any]] = []
-    status = payload.get("status")
-    if status:
-        verb = _BULK_STATUS_TOOLS.get(status)
-        if verb and verb not in selected:
-            violations.append({"feature": f"status={status}", "disabled_tool": verb})
-    for key, verb in _BULK_FIELD_TOOLS.items():
-        value = payload.get(key)
-        if value is None or value is False:
-            continue
-        if verb not in selected:
-            violations.append({"feature": key, "disabled_tool": verb})
+    for gap in _bulk_policy_gaps(payload):
+        required = gap["required"]
+        missing = [t for t in required if t not in chosen] if required else ["(no per-verb mapping)"]
+        if missing:
+            violations.append({"feature": gap["feature"], "disabled_tool": missing[0]})
     return violations
 
 

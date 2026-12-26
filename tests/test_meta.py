@@ -210,6 +210,8 @@ async def test_bulk_bypass_cannot_reach_disabled_verbs(hermes):
         _, out = await call(client, "kanban_call",
                             {"tool": "kanban_bulk_update", "args": {"ids": ["a"], "archive": True}})
         assert out["violations"] == [{"feature": "archive", "disabled_tool": "kanban_archive"}]
+        # Refused calls mutate nothing: the policy check precedes dispatch.
+        assert not hermes.calls("POST", "/tasks/bulk")
         # An allowed bulk still goes through.
         _, out = await call(client, "kanban_call",
                             {"tool": "kanban_bulk_update", "args": {"ids": ["a"], "status": "todo"}})
@@ -220,13 +222,45 @@ def test_bulk_policy_violations_unit():
     selected = {"kanban_list", "kanban_move"}
     assert _bulk_policy_violations({"status": "done"}, selected) == [
         {"feature": "status=done", "disabled_tool": "kanban_complete"}]
-    assert _bulk_policy_violations({"ids": ["x"], "status": "ready"}, selected) == []
+    # ready fails closed: every candidate verb (move/reopen/reopen_review/reclaim/unblock)
+    # must be enabled, because BulkTaskBody has no per-id status guard to authorize
+    # narrowly without racing the dispatcher.
+    assert _bulk_policy_violations({"ids": ["x"], "status": "ready"}, selected) == [
+        {"feature": "status=ready", "disabled_tool": "kanban_reopen"}]
+    all_ready = {"kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim",
+                 "kanban_unblock"}
+    assert _bulk_policy_violations({"ids": ["x"], "status": "ready"}, all_ready) == []
     # False/None features are off, so they cannot bypass anything.
     assert _bulk_policy_violations({"ids": ["x"], "archive": False, "reclaim_first": False},
                                    selected) == []
     assert _bulk_policy_violations({"ids": ["x"], "archive": True},
                                    selected) == [{"feature": "archive",
                                                   "disabled_tool": "kanban_archive"}]
+
+
+def test_bulk_policy_handoff_and_reclaim_first_resolution():
+    # result/summary/metadata are consumed only by the done/review handlers: a legitimate
+    # review needs request_review, not complete; any other status the core ignores them.
+    assert _bulk_policy_violations({"status": "review", "summary": "s"},
+                                   {"kanban_request_review"}) == []
+    assert _bulk_policy_violations({"status": "done", "summary": "s"},
+                                   {"kanban_request_review"}) == [
+        {"feature": "status=done", "disabled_tool": "kanban_complete"},
+        {"feature": "summary", "disabled_tool": "kanban_complete"}]
+    assert _bulk_policy_violations({"summary": "s"}, set()) == []
+    # reclaim_first is the task-scoped kanban_reclaim (core reassign_task -> reclaim_task +
+    # assign_task), consumed only when assignee is set.
+    assert _bulk_policy_violations({"assignee": "d", "reclaim_first": True},
+                                   {"kanban_assign", "kanban_reclaim"}) == []
+    assert _bulk_policy_violations({"assignee": "d", "reclaim_first": True},
+                                   {"kanban_assign"}) == [
+        {"feature": "reclaim_first", "disabled_tool": "kanban_reclaim"}]
+    assert _bulk_policy_violations({"reclaim_first": True}, set()) == []
+    # archive precedence: the core skips the status verb; unknown statuses fail closed.
+    assert _bulk_policy_violations({"archive": True, "status": "done"},
+                                   {"kanban_archive"}) == []
+    assert _bulk_policy_violations({"status": "running"}, {"kanban_move"}) == [
+        {"feature": "status=running", "disabled_tool": "(no per-verb mapping)"}]
 
 
 async def test_denied_meta_tool_is_removed_and_globs_validate(hermes):
