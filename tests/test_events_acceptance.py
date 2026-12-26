@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import json
+
+import httpx
 import pytest
 
 from hermes_kanban_mcp.events.bridge import RecordingBridge
@@ -68,10 +72,10 @@ async def test_fresh_challenge_each_verification(tmp_path):
                            resolver=_resolver("52.94.236.24"))
     sub = store.upsert(principal=None, delivery="webhook", callback_url="https://a.test/h",
                        secret=generate_secret())
-    ok1, _ = await sender.verify_endpoint(sub)
+    ok1, _, _ = await sender.verify_endpoint(sub)
     key = f"cred|{sub.callback_url}"
     store._verification_cache[key] = 0.0  # expire the cached verification
-    ok2, _ = await sender.verify_endpoint(sub)
+    ok2, _, _ = await sender.verify_endpoint(sub)
     assert ok1 and ok2
     assert len(challenges) == 2 and challenges[0] != challenges[1]
     await sender.aclose()
@@ -187,11 +191,14 @@ async def test_rotation_honored_at_delivery(tmp_path):
         body = _json.loads(request.content)
         if body.get("type") == "verification":
             return _resp(200, {"challenge": body["challenge"]})
-        current = store.list(delivery="webhook")[0].secret
+        current = store.list(delivery="webhook")[0]
+        # Rotation window: deliveries may carry dual (space-separated) signatures;
+        # the current secret must verify for at least one of them.
+        sigs = request.headers["webhook-signature"].split(" ")
         seen.append((request.headers["webhook-id"],
-                     verify_signature(current, request.headers["webhook-id"],
-                                      request.headers["webhook-timestamp"], request.content,
-                                      request.headers["webhook-signature"])))
+                     any(verify_signature(current.secret, request.headers["webhook-id"],
+                                          request.headers["webhook-timestamp"], request.content,
+                                          s) for s in sigs)))
         return _resp(200)
 
     from tests.test_events_webhook import _resolver
@@ -243,3 +250,60 @@ async def test_bridge_contract_failures_are_isolated(tmp_path):
     assert ("good", "bridge_pushed") in outcomes
     assert ("bad", "bridge_rejected") in outcomes
     assert ("boom", "bridge_rejected") in outcomes
+
+# --- documented ChatGPT lifecycle: subscribe -> challenge -> deliver -> unsubscribe ---
+
+@pytest.mark.anyio
+async def test_documented_lifecycle_end_to_end(tmp_path):
+    """Positive path through the documented wire contract with a controlled
+    mock callback transport: pre-acceptance challenge, filtered signed
+    delivery, idempotent unsubscribe that stops delivery."""
+    from hermes_kanban_mcp.events.extension import KanbanEventsExtension
+    from tests.test_events_webhook import _resolver
+
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    hub = _hub(store)
+    requests: list = []
+
+    def handler(request):
+        requests.append(request)
+        body = json.loads(request.content)
+        if body.get("type") == "verification":
+            return httpx.Response(200, json={"challenge": body["challenge"]})
+        return httpx.Response(200, json={"ok": True})
+
+    sender = WebhookSender(store=store, inner_transport=httpx.MockTransport(handler),
+                           resolver=_resolver("52.94.236.24"))
+    hub.sender = sender
+    ext = KanbanEventsExtension(hub, credentials={"ops": "tok123"}, sender=sender)
+    bindings = {m.method: m for m in ext.methods()}
+    secret = "whsec_" + base64.b64encode(b"01234567890123456789012345678901").decode()
+    result = await bindings["events/subscribe"].handler(None, bindings["events/subscribe"].params_type(
+        name="kanban.task.completed", arguments={"task_id": "t_0001"},
+        delivery={"mode": "webhook", "url": "https://a.test/hook", "secret": secret},
+        credential="tok123"))
+    # Challenge verified before acceptance: unique msg_verification id + correlation header.
+    verify = requests[0]
+    assert verify.headers["webhook-id"].startswith("msg_verification_")
+    assert verify.headers["X-MCP-Subscription-Id"] == result["id"]
+    # Only the matching event is delivered; the non-matching one is filtered server-side.
+    hub.feed_rows("default", [_row(1, "completed", task_id="t_0001"),
+                              _row(2, "completed", task_id="t_other")])
+    await hub.drain()
+    deliveries = requests[1:]
+    assert len(deliveries) == 1
+    body = json.loads(deliveries[0].content)
+    assert body["name"] == "kanban.task.completed"
+    assert body["data"]["task_id"] == "t_0001"
+    assert verify_signature(secret, deliveries[0].headers["webhook-id"],
+                            deliveries[0].headers["webhook-timestamp"],
+                            deliveries[0].content, deliveries[0].headers["webhook-signature"])
+    # Documented unsubscribe: empty result; delivery stops immediately.
+    stopped = await bindings["events/unsubscribe"].handler(None, bindings["events/unsubscribe"].params_type(
+        name="kanban.task.completed", arguments={"task_id": "t_0001"},
+        delivery={"mode": "webhook", "url": "https://a.test/hook"}, credential="tok123"))
+    assert stopped == {}
+    hub.feed_rows("default", [_row(3, "completed", task_id="t_0001")])
+    await hub.drain()
+    assert len(requests) == 2  # nothing further delivered
+    await sender.aclose()

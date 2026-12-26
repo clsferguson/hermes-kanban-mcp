@@ -211,3 +211,32 @@ def test_hub_resync_notice(hub):
     hub.emit_resync("default", 900)
     pending = hub.store.pending(sub.id)
     assert pending and pending[0]["envelope"]["name"] == "kanban.board.resynced"
+
+@pytest.mark.anyio
+async def test_real_websockets_tail_against_local_fake_dashboard():
+    """EventTail with the real websockets library against a local fake
+    dashboard WS server (no injected factory): batch ingestion end to end."""
+    websockets = pytest.importorskip("websockets")
+    batch = {"events": [{"id": 7, "kind": "completed", "task_id": "t_real", "run_id": None,
+                         "payload": None, "created_at": 1_700_000_007}], "cursor": 7}
+
+    async def handler(ws):
+        await ws.send(json.dumps(batch))
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    seen: list = []
+    tail = EventTail(base_url=f"http://127.0.0.1:{port}", board="default", since=0,
+                     on_batch=lambda events, cursor: seen.append((events, cursor)),
+                     backoff_base=0.05)
+    stop = asyncio.Event()
+    run = asyncio.create_task(tail.run(stop))
+    for _ in range(200):
+        if seen:
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(run, timeout=3)
+    server.close()
+    await asyncio.wait_for(server.wait_closed(), timeout=3)
+    assert seen and seen[0][0][0]["id"] == 7 and seen[0][1] == 7

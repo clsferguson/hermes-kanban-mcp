@@ -1,69 +1,146 @@
-"""ChatGPT-compatible ``events/*`` MCP extension (design §4.5, §6.1).
+"""ChatGPT-documented ``events/*`` wire contract (OpenAI MCP Events + ext-events beta).
 
-Implements the beta SEP-3415 extension surface this server actually supports:
-``events/list``, ``events/subscribe`` and ``events/unsubscribe`` over the
-Streamable HTTP wire, advertised under ``ServerCapabilities.extensions`` in
-both the legacy ``initialize`` and the 2026-07-28 ``server/discover``
-capability shapes (the SDK populates both from the same registry). Delivery
-subset advertised: ``["webhook"]`` — the ChatGPT-compatible catalog. Poll is
-the universal fallback via the ``kanban_events_poll`` tool, never advertised
-as a native mode here.
+Capability advertisement (both honest, both only when the hub is wired):
+- ``capabilities.events`` (empty settings) injected into the ``initialize`` and
+  ``server/discover`` results by :class:`EventsCapabilityMiddleware` — the
+  documented ChatGPT discovery entry point (the SDK's ``ServerCapabilities``
+  model has no ``events`` field, so the injection happens on the serialized
+  result inside the middleware chain, after the per-version surface sieve).
+- ``capabilities.extensions["io.modelcontextprotocol/events"]`` via the SDK
+  Extension registry (SEP-2133/3415 settings manifest).
 
-Fail-closed identity (§6.1): webhook registration requires either a verified
-SDK principal (``authenticated_principal``) or an operator-configured
-recipient credential presented at subscribe time. Forwarded headers and
-caller-id arguments are data, never identity.
+Wire methods (documented contract):
+- ``events/list`` -> ``{"events": [definitions], "resultType": "complete"}``:
+  one definition per stable event name with ``delivery``/``inputSchema``/
+  ``payloadSchema``; filters applied server-side before delivery.
+- ``events/subscribe`` -> params ``{name, arguments, delivery: {mode, url,
+  secret}, ttlMs?, cursor?}`` -> ``{id, refreshBefore, cursor, truncated,
+  resultType}``. Deterministic subscription id from (principal, url, name,
+  arguments); idempotent creation/refresh; fresh single-use challenge
+  verification before acceptance; ``ttlMs`` omitted -> server default, explicit
+  null -> no expiry, positive -> requested grant; replacement secrets rotate
+  through a bounded dual-signature window.
+- ``events/unsubscribe`` -> params ``{name, arguments, delivery: {mode, url}}``
+  -> ``{}``; idempotent and authorized against the connected account.
+
+Fail-closed identity (design §6.1) is unchanged: webhook registration requires
+a verified SDK principal or an operator-configured recipient credential
+presented at subscribe time. Forwarded headers and caller-id arguments are
+data, never identity. Anonymous registration is denied, never fabricated.
+
+The pre-contract generic shapes stay on an explicit legacy route so existing
+poll/bridge consumers keep working: subscribe by ``callback_url``
+(server-generated secret), unsubscribe by ``subscription_id``, and
+``events/list`` with ``view: "state"`` (subscriptions/eventTypes/boards/cursor
+aggregate). The universal poll fallback is the ``kanban_events_poll`` tool and
+is never advertised as a native mode here.
+
+Error codes: ``-32015`` CallbackEndpointError per the OpenAI docs (categorized
+``data.reason``); ``-32023``..-32026 NotFound/Forbidden/ResourceExhausted/
+Unsupported per the ext-events beta schema. (The beta schema numbers
+CallbackEndpointError ``-32027``; the published OpenAI contract wins for
+ChatGPT compatibility — recorded in ``docs/events-subsystem-design.md``.)
 """
 
 from __future__ import annotations
 
+import secrets as _secrets
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from mcp.server.extension import Extension, MethodBinding
 from mcp.server.mcpserver import authenticated_principal
 from mcp.shared.exceptions import MCPError
 from mcp_types import RequestParams
-from pydantic import Field
+from pydantic import BaseModel, Field
 
+from hermes_kanban_mcp.events.catalog import (
+    EVENT_INPUT_SCHEMA,
+    event_definitions,
+    known_event_names,
+)
 from hermes_kanban_mcp.events.filters import SubscriptionScope
 from hermes_kanban_mcp.events.store import generate_secret, validate_secret
-from hermes_kanban_mcp.events.webhook import validate_callback_url, WebhookDestinationError
+from hermes_kanban_mcp.events.webhook import WebhookDestinationError, validate_callback_url
 
-#: ChatGPT's documented error class for callback endpoint failures.
+#: OpenAI docs: JSON-RPC error class for callback endpoint failures.
 CALLBACK_ENDPOINT_ERROR = -32015
+#: ext-events beta error classes.
+NOT_FOUND_ERROR = -32023
+FORBIDDEN_ERROR = -32024
+RESOURCE_EXHAUSTED_ERROR = -32025
+UNSUPPORTED_ERROR = -32026
+INVALID_PARAMS = -32602
+
+
+def _iso(epoch: Optional[float]) -> Optional[str]:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class WebhookDelivery(BaseModel):
+    """Documented ``delivery`` object: mode + HTTPS callback + signing secret."""
+
+    mode: str = Field(description='Delivery mode; only "webhook" is supported.')
+    url: str = Field(description="HTTPS callback URL the events are delivered to.")
+    secret: Optional[str] = Field(default=None,
+                                  description="Standard Webhooks signing secret: whsec_ + base64 of "
+                                              "24-64 random bytes.")
 
 
 class EventsListParams(RequestParams):
-    pass
+    cursor: Optional[str] = Field(default=None, description="Pagination cursor (single page).")
+    view: Optional[str] = Field(default=None,
+                                description='"state" returns the legacy aggregate view.')
 
 
 class EventsSubscribeParams(RequestParams):
-    callback_url: str = Field(description="HTTPS callback URL the events are delivered to.")
-    board: Optional[str] = Field(default=None, description="Configured board to subscribe to.")
-    task_id: Optional[str] = Field(default=None, description="Narrow to one task.")
-    event_types: Optional[list[str]] = Field(default=None, description="Glob patterns of event names.")
-    categories: Optional[list[str]] = Field(default=None, description="Category filters.")
-    credential: Optional[str] = Field(default=None,
-                                      description="Operator-owned recipient credential (fail-closed "
-                                                  "registration; never identity on its own when a "
-                                                  "verified principal exists).")
-    ttl_seconds: Optional[float] = Field(default=None, description="Requested grant TTL.")
+    # --- documented route ---
+    name: Optional[str] = Field(default=None, description="Event type name from events/list.")
+    arguments: Optional[dict[str, Any]] = Field(default=None,
+                                                description="Subscription filters (board, task_id).")
+    delivery: Optional[WebhookDelivery] = Field(default=None, description="Webhook delivery.")
+    ttl_ms: Optional[int] = Field(default=None,
+                                  description="Requested lifetime ms; absent = server default, "
+                                              "null = no expiry.")
+    cursor: Optional[str] = Field(default=None, description="Resume position (refresh).")
+    max_age_ms: Optional[int] = Field(default=None, description="Replay age bound (ignored here).")
+    credential: Optional[str] = Field(
+        default=None,
+        description="Operator-owned recipient credential (fail-closed registration; "
+                    "additive field, never identity on its own when a verified principal exists).")
+    # --- explicit legacy compatibility route ---
+    callback_url: Optional[str] = Field(default=None, description="Legacy: HTTPS callback URL.")
+    board: Optional[str] = Field(default=None, description="Legacy: configured board.")
+    task_id: Optional[str] = Field(default=None, description="Legacy: narrow to one task.")
+    event_types: Optional[list[str]] = Field(default=None, description="Legacy: glob patterns.")
+    categories: Optional[list[str]] = Field(default=None, description="Legacy: category filters.")
+    ttl_seconds: Optional[float] = Field(default=None, description="Legacy: requested grant TTL.")
 
 
 class EventsUnsubscribeParams(RequestParams):
-    subscription_id: str = Field(description="Subscription id from events/subscribe.")
-    credential: Optional[str] = Field(default=None, description="Credential check for credential-based records.")
+    # --- documented route ---
+    name: Optional[str] = Field(default=None, description="Event type name.")
+    arguments: Optional[dict[str, Any]] = Field(default=None, description="Original filters.")
+    delivery: Optional[dict[str, Any]] = Field(default=None,
+                                               description="Original delivery {mode, url}.")
+    credential: Optional[str] = Field(default=None, description="Credential check for credential records.")
+    # --- explicit legacy compatibility route ---
+    subscription_id: Optional[str] = Field(default=None, description="Legacy: id from subscribe.")
 
 
 class KanbanEventsExtension(Extension):
     identifier = "io.modelcontextprotocol/events"
 
     def __init__(self, hub: Any, *, credentials: Optional[dict[str, str]] = None,
-                 default_ttl: Optional[float] = None, refresh_window: Optional[float] = None):
+                 default_ttl: Optional[float] = None, refresh_window: Optional[float] = None,
+                 sender: Optional[Any] = None):
         self.hub = hub
         self.credentials = credentials or {}
         self.default_ttl = default_ttl if default_ttl is not None else hub.default_ttl
         self.refresh_window = refresh_window if refresh_window is not None else hub.refresh_window
+        self._sender = sender
 
     # --- advertisement ---------------------------------------------------------
 
@@ -99,8 +176,6 @@ class KanbanEventsExtension(Extension):
             return principal, "principal"
         if credential:
             for name, token in self.credentials.items():
-                import secrets as _secrets
-
                 if _secrets.compare_digest(credential, token):
                     return f"credential:{name}", "credential"
             return None, "credential_unknown"
@@ -110,9 +185,24 @@ class KanbanEventsExtension(Extension):
     def _fail(reason: str, message: str) -> MCPError:
         return MCPError(CALLBACK_ENDPOINT_ERROR, message, data={"reason": reason})
 
+    def _sender_impl(self) -> Any:
+        sender = self._sender or getattr(self.hub, "sender", None)
+        if sender is None:
+            from hermes_kanban_mcp.events.webhook import WebhookSender
+
+            sender = WebhookSender(store=self.hub.store)
+            self._sender = sender
+        return sender
+
     # --- handlers ------------------------------------------------------------------
 
     async def _list(self, ctx: Any, params: EventsListParams) -> dict[str, Any]:
+        if params.view == "state":
+            return self._legacy_state()
+        return {"events": event_definitions(), "resultType": "complete"}
+
+    def _legacy_state(self) -> dict[str, Any]:
+        """Legacy aggregate view (explicit compatibility route: ``view: "state"``)."""
         from hermes_kanban_mcp.events.catalog import KIND_CATALOG
 
         subscriptions = [{
@@ -136,24 +226,88 @@ class KanbanEventsExtension(Extension):
         }
 
     async def _subscribe(self, ctx: Any, params: EventsSubscribeParams) -> dict[str, Any]:
+        if params.delivery is not None:
+            return await self._subscribe_documented(ctx, params)
+        if params.callback_url is not None:
+            return await self._subscribe_legacy(ctx, params)
+        raise MCPError(INVALID_PARAMS,
+                       "events/subscribe requires delivery (documented) or callback_url (legacy)",
+                       data={"reason": "missing_delivery"})
+
+    async def _subscribe_documented(self, ctx: Any, params: EventsSubscribeParams) -> dict[str, Any]:
+        name = params.name
+        if not name:
+            raise MCPError(INVALID_PARAMS, "events/subscribe requires name",
+                           data={"reason": "missing_name"})
+        if name not in known_event_names():
+            raise MCPError(NOT_FOUND_ERROR, f"unknown event {name!r}", data={"kind": "event"})
+        arguments = params.arguments or {}
+        unknown = sorted(set(arguments) - set(EVENT_INPUT_SCHEMA["properties"]))
+        if unknown:
+            raise MCPError(INVALID_PARAMS, f"unknown arguments {unknown}",
+                           data={"reason": "unknown_argument"})
+        scope_boards, task_id = self._scope_boards(arguments)
+        delivery = params.delivery
+        assert delivery is not None
+        if delivery.mode != "webhook":
+            raise MCPError(UNSUPPORTED_ERROR, f"delivery mode {delivery.mode!r}",
+                           data={"feature": "delivery", "value": delivery.mode})
         try:
-            validate_callback_url(params.callback_url)
+            validate_callback_url(delivery.url)
+        except WebhookDestinationError as exc:
+            raise self._fail(exc.reason, f"callback url: {exc}") from exc
+        if not delivery.secret or not validate_secret(delivery.secret):
+            raise MCPError(INVALID_PARAMS,
+                           "delivery.secret must be a whsec_ secret decoding to 24-64 bytes",
+                           data={"reason": "secret_invalid"})
+        principal, reason = self._resolve_principal(ctx, params.credential)
+        if principal is None:
+            raise self._fail(reason,
+                             "webhook subscription needs a verified principal or an "
+                             "operator-configured recipient credential "
+                             "(HERMES_KANBAN_EVENTS_CREDENTIALS)")
+        scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,))
+        ttl_seconds, no_expiry = self._ttl_grant(params)
+        was_existing = (self.hub.store.find(delivery="webhook", callback_url=delivery.url,
+                                            scope=scope) is not None)
+        record = self.hub.store.upsert(principal=principal, delivery="webhook",
+                                       callback_url=delivery.url, secret=delivery.secret,
+                                       scope=scope, ttl_seconds=ttl_seconds,
+                                       refresh_window=self.refresh_window, no_expiry=no_expiry)
+        ok, verify_reason, _status = await self._sender_impl().verify_endpoint(record)
+        if not ok:
+            raise self._fail(verify_reason, f"callback verification: {verify_reason}")
+        cursor, truncated = self._resume_position(scope_boards, params.cursor)
+        result: dict[str, Any] = {
+            "id": record.id,
+            "refreshBefore": _iso(record.refresh_before),
+            "cursor": cursor,
+            "truncated": truncated,
+            "resultType": "complete",
+        }
+        if was_existing:
+            result["deliveryStatus"] = self.hub.store.delivery_status(record.id)
+        return result
+
+    async def _subscribe_legacy(self, ctx: Any, params: EventsSubscribeParams) -> dict[str, Any]:
+        """Explicit legacy route: ``callback_url`` (+ optional board/task_id/
+        event_types/categories/credential/ttl_seconds); server-generated secret."""
+        try:
+            validate_callback_url(params.callback_url or "")
         except WebhookDestinationError as exc:
             raise self._fail(exc.reason, f"callback_url: {exc}") from exc
-        boards = tuple(self.hub.boards)
-        if params.board:
-            if params.board not in boards:
-                raise self._fail("board_not_configured",
-                                 f"board {params.board!r} not configured ({', '.join(boards)})")
-            scope_boards = (params.board,)
-        else:
-            scope_boards = boards
+        scope_boards, task_id = self._scope_boards({"board": params.board,
+                                                   "task_id": params.task_id})
+        if params.board and params.board not in tuple(self.hub.boards):
+            raise self._fail("board_not_configured",
+                             f"board {params.board!r} not configured "
+                             f"({', '.join(self.hub.boards)})")
         principal, reason = self._resolve_principal(ctx, params.credential)
         if principal is None:
             raise self._fail(reason,
                              "webhook subscription needs a verified principal or an "
                              "operator-configured recipient credential (HERMES_KANBAN_EVENTS_CREDENTIALS)")
-        scope = SubscriptionScope(boards=scope_boards, task_id=params.task_id,
+        scope = SubscriptionScope(boards=scope_boards, task_id=task_id,
                                   event_types=tuple(params.event_types or ()),
                                   categories=tuple(params.categories or ()))
         ttl = params.ttl_seconds if params.ttl_seconds is not None else self.default_ttl
@@ -171,18 +325,111 @@ class KanbanEventsExtension(Extension):
         }
 
     async def _unsubscribe(self, ctx: Any, params: EventsUnsubscribeParams) -> dict[str, Any]:
-        record = self.hub.store.get(params.subscription_id)
+        if params.name is None and params.subscription_id is not None:
+            return await self._unsubscribe_legacy(ctx, params)
+        name = params.name
+        if not name:
+            raise MCPError(INVALID_PARAMS, "events/unsubscribe requires name or subscription_id",
+                           data={"reason": "missing_name"})
+        if name not in known_event_names():
+            raise MCPError(NOT_FOUND_ERROR, f"unknown event {name!r}", data={"kind": "event"})
+        delivery = params.delivery or {}
+        url = delivery.get("url")
+        if not url:
+            raise MCPError(INVALID_PARAMS, "events/unsubscribe requires delivery.url",
+                           data={"reason": "missing_url"})
+        arguments = params.arguments or {}
+        scope_boards, task_id = self._scope_boards(arguments)
+        scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,))
+        record = self.hub.store.find(delivery="webhook", callback_url=url, scope=scope)
         if record is None:
-            raise self._fail("subscription_not_found", f"no subscription {params.subscription_id!r}")
+            return {}  # idempotent: nothing to stop
+        principal, reason = self._resolve_principal(ctx, params.credential)
+        if principal is None:
+            raise self._fail(reason, "unsubscribe needs a verified principal or credential")
+        if record.principal != principal:
+            raise MCPError(FORBIDDEN_ERROR, "subscription belongs to another principal",
+                           data={"reason": "unauthorized"})
+        self.hub.store.revoke(record.id)
+        return {}
+
+    async def _unsubscribe_legacy(self, ctx: Any, params: EventsUnsubscribeParams) -> dict[str, Any]:
+        record = self.hub.store.get(params.subscription_id or "")
+        if record is None:
+            raise self._fail("subscription_not_found",
+                             f"no subscription {params.subscription_id!r}")
         if params.credential is not None and (record.principal or "").startswith("credential:"):
             matched = False
-            import secrets as _secrets
-
             for token in self.credentials.values():
                 if _secrets.compare_digest(params.credential, token):
                     matched = True
                     break
             if not matched:
-                raise self._fail("credential_mismatch", "credential does not match this subscription")
+                raise self._fail("credential_mismatch",
+                                 "credential does not match this subscription")
         self.hub.store.revoke(record.id)
         return {"ok": True, "subscriptionId": record.id}
+
+    # --- helpers -------------------------------------------------------------------
+
+    def _scope_boards(self, arguments: dict[str, Any]) -> tuple[tuple[str, ...], Optional[str]]:
+        boards = tuple(self.hub.boards)
+        board = arguments.get("board")
+        if board:
+            if board not in boards:
+                raise self._fail("board_not_configured",
+                                 f"board {board!r} not configured ({', '.join(boards)})")
+            scope_boards = (board,)
+        else:
+            scope_boards = boards
+        task_id = arguments.get("task_id")
+        return scope_boards, (str(task_id) if task_id else None)
+
+    def _ttl_grant(self, params: EventsSubscribeParams) -> tuple[Optional[float], bool]:
+        """(ttl_seconds, no_expiry): absent ttlMs -> server default; explicit
+        null -> no expiry; positive -> the requested grant (never more)."""
+        if "ttl_ms" in params.model_fields_set:
+            if params.ttl_ms is None:
+                return None, True
+            if params.ttl_ms > 0:
+                return params.ttl_ms / 1000.0, False
+        return self.default_ttl, False
+
+    def _resume_position(self, scope_boards: tuple[str, ...],
+                         requested_cursor: Optional[str]) -> tuple[Optional[str], bool]:
+        """(cursor, truncated): the current tail position is safe to persist;
+        a supplied cursor older than the retained window truncates."""
+        board = scope_boards[0] if len(scope_boards) == 1 else None
+        if board is None:
+            return None, False
+        row_cursor = self.hub.store.board_cursor(board)
+        cursor = f"{board}:{row_cursor}" if row_cursor else None
+        truncated = False
+        if requested_cursor:
+            try:
+                req_board, _, req_row = requested_cursor.partition(":")
+                row = int(req_row)
+                oldest = self.hub.store.oldest_cursor(req_board)
+                truncated = req_board == board and oldest is not None and row < oldest
+            except ValueError:
+                truncated = False
+        return cursor, truncated
+
+
+class EventsCapabilityMiddleware:
+    """Advertise ``capabilities.events`` on the documented handshake shapes.
+
+    Injects an empty ``events`` settings object into the serialized
+    ``initialize`` (legacy) and ``server/discover`` (2026-07-28) results —
+    the ChatGPT-documented capability advertisement. Registered only when the
+    event subsystem is wired, so a disabled server claims nothing new.
+    """
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        result = await call_next(ctx)
+        method = getattr(ctx, "method", None)
+        if method in ("initialize", "server/discover") and isinstance(result, dict):
+            capabilities = result.get("capabilities")
+            if isinstance(capabilities, dict):
+                capabilities.setdefault("events", {})
+        return result

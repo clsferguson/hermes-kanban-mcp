@@ -130,6 +130,7 @@ class EventHub:
             for item in self.store.pending(subscriber.id, now):
                 outcome, status = await self.sender.deliver(subscriber, item["envelope"])
                 event_id = item["event_id"]
+                self.store.note_delivery(subscriber.id, outcome, status)
                 if outcome == "delivered":
                     self.store.mark_delivered(subscriber.id, event_id, status)
                     self.store.audit(subscriber.id, event_id, "delivered", status,

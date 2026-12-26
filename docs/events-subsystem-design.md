@@ -399,3 +399,95 @@ Later (separate opt-in adapters, independently installable, honest capability ma
 
 Each commit independently reviewable; disabled-by-default invariant preserved throughout;
 no Hermes-side changes; no publishing/deployment in the PR series.
+
+
+## 11. Documented wire-contract reconciliation (post-review fix)
+
+Live verification of the published image found two defects; both are fixed here.
+Authoritative sources re-fetched 2026-12-25: the OpenAI "MCP Events" plugin docs
+(https://developers.openai.com/plugins/build/mcp-events) and the MCP ext-events
+working-group repository (https://github.com/modelcontextprotocol/ext-events,
+beta schema `schema/beta/schema.json`, SEP-3415).
+
+### 11.1 Runtime image ships the locked `[events]` extra
+
+The Dockerfile ran `uv sync --frozen --no-dev` without extras, so the deployed
+`/app/.venv` lacked `websockets` even with events enabled (WS tails could not
+ingest; the events cursor stayed 0). Both runtime `uv sync` steps now pass
+`--extra events`; the lockfile already pins `websockets` under the optional
+extra. The runtime feature remains **disabled by default** (`HERMES_KANBAN_EVENTS`
+opt-in): the extra is installed, not imported, until enabled mode opens tails.
+CI now smokes the events-enabled container (51 tools, `capabilities.events`,
+`events/list` definitions, fail-closed anonymous subscribe) and asserts the
+packaged image imports `websockets`.
+
+### 11.2 Documented capability advertisement
+
+ChatGPT discovers events via `capabilities.events` in the `initialize` response
+(legacy handshake) and in `server/discover` (protocol `2026-07-28`). The SDK's
+`ServerCapabilities` model has no `events` field, so
+`EventsCapabilityMiddleware` (registered only when the hub is wired) injects an
+empty `events` settings object into the serialized result inside the middleware
+chain, after the per-version surface sieve — verified on the raw wire in both
+eras. The SEP-3415 `extensions["io.modelcontextprotocol/events"]` manifest stays
+advertised through the SDK Extension registry (typed in-memory path); note the
+SDK's raw-wire sieve drops `extensions` from initialize results, which is why
+the `events` capability is the load-bearing advertisement.
+
+### 11.3 Documented `events/*` request/response shapes
+
+- `events/list` returns `{"events": [definitions], "resultType": "complete"}`:
+  one definition per stable event name with `description`, `delivery: ["webhook"]`,
+  `inputSchema` (board/task_id filters, `additionalProperties: false`) and
+  `payloadSchema` (exactly the normalized envelope `data` keys). The previous
+  aggregate shape (subscriptions/eventTypes/boards/cursor) moves to an explicit
+  compatibility route: `events/list` with `view: "state"`.
+- `events/subscribe` accepts `{name, arguments, delivery: {mode, url, secret},
+  ttlMs?, cursor?}` and returns `{id, refreshBefore, cursor, truncated,
+  resultType}` (+ `deliveryStatus` on refresh of an existing identity). The
+  ChatGPT-supplied `whsec_` secret (24-64 decoded bytes) is stored and used for
+  signing; a replacement secret at re-subscribe rotates through a bounded
+  dual-signature window (Standard Webhooks space-separated signatures).
+  `ttlMs` absent -> server default grant; explicit `null` -> no expiry
+  (`refreshBefore: null`); positive -> the requested grant (never more).
+  Subscription IDs stay deterministic from (principal, delivery, callback URL,
+  scope-with-name), so creation and refresh are idempotent.
+- Callback verification before acceptance: fresh single-use challenge,
+  `webhook-id` shaped `msg_verification_<rand>`, signed with the subscription
+  secret, `X-MCP-Subscription-Id` correlation header on verification and
+  deliveries, 2xx + constant-time challenge echo required, success cached per
+  (principal, URL) for a bounded period.
+- `events/unsubscribe` accepts `{name, arguments, delivery: {mode, url}}` and
+  returns `{}`; idempotent (unknown subscription -> `{}`) and authorized against
+  the connected principal/credential (mismatch -> `-32024` ForbiddenError).
+- The legacy generic route is preserved explicitly: subscribe by `callback_url`
+  (server-generated secret), unsubscribe by `subscription_id`, and the
+  `kanban_events_list`/`kanban_events_poll` tool pair remains the universal
+  poll fallback. No false capability claims: poll/stream/gap/terminated are
+  never advertised as native modes.
+- Error codes: `-32015` CallbackEndpointError with categorized `data.reason`
+  per the published OpenAI docs (registration/identity/url/challenge failures);
+  `-32023` NotFoundError (`data.kind: "event"`), `-32024` ForbiddenError,
+  `-32025` ResourceExhaustedError, `-32026` UnsupportedError per the ext-events
+  beta schema. Known divergence: the beta schema numbers CallbackEndpointError
+  `-32027`; the published OpenAI contract wins for ChatGPT compatibility.
+
+### 11.4 Cloudflare-authenticated deployment identity assessment
+
+The production endpoint sits behind the deployment's auth proxy (Cloudflare/NPM
+OAuth route) which authenticates the *HTTP hop*, but the container's MCP layer
+receives no verifiable client identity unless the deployment wires SDK-level
+auth (token verifier / OAuth introspection) that populates
+`authenticated_principal`. Without that, every ChatGPT session is anonymous at
+the MCP layer, so webhook registration fails closed unless an operator-owned
+recipient credential (`HERMES_KANBAN_EVENTS_CREDENTIALS`, additive `credential`
+field) is presented at subscribe time — the deployment already configures one.
+
+To register ChatGPT callbacks per-user (principal-bound subscriptions), the
+deployment would need additional supported credential/identity integration:
+MCP-level auth on the endpoint (e.g. the SDK auth middleware verifying the
+proxy's asserted identity) so the verified principal binds to the subscription
+record. Forwarded headers alone are data, never identity; no principal is
+manufactured and Cloudflare is unchanged by this fix. Anonymous registration
+stays rejected end-to-end (verified on the wire in CI and in
+`tests/test_events_wire.py`).

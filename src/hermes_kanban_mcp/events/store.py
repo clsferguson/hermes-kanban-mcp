@@ -28,6 +28,10 @@ OUTBOX_MAX = 200
 SECRET_PREFIX = "whsec_"
 MIN_SECRET_BYTES = 24
 MAX_SECRET_BYTES = 64
+#: Secret rotation window: while a replacement signing secret is presented at
+#: re-subscribe, deliveries sign with both keys (Standard Webhooks space-
+#: separated signatures) so in-flight verifications do not break.
+SECRET_ROTATION_SECONDS = 120.0
 
 
 def generate_secret() -> str:
@@ -70,6 +74,12 @@ class Subscriber:
     revoked: bool = False
     verified: bool = False                     # challenge verification outcome
     verified_until: Optional[float] = None     # bounded cache of a successful verification
+    secret_prev: Optional[str] = None          # rotation window: previous signing secret
+    secret_prev_until: Optional[float] = None  # rotation window end (epoch seconds)
+    last_delivery_at: Optional[float] = None   # DeliveryStatus: last 2xx delivery
+    last_error: Optional[str] = None           # DeliveryStatus: last failure category
+    failed_since: Optional[float] = None       # DeliveryStatus: failures since
+    throttled_until: Optional[float] = None    # DeliveryStatus: rate-limit window end
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +89,9 @@ class Subscriber:
             "expires_at": self.expires_at, "refresh_before": self.refresh_before,
             "last_cursor": self.last_cursor, "revoked": self.revoked,
             "verified": self.verified, "verified_until": self.verified_until,
+            "secret_prev": self.secret_prev, "secret_prev_until": self.secret_prev_until,
+            "last_delivery_at": self.last_delivery_at, "last_error": self.last_error,
+            "failed_since": self.failed_since, "throttled_until": self.throttled_until,
         }
 
     @classmethod
@@ -96,6 +109,9 @@ class Subscriber:
             refresh_before=d.get("refresh_before"), last_cursor=d.get("last_cursor"),
             revoked=bool(d.get("revoked")), verified=bool(d.get("verified")),
             verified_until=d.get("verified_until"),
+            secret_prev=d.get("secret_prev"), secret_prev_until=d.get("secret_prev_until"),
+            last_delivery_at=d.get("last_delivery_at"), last_error=d.get("last_error"),
+            failed_since=d.get("failed_since"), throttled_until=d.get("throttled_until"),
         )
 
     def expired(self, now: Optional[float] = None) -> bool:
@@ -104,6 +120,15 @@ class Subscriber:
     def needs_refresh(self, now: Optional[float] = None) -> bool:
         return (self.refresh_before is not None
                 and (now if now is not None else time.time()) >= self.refresh_before)
+
+    def active_secrets(self, now: Optional[float] = None) -> list[str]:
+        """Signing secrets valid right now: current first, previous during the
+        rotation window (Standard Webhooks space-separated dual signature)."""
+        secrets = [s for s in (self.secret, self.secret_prev) if s]
+        if self.secret_prev and self.secret_prev_until is not None:
+            if (now if now is not None else time.time()) >= self.secret_prev_until:
+                secrets = [self.secret]
+        return secrets
 
 
 class SubscriberStore:
@@ -178,7 +203,10 @@ class SubscriberStore:
     def upsert(self, *, principal: Optional[str], delivery: str, callback_url: Optional[str] = None,
                secret: Optional[str] = None, scope: Optional[SubscriptionScope] = None,
                ttl_seconds: Optional[float] = None, refresh_window: Optional[float] = None,
-               verified: bool = False) -> Subscriber:
+               verified: bool = False, no_expiry: bool = False) -> Subscriber:
+        """Idempotent subscription upsert. ``no_expiry`` grants a subscription
+        without expiration (``ttlMs: null``); a replacement ``secret`` rotates
+        through a bounded dual-signature window instead of dropping the old key."""
         scope = scope or SubscriptionScope()
         now = time.time()
         sid = self.subscriber_id(principal, delivery, callback_url, scope)
@@ -187,11 +215,16 @@ class SubscriberStore:
             # Idempotent re-subscribe: refresh the grant, keep the record.
             existing.revoked = False
             existing.verified = existing.verified or verified
-            if ttl_seconds is not None:
+            if no_expiry:
+                existing.expires_at = None
+                existing.refresh_before = None
+            elif ttl_seconds is not None:
                 existing.expires_at = now + ttl_seconds
                 existing.refresh_before = (now + ttl_seconds - refresh_window
                                            if refresh_window is not None else None)
-            if secret:
+            if secret and secret != existing.secret:
+                existing.secret_prev = existing.secret
+                existing.secret_prev_until = now + SECRET_ROTATION_SECONDS
                 existing.secret = secret
             existing.callback_url = callback_url or existing.callback_url
             self.save()
@@ -199,14 +232,27 @@ class SubscriberStore:
         record = Subscriber(
             id=sid, principal=principal, delivery=delivery, callback_url=callback_url,
             secret=secret, scope=scope, created_at=now,
-            expires_at=(now + ttl_seconds) if ttl_seconds is not None else None,
+            expires_at=None if no_expiry else ((now + ttl_seconds) if ttl_seconds is not None else None),
             refresh_before=((now + ttl_seconds - refresh_window)
-                            if ttl_seconds is not None and refresh_window is not None else None),
+                            if not no_expiry and ttl_seconds is not None and refresh_window is not None
+                            else None),
             verified=verified,
         )
         self._subscribers[sid] = record
         self.save()
         return record
+
+    def find(self, *, delivery: str, callback_url: Optional[str],
+             scope: Optional[SubscriptionScope] = None) -> Optional[Subscriber]:
+        """Lookup by (delivery, callback URL, scope) regardless of principal —
+        used to authorize ``events/unsubscribe`` for credential-bound records."""
+        target = (scope or SubscriptionScope()).canonical()
+        for record in self._subscribers.values():
+            if record.delivery != delivery or record.callback_url != callback_url:
+                continue
+            if record.scope.canonical() == target:
+                return record
+        return None
 
     def get(self, sid: str) -> Optional[Subscriber]:
         return self._subscribers.get(sid)
@@ -230,6 +276,8 @@ class SubscriberStore:
         record = self._subscribers.get(sid)
         if record is None or record.delivery != "webhook":
             return None
+        record.secret_prev = record.secret
+        record.secret_prev_until = time.time() + SECRET_ROTATION_SECONDS
         record.secret = generate_secret()
         self.save()
         return record.secret
@@ -282,6 +330,14 @@ class SubscriberStore:
     def board_cursor(self, board: str) -> int:
         return self._boards.get(board, {}).get("cursor", 0)
 
+    def oldest_cursor(self, board: str) -> Optional[int]:
+        """Oldest retained row id for ``board`` (None when the log is empty)."""
+        for entry in (self._boards.get(board, {}).get("events") or []):
+            row = (entry.get("data") or {}).get("cursor")
+            if isinstance(row, int):
+                return row
+        return None
+
     # --- outbox (webhook delivery) -----------------------------------------
 
     def enqueue(self, sid: str, envelope: dict[str, Any]) -> None:
@@ -325,6 +381,44 @@ class SubscriberStore:
 
     # --- audit + verification cache ----------------------------------------
 
+    def note_delivery(self, sid: str, outcome: str, status: Optional[int],
+                      now: Optional[float] = None) -> None:
+        """Track delivery health surfaced as ``deliveryStatus`` on refresh."""
+        record = self._subscribers.get(sid)
+        if record is None:
+            return
+        now = now if now is not None else time.time()
+        if outcome == "delivered":
+            record.last_delivery_at = now
+            record.last_error = None
+            record.failed_since = None
+        else:
+            category = _error_category(outcome, status)
+            if category:
+                record.last_error = category
+                if record.failed_since is None:
+                    record.failed_since = now
+            if status == 429:
+                record.throttled_until = now + 60.0
+        self.save()
+
+    def delivery_status(self, sid: str, now: Optional[float] = None) -> dict[str, Any]:
+        """DeliveryStatus wire object (ext-events beta schema)."""
+        record = self._subscribers.get(sid)
+        now = now if now is not None else time.time()
+        if record is None:
+            return {"active": False, "lastDeliveryAt": None, "lastError": None,
+                    "failedSince": None, "throttled": False, "retryAfterMs": 0}
+        throttled = record.throttled_until is not None and now < record.throttled_until
+        return {
+            "active": not record.revoked and not record.expired(now),
+            "lastDeliveryAt": _iso(record.last_delivery_at),
+            "lastError": record.last_error,
+            "failedSince": _iso(record.failed_since),
+            "throttled": throttled,
+            "retryAfterMs": max(0, int((record.throttled_until - now) * 1000)) if throttled else 0,
+        }
+
     def audit(self, sid: str, event_id: str, outcome: str, status: Optional[int],
               attempts: int, detail: str = "") -> None:
         self._audit.append({"ts": time.time(), "subscriber_id": sid, "event_id": event_id,
@@ -354,3 +448,26 @@ class SubscriberStore:
             "audit_entries": len(self._audit),
             "counters": dict(self.counters),
         }
+
+
+def _iso(epoch: Optional[float]) -> Optional[str]:
+    from datetime import datetime, timezone
+
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _error_category(outcome: str, status: Optional[int]) -> Optional[str]:
+    """Map a delivery outcome to the ext-events ``WebhookErrorCategory`` enum."""
+    if outcome == "delivered":
+        return None
+    if status is None:
+        return "connection_refused"
+    if status == 429:
+        return "http_4xx"
+    if 400 <= status < 500:
+        return "http_4xx"
+    if status >= 500:
+        return "http_5xx"
+    return "challenge_failed"

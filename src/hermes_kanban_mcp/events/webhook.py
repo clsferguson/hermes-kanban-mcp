@@ -123,6 +123,16 @@ def sign(secret: str, webhook_id: str, timestamp: str, body: bytes) -> str:
     return "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
 
 
+def sign_for(subscriber: Subscriber, webhook_id: str, timestamp: str, body: bytes,
+             now: Optional[float] = None) -> str:
+    """Signature(s) for one request: dual space-separated Standard Webhooks
+    signatures while a rotated-out secret is inside its rotation window."""
+    keys = subscriber.active_secrets(now)
+    if not keys:
+        raise ValueError("subscription has no signing secret")
+    return " ".join(sign(key, webhook_id, timestamp, body) for key in keys)
+
+
 def verify_signature(secret: str, webhook_id: str, timestamp: str, body: bytes, signature: str) -> bool:
     expected = sign(secret, webhook_id, timestamp, body)
     return hmac.compare_digest(expected, signature)
@@ -174,28 +184,33 @@ class WebhookSender:
 
     # --- challenge verification -------------------------------------------------
 
-    async def verify_endpoint(self, subscriber: Subscriber) -> tuple[bool, str]:
+    async def verify_endpoint(self, subscriber: Subscriber) -> tuple[bool, str, Optional[int]]:
         """Send a fresh single-use challenge; require 2xx + constant-time echo.
-        Results cache per (principal, URL) for a bounded period."""
+        Results cache per (principal, URL) for a bounded period. Returns
+        ``(ok, reason, status)`` where ``reason`` is a categorized
+        ``WebhookErrorCategory`` value (or ``cached``/``verified``)."""
         cache_key = f"{subscriber.principal or 'cred'}|{subscriber.callback_url}"
         if self.store is not None and self.store.get_verification(cache_key, self._clock()):
-            return True, "cached"
+            return True, "cached", None
         challenge = secrets.token_hex(16)
         payload = {"type": "verification", "challenge": challenge}
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        outcome, status, echoed = await self._post(
-            subscriber, body, f"evt_{secrets.token_hex(8)}")
-        if outcome != "delivered" or status is None or not (200 <= status < 300):
-            return False, f"challenge_failed(status={status})"
+        # Documented verification webhook-id shape: unique, e.g. msg_verification_123.
+        outcome, status, echoed, category = await self._post(
+            subscriber, body, f"msg_verification_{secrets.token_hex(8)}")
+        if outcome != "delivered" or status is None:
+            return False, category or "connection_refused", status
+        if not (200 <= status < 300):
+            return False, f"http_{status // 100}xx" if status >= 400 else "challenge_failed", status
         if not echoed:
-            return False, "challenge_not_echoed"
+            return False, "challenge_failed", status
         if not hmac.compare_digest(str(echoed), challenge):
-            return False, "challenge_mismatch"
+            return False, "challenge_failed", status
         if self.store is not None:
             self.store.set_verification(cache_key, self._clock() + self.verification_ttl)
             subscriber.verified = True
             subscriber.verified_until = self._clock() + self.verification_ttl
-        return True, "verified"
+        return True, "verified", status
 
     # --- delivery ----------------------------------------------------------------
 
@@ -210,12 +225,12 @@ class WebhookSender:
             verified = (self.store is not None and self.store.get_verification(cache_key, self._clock())) \
                 or subscriber.verified
             if not verified:
-                ok, _reason = await self.verify_endpoint(subscriber)
+                ok, _reason, _status = await self.verify_endpoint(subscriber)
                 if not ok:
                     return "drop", None
         # Sign exactly the serialized bytes sent: the envelope itself.
         body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
-        outcome, status, _echoed = await self._post(subscriber, body, str(envelope["eventId"]))
+        outcome, status, _echoed, _category = await self._post(subscriber, body, str(envelope["eventId"]))
         if outcome == "delivered" and status is not None and 200 <= status < 300:
             return "delivered", status
         if outcome == "delivered" and status is not None and status >= 500:
@@ -227,24 +242,30 @@ class WebhookSender:
         return "retry", None      # transport/destination error: retryable
 
     async def _post(self, subscriber: Subscriber, body: bytes,
-                    webhook_id: str) -> tuple[str, Optional[int], Any]:
-        """POST signed bytes. Returns (outcome, status, echoed_challenge)."""
+                    webhook_id: str) -> tuple[str, Optional[int], Any, Optional[str]]:
+        """POST signed bytes. Returns (outcome, status, echoed_challenge, category)."""
         timestamp = str(int(self._clock()))
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "hermes-kanban-mcp-events/1",
             "webhook-id": webhook_id,
             "webhook-timestamp": timestamp,
-            "webhook-signature": sign(subscriber.secret or "", webhook_id, timestamp, body),
+            "webhook-signature": sign_for(subscriber, webhook_id, timestamp, body),
+            # Documented correlation header on verification and deliveries.
+            "X-MCP-Subscription-Id": subscriber.id,
         }
         try:
             validate_callback_url(subscriber.callback_url or "")
             response = await self._client.post(subscriber.callback_url or "", content=body,
                                                headers=headers)
         except WebhookDestinationError:
-            return "error", None, None
+            return "error", None, None, None
+        except httpx.TimeoutException:
+            return "error", None, None, "timeout"
+        except httpx.ConnectError:
+            return "error", None, None, "connection_refused"
         except httpx.HTTPError:
-            return "error", None, None
+            return "error", None, None, "connection_refused"
         echoed: Any = None
         try:
             parsed = response.json()
@@ -252,4 +273,4 @@ class WebhookSender:
                 echoed = parsed.get("challenge")
         except Exception:
             echoed = response.text if response.text else None
-        return "delivered", response.status_code, echoed
+        return "delivered", response.status_code, echoed, None

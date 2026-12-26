@@ -270,7 +270,7 @@ def _event_extensions(events: Optional[EventHub],
         return []
     from hermes_kanban_mcp.events.extension import KanbanEventsExtension
 
-    return [KanbanEventsExtension(events, credentials=credentials)]
+    return [KanbanEventsExtension(events, credentials=credentials, sender=events.sender)]
 
 
 def _events_lifespan(events: EventHub):
@@ -313,6 +313,13 @@ def build_server(
                     version=__version__,
                     extensions=_event_extensions(events, events_credentials),
                     lifespan=_events_lifespan(events) if events is not None else None)
+    if events is not None:
+        # Documented ChatGPT discovery: advertise capabilities.events on the
+        # initialize / server/discover handshake results (SDK ServerCapabilities
+        # has no events field, so this is injected on the serialized result).
+        from hermes_kanban_mcp.events.extension import EventsCapabilityMiddleware
+
+        mcp.middleware.append(EventsCapabilityMiddleware())
     reg = _Registry()
     catalog: dict[str, dict[str, Any]] = {}
     selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check

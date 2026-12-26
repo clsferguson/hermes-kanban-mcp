@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-24",
+  "generated": "2026-12-25",
   "note": "Honest capability manifest (design section 4.6). A mode is listed only where a passing test or a documented vendor guarantee exists; 'unproven' rows are opt-in adapters that must not be claimed as tested live compatibility until an end-to-end run proves them.",
   "server_modes": {
     "webhook": "implemented; tested against mock receivers and a fake Hermes stream",
@@ -10,48 +10,69 @@
   "clients": {
     "chatgpt": {
       "inbound_events": "webhook only (poll/stream/gap/terminated explicitly unsupported)",
-      "modes": ["webhook"],
-      "wire": "events/list, events/subscribe, events/unsubscribe; Standard Webhooks signatures; challenge verification; TTL refreshBefore",
-      "verified": "vendor docs fetched 2026-12-24 (https://developers.openai.com/plugins/build/mcp-events); live same-chat test awaits operator approval",
+      "modes": [
+        "webhook"
+      ],
+      "wire": "capabilities.events advertised in initialize + server/discover; events/list definitions (name/description/delivery/inputSchema/payloadSchema); events/subscribe {name, arguments, delivery:{mode,url,secret}, ttlMs?} -> {id, refreshBefore, cursor, truncated}; events/unsubscribe {name, arguments, delivery:{mode,url}} -> {}; Standard Webhooks signatures; msg_verification challenge; X-MCP-Subscription-Id correlation; TTL refreshBefore; legacy route: callback_url/subscription_id/view=state",
+      "verified": "vendor docs re-fetched 2026-12-25 (https://developers.openai.com/plugins/build/mcp-events) + ext-events beta schema; wire contract implemented and smoke-tested (tests/test_events_wire.py, CI events smoke); live same-chat test awaits operator approval",
       "source": "https://developers.openai.com/plugins/build/mcp-events"
     },
     "mcp_inspector": {
-      "modes": ["webhook", "poll"],
+      "modes": [
+        "webhook",
+        "poll"
+      ],
       "verified": "docs claim Events extension support; Extension Support Matrix row known stale (issue #3655) - verify before relying",
       "source": "https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector"
     },
     "claude_code_channels": {
-      "modes": ["bridge (separate opt-in adapter, unproven live)"],
+      "modes": [
+        "bridge (separate opt-in adapter, unproven live)"
+      ],
       "verified": "research-preview channel plugin pushing notifications/claude/channel into an open session; no delivery ack; not on Bedrock/Vertex/Foundry",
       "source": "https://code.claude.com/docs/en/channels"
     },
     "claude_connectors": {
-      "modes": ["poll"],
+      "modes": [
+        "poll"
+      ],
       "verified": "MCP connectors are tools-only (no documented server-to-client push)",
       "source": "connector tool docs; unverified beyond tools"
     },
     "codex_app_server": {
-      "modes": ["bridge (separate opt-in adapter, unproven live)"],
+      "modes": [
+        "bridge (separate opt-in adapter, unproven live)"
+      ],
       "verified": "JSON-RPC thread/start + turn/start over stdio/ws/unix; experimental ws transport",
       "source": "https://developers.openai.com/codex/app-server/"
     },
     "opencode": {
-      "modes": ["poll", "bridge (plugin adapter, unproven live)"],
+      "modes": [
+        "poll",
+        "bridge (plugin adapter, unproven live)"
+      ],
       "verified": "session.list/create + prompt API documented; native MCP events unverified",
       "source": "https://opencode.ai/docs/build/api"
     },
     "qwen_code": {
-      "modes": ["poll"],
+      "modes": [
+        "poll"
+      ],
       "verified": "mcpServers stdio/SSE/streamable-HTTP with include/excludeTools; no documented inbound events",
       "source": "https://github.com/QwenLM/qwen-code/blob/main/docs/developers/tools/mcp-server.md"
     },
     "deepseek_harness": {
-      "modes": ["poll", "bridge (Cordis plugin, developer preview)"],
+      "modes": [
+        "poll",
+        "bridge (Cordis plugin, developer preview)"
+      ],
       "verified": "Harness is plugin-first developer preview; verify support before bridging; provider API != harness",
       "source": "https://deepseekdocs.com/en/docs/features/mcp"
     },
     "generic_tool_only": {
-      "modes": ["poll"],
+      "modes": [
+        "poll"
+      ],
       "verified": "always available via kanban_events_poll",
       "source": "n/a"
     }

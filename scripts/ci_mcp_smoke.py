@@ -86,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
                              "surface: 47 catalogued tools + the two bundled guide tools)")
     parser.add_argument("--require", default="kanban_list,kanban_show,kanban_create,kanban_comment,kanban_unblock",
                         help="comma-separated tool names that must be present")
+    parser.add_argument("--require-events", action="store_true",
+                        help="also verify the documented events contract: capabilities.events, "
+                             "events/list definitions and fail-closed anonymous subscribe")
     args = parser.parse_args(argv)
 
     init, session_id = _post(args.url, {
@@ -118,6 +121,41 @@ def main(argv: list[str] | None = None) -> int:
     if len(names) != args.expect_tools:
         print(f"FAIL: expected {args.expect_tools} tools, got {len(names)}", file=sys.stderr)
         return 1
+
+    if args.require_events:
+        caps = result.get("capabilities", {})
+        if caps.get("events") != {}:
+            print("FAIL: initialize capabilities missing events", file=sys.stderr)
+            return 1
+        # Note: the SDK's per-version sieve drops the SEP-3415 ``extensions``
+        # manifest from raw initialize results; ``events`` is the documented,
+        # load-bearing advertisement (asserted above). The extension manifest is
+        # verified on the typed in-memory path instead.
+        listing, _ = _post(args.url, {"jsonrpc": "2.0", "id": 3, "method": "events/list",
+                                      "params": {}}, session_id)
+        definitions = _unwrap(listing, "events/list").get("events", [])
+        if not definitions:
+            print("FAIL: events/list returned no definitions", file=sys.stderr)
+            return 1
+        for definition in definitions:
+            if not {"name", "description", "delivery", "inputSchema",
+                    "payloadSchema"} <= set(definition):
+                print(f"FAIL: incomplete event definition {definition.get('name')}",
+                      file=sys.stderr)
+                return 1
+        subscribe, _ = _post(args.url, {
+            "jsonrpc": "2.0", "id": 4, "method": "events/subscribe",
+            "params": {"name": definitions[0]["name"],
+                       "delivery": {"mode": "webhook",
+                                    "url": "https://receiver.example.test/hook",
+                                    "secret": "whsec_" + "A" * 44}}}, session_id)
+        error = subscribe.get("error") or {}
+        if error.get("code") != -32015 or (error.get("data") or {}).get("reason") != "anonymous_denied":
+            print(f"FAIL: anonymous subscribe not fail-closed: {json.dumps(error)[:200]}",
+                  file=sys.stderr)
+            return 1
+        print("events contract OK: capabilities.events + definitions + fail-closed subscribe")
+
     print("SMOKE OK")
     return 0
 

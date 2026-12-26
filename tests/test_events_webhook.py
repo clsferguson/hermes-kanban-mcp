@@ -226,3 +226,41 @@ async def test_quota_blocks_storm(tmp_path):
     results = [await sender.deliver(sub, envelope) for _ in range(61)]
     assert results[-1][0] == "retry"  # per-subscriber quota exhausted -> retry later
     await sender.aclose()
+
+@pytest.mark.anyio
+async def test_documented_headers_and_rotation_window(tmp_path):
+    """Verification carries the documented msg_verification id + subscription
+    correlation header; a rotated secret signs with both keys (space-separated)
+    for the bounded rotation window."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    seen: list = []
+
+    def handler(request):
+        seen.append(request)
+        body = json.loads(request.content)
+        if body.get("type") == "verification":
+            return httpx.Response(200, json={"challenge": body["challenge"]})
+        return httpx.Response(200)
+
+    sender = _sender(store, handler)
+    sub = _sub(store)
+    old_secret = sub.secret
+    new_secret = generate_secret()
+    rotated = store.upsert(principal=None, delivery="webhook", callback_url=sub.callback_url,
+                           secret=new_secret, scope=sub.scope)
+    assert rotated.id == sub.id
+    assert rotated.secret_prev == old_secret
+    envelope = {"eventId": "hbkmcp:default:9", "name": "n", "timestamp": "t",
+                "data": {}, "cursor": "c"}
+    outcome, status = await sender.deliver(rotated, envelope)
+    assert (outcome, status) == ("delivered", 200)
+    verify_req, delivery = seen[0], seen[1]
+    assert verify_req.headers["webhook-id"].startswith("msg_verification_")
+    assert verify_req.headers["X-MCP-Subscription-Id"] == rotated.id
+    assert delivery.headers["X-MCP-Subscription-Id"] == rotated.id
+    sigs = delivery.headers["webhook-signature"].split(" ")
+    assert len(sigs) == 2  # dual signature during the rotation window
+    wid, ts = delivery.headers["webhook-id"], delivery.headers["webhook-timestamp"]
+    for secret in (new_secret, old_secret):
+        assert any(verify_signature(secret, wid, ts, delivery.content, s) for s in sigs), secret
+    await sender.aclose()

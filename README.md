@@ -328,7 +328,9 @@ export HERMES_KANBAN_EVENTS_DRAIN_INTERVAL=1      # outbox drain seconds
 ```
 
 Webhook tails need the optional extra: `pip install "hermes-kanban-mcp[events]"` (pulls
-`websockets`). Poll tools need nothing. The dashboard WS gate accepts `?token=` on loopback /
+`websockets`). Poll tools need nothing. The Docker runtime image installs the locked
+`[events]` extra too, so a container only needs `HERMES_KANBAN_EVENTS=1` to enable tails —
+the feature itself stays disabled by default. The dashboard WS gate accepts `?token=` on loopback /
 `--insecure` deployments; ticket modes vary per deployment — verify against your Hermes
 (acceptance-tested against the documented `_ws_auth_reason` semantics).
 
@@ -340,18 +342,28 @@ MCP OAuth, or (b) an operator-configured `name:token` recipient credential prese
 `events/subscribe` (constant-time matched, bound to the subscriber record). Anonymous + neither
 is rejected with a categorized `-32015`-class error. Forwarded headers and caller-id arguments
 are data, never identity. Poll subscriptions may remain anonymous (they reveal nothing the
-caller cannot already read via tools).
+caller cannot already read via tools). Per-user (principal-bound) ChatGPT registration would
+additionally require MCP-level auth on the endpoint so a verified principal exists; see
+`docs/events-subsystem-design.md` §11.4 for the deployment identity assessment.
 
 ### Delivery modes
 
 - **Webhook (ChatGPT-compatible wire):** `events/list`, `events/subscribe`,
-  `events/unsubscribe` as the `io.modelcontextprotocol/events` beta extension, advertised in
-  both legacy `initialize` and 2026-07-28 `server/discover` capabilities. Delivery is
-  webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only callbacks,
-  fresh single-use challenge verification, Standard Webhooks HMAC-SHA256 signatures with
-  `webhook-id == eventId`, SSRF-safe dial-by-IP with TLS hostname preservation, no redirects,
-  bounded retries with backoff + jitter, per-subscriber and global quotas, TTL expiry and
-  unsubscribe revocation.
+  `events/unsubscribe` as the `io.modelcontextprotocol/events` beta extension, with the
+  documented OpenAI MCP Events contract: `capabilities.events` advertised in both legacy
+  `initialize` and 2026-07-28 `server/discover` results; `events/list` returns event
+  definitions (`name`/`description`/`delivery`/`inputSchema`/`payloadSchema`);
+  `events/subscribe` takes `{name, arguments, delivery: {mode, url, secret}, ttlMs?}` and
+  returns `{id, refreshBefore, cursor, truncated}`; `events/unsubscribe` takes
+  `{name, arguments, delivery: {mode, url}}` and returns `{}` (idempotent, authorized).
+  Delivery is webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only
+  callbacks, fresh single-use challenge verification (`msg_verification_*` webhook ids,
+  `X-MCP-Subscription-Id` correlation header), Standard Webhooks HMAC-SHA256 signatures with
+  `webhook-id == eventId`, secret rotation through a bounded dual-signature window,
+  SSRF-safe dial-by-IP with TLS hostname preservation, no redirects, bounded retries with
+  backoff + jitter, per-subscriber and global quotas, TTL expiry and unsubscribe revocation.
+  The pre-contract generic shapes stay on an explicit compatibility route (subscribe by
+  `callback_url`, unsubscribe by `subscription_id`, `events/list` with `view: "state"`).
 - **Poll (universal fallback):** `kanban_events_poll` for tool-only clients (Claude
   connectors, Qwen Code, generic MCP clients), with the same envelopes and cursor semantics.
 - Bridges for Claude Code channels, Codex app-server and OpenCode are separate opt-in
