@@ -215,16 +215,26 @@ class WebhookSender:
     # --- delivery ----------------------------------------------------------------
 
     async def deliver(self, subscriber: Subscriber, envelope: dict[str, Any]) -> tuple[str, Optional[int]]:
-        """One delivery attempt outcome: delivered | retry | drop."""
+        """One delivery attempt outcome: delivered | retry | quota | drop.
+
+        ``retry`` consumes the hub's finite retry budget; ``quota`` defers
+        without consuming it (finding F5). Verification follows the bounded
+        cache contract only (finding F4): a successful challenge is trusted
+        while its bounded window is open and never by a persistent flag alone.
+        """
         if not subscriber.callback_url or not validate_secret(subscriber.secret or ""):
             return "drop", None
         if not self._quota_ok(subscriber.id):
-            return "retry", None
+            return "quota", None
         if subscriber.delivery == "webhook":
             cache_key = f"{subscriber.principal or 'cred'}|{subscriber.callback_url}"
-            verified = (self.store is not None and self.store.get_verification(cache_key, self._clock())) \
-                or subscriber.verified
+            now = self._clock()
+            verified = bool(self.store is not None
+                            and self.store.get_verification(cache_key, now))
+            if not verified and subscriber.verified and subscriber.verified_until is not None:
+                verified = now < subscriber.verified_until  # bounded persistent cache
             if not verified:
+                # Expired or absent proof: re-challenge before transmitting.
                 ok, _reason, _status = await self.verify_endpoint(subscriber)
                 if not ok:
                     return "drop", None

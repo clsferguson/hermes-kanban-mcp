@@ -142,8 +142,22 @@ class SubscriberStore:
         self._outbox: dict[str, list[dict[str, Any]]] = {}
         self._audit: list[dict[str, Any]] = []
         self._verification_cache: dict[str, float] = {}
+        self._batch_depth = 0
         self.counters: dict[str, int] = {}
         self._load()
+
+    # --- batched persistence (atomic multi-phase writes) ----------------------
+
+    def begin_batch(self) -> None:
+        """Defer every ``save()`` until the matching ``end_batch`` commits, so
+        board-log rows, outbox fan-out and cursors persist all-or-nothing
+        (crash between phases replays idempotently instead of half-landing)."""
+        self._batch_depth += 1
+
+    def end_batch(self, commit: bool = True) -> None:
+        self._batch_depth = max(0, self._batch_depth - 1)
+        if commit and self._batch_depth == 0:
+            self.save()
 
     # --- persistence ------------------------------------------------------
 
@@ -164,6 +178,8 @@ class SubscriberStore:
         self._verification_cache = data.get("verification_cache", {})
 
     def save(self) -> None:
+        if self._batch_depth > 0:
+            return  # deferred: the batch commits atomically at end_batch
         data = {
             "version": 1,
             "subscribers": [s.to_dict() for s in self._subscribers.values()],
@@ -297,8 +313,15 @@ class SubscriberStore:
 
     def record_board_event(self, board: str, envelope: dict[str, Any]) -> int:
         entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
-        entry["events"].append(envelope)
         row_cursor = (envelope.get("data") or {}).get("cursor")
+        if any(item.get("eventId") == envelope["eventId"] for item in entry["events"]):
+            # Replay idempotence (at-least-once): an identical row is already
+            # retained; only the high-water cursor may still move forward.
+            if isinstance(row_cursor, int):
+                entry["cursor"] = max(entry["cursor"], row_cursor)
+            self.save()
+            return entry["cursor"]
+        entry["events"].append(envelope)
         if isinstance(row_cursor, int):
             entry["cursor"] = max(entry["cursor"], row_cursor)
         if len(entry["events"]) > POLL_LOG_MAX:
@@ -306,25 +329,53 @@ class SubscriberStore:
         self.save()
         return entry["cursor"]
 
+    def record_batch_cursor(self, board: str, cursor: int) -> int:
+        """Persist the upstream batch cursor (acknowledged tail position), so
+        reconnects and restarts resume past every processed row — including
+        batches whose rows were all suppressed/filtered (no silent loss)."""
+        entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
+        if isinstance(cursor, int):
+            entry["cursor"] = max(entry["cursor"], cursor)
+        self.save()
+        return entry["cursor"]
+
     def poll(self, board: str, since: Optional[int], scope: SubscriptionScope,
              limit: int = 50) -> dict[str, Any]:
         """Cursor-based read for poll clients. Returns matching envelopes with
         ``next_cursor`` and ``truncated`` when the cursor fell outside the
-        retained window (SEP-3415-style semantics, design §5.4)."""
+        retained window (SEP-3415-style semantics, design §5.4).
+
+        Paging contract: ascending resume. ``next_cursor`` is the cursor of
+        the last returned event, so repeated polls with ``since=next_cursor``
+        walk every match exactly once — scope-filtered pages never skip
+        later matches and never jump to the board high-water. An empty page
+        advances past already-scanned (filtered) candidates. ``truncated`` is
+        informational: the cursor fell before the retained window, so rows
+        older than ``oldest`` may have been evicted; resume still walks the
+        retained window ascending (nothing retained is skipped)."""
         from hermes_kanban_mcp.events.filters import matches
 
         entry = self._boards.get(board, {"events": [], "cursor": 0})
         events = entry["events"]
-        oldest = (events[0].get("data") or {}).get("cursor") if events else None
+        row_cursors = [(e.get("data") or {}).get("cursor") for e in events]
+        int_cursors = [c for c in row_cursors if isinstance(c, int)]
+        oldest = min(int_cursors) if int_cursors else None
         truncated = bool(since is not None and oldest is not None and since < oldest)
-        candidates = events if since is None else [
-            e for e in events if isinstance((e.get("data") or {}).get("cursor"), int)
-            and e["data"]["cursor"] > since
-        ]
+        candidates = [e for e in events
+                      if isinstance((e.get("data") or {}).get("cursor"), int)
+                      and (since is None or e["data"]["cursor"] > since)]
+        candidates.sort(key=lambda e: e["data"]["cursor"])
         matched = [e for e in candidates if matches(scope, e)]
-        matched = matched[-limit:]
-        next_cursor = entry["cursor"]
-        return {"events": matched, "next_cursor": next_cursor, "truncated": truncated,
+        page = matched[:limit]
+        if page:
+            next_cursor = page[-1]["data"]["cursor"]
+        elif candidates:
+            next_cursor = max(e["data"]["cursor"] for e in candidates)  # filtered rows scanned
+        elif since is not None:
+            next_cursor = max(since, entry["cursor"])  # stable: never move backwards
+        else:
+            next_cursor = entry["cursor"]
+        return {"events": page, "next_cursor": next_cursor, "truncated": truncated,
                 "retained": len(events), "nextPollMs": 1000}
 
     def board_cursor(self, board: str) -> int:
@@ -369,6 +420,17 @@ class SubscriberStore:
                 item["attempts"] += 1
                 item["next_try"] = time.time() + delay
                 item["last_status"] = status
+        self.save()
+
+    def defer_retry(self, sid: str, event_id: str, delay: float,
+                    status: Optional[int] = None) -> None:
+        """Reschedule without consuming the finite retry budget (quota-blocked
+        deliveries: the event is deferred, not attempted-and-failed)."""
+        for item in self._outbox.get(sid, []):
+            if item["event_id"] == event_id:
+                item["next_try"] = time.time() + delay
+                if status is not None:
+                    item["last_status"] = status
         self.save()
 
     def drop(self, sid: str, event_id: str, status: Optional[int]) -> None:
@@ -460,7 +522,8 @@ def _iso(epoch: Optional[float]) -> Optional[str]:
 
 def _error_category(outcome: str, status: Optional[int]) -> Optional[str]:
     """Map a delivery outcome to the ext-events ``WebhookErrorCategory`` enum."""
-    if outcome == "delivered":
+    if outcome in ("delivered", "quota"):
+        # quota: deferred without an attempt — not a delivery failure.
         return None
     if status is None:
         return "connection_refused"

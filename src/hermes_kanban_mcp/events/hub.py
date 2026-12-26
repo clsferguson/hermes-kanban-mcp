@@ -66,24 +66,41 @@ class EventHub:
 
     def feed_rows(self, board: str, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         """Normalize raw ``task_events`` rows into envelopes, persist them to
-        the board poll log and fan out to matching webhook subscribers."""
+        the board poll log and fan out to matching webhook subscribers.
+
+        The whole batch commits atomically (one deferred save): a crash
+        between the board-log write and the outbox fan-out leaves the store
+        at its pre-batch state, so the tailer's replay is idempotent and no
+        webhook event is silently lost (finding F6)."""
         envelopes: list[dict[str, Any]] = []
-        for row in rows:
-            envelope = make_envelope(board, row)
-            if envelope is None:
-                self._bump("suppressed")
-                continue
-            self.store.record_board_event(board, envelope)
-            self._bump("normalized")
-            self._route(envelope)
-            envelopes.append(envelope)
+        self.store.begin_batch()
+        committed = False
+        try:
+            for row in rows:
+                envelope = make_envelope(board, row)
+                if envelope is None:
+                    self._bump("suppressed")
+                    continue
+                self.store.record_board_event(board, envelope)
+                self._bump("normalized")
+                self._route(envelope)
+                envelopes.append(envelope)
+            committed = True
+        finally:
+            self.store.end_batch(commit=committed)
         return envelopes
 
     def emit_resync(self, board: str, previous_cursor: Any) -> dict[str, Any]:
         envelope = make_resync_envelope(board, previous_cursor, "ids restarted")
-        self.store.record_board_event(board, envelope)
-        self._route(envelope)
-        self._bump("resynced")
+        self.store.begin_batch()
+        committed = False
+        try:
+            self.store.record_board_event(board, envelope)
+            self._route(envelope)
+            self._bump("resynced")
+            committed = True
+        finally:
+            self.store.end_batch(commit=committed)
         return envelope
 
     def _route(self, envelope: dict[str, Any]) -> None:
@@ -116,34 +133,56 @@ class EventHub:
     async def drain(self) -> None:
         """One drain pass: flush bridge queues, then deliver every pending
         outbox item whose subscriber still passes the delivery-time checks
-        (scope, credential, TTL)."""
+        (scope, credential, TTL).
+
+        Eligibility is rechecked against current store state immediately
+        before EVERY send (design §6.2): a subscriber revoked or TTL-expired
+        during an earlier awaited delivery stops receiving at the next item —
+        the in-flight guarantee is that a send already started completes, and
+        nothing after it is transmitted. Revoked outboxes are never
+        resurrected (``revoke`` pops them; the recheck stops the loop)."""
         import time as _time
 
-        now = _time.time()
         await self._flush_bridges()
         if self.sender is None:
             return
-        self.store.expire_sweep(now)
+        self.store.expire_sweep(_time.time())
+        bound = getattr(self.sender, "max_attempts", None)  # documented finite retry bound
         for subscriber in self.store.list(delivery="webhook"):
-            if subscriber.revoked or subscriber.expired(now):
-                continue
-            for item in self.store.pending(subscriber.id, now):
-                outcome, status = await self.sender.deliver(subscriber, item["envelope"])
+            for item in self.store.pending(subscriber.id, _time.time()):
                 event_id = item["event_id"]
-                self.store.note_delivery(subscriber.id, outcome, status)
+                current = self.store.get(subscriber.id)
+                now = _time.time()
+                if current is None or current.revoked or current.expired(now):
+                    break  # revoked/expired mid-drain: deliver nothing further
+                outcome, status = await self.sender.deliver(current, item["envelope"])
+                self.store.note_delivery(current.id, outcome, status)
                 if outcome == "delivered":
-                    self.store.mark_delivered(subscriber.id, event_id, status)
-                    self.store.audit(subscriber.id, event_id, "delivered", status,
+                    self.store.mark_delivered(current.id, event_id, status)
+                    self.store.audit(current.id, event_id, "delivered", status,
                                      item["attempts"] + 1)
-                    subscriber.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
+                    current.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
                     self._bump("delivered")
-                elif outcome == "retry":
+                elif outcome == "quota":
+                    # Quota-blocked: defer without consuming the retry budget.
                     delay = self.sender.retry_delay(item["attempts"] + 1)
-                    self.store.schedule_retry(subscriber.id, event_id, delay, status)
-                    self.store.audit(subscriber.id, event_id, "retry", status, item["attempts"] + 1)
-                    self._bump("retried")
+                    self.store.defer_retry(current.id, event_id, delay, status)
+                    self.store.audit(current.id, event_id, "quota_deferred", status,
+                                     item["attempts"])
+                    self._bump("quota_deferred")
+                elif outcome == "retry":
+                    next_attempts = item["attempts"] + 1
+                    if bound is not None and next_attempts >= bound:
+                        # Finite bound reached: drop-and-audit, never runaway.
+                        self.store.drop(current.id, event_id, status)
+                        self._bump("dropped")
+                    else:
+                        delay = self.sender.retry_delay(next_attempts)
+                        self.store.schedule_retry(current.id, event_id, delay, status)
+                        self.store.audit(current.id, event_id, "retry", status, next_attempts)
+                        self._bump("retried")
                 else:
-                    self.store.drop(subscriber.id, event_id, status)
+                    self.store.drop(current.id, event_id, status)
                     self._bump("dropped")
 
     async def _drain_loop(self) -> None:
@@ -165,7 +204,7 @@ class EventHub:
             board=board,
             since=self.store.board_cursor(board) or None,
             token=self.token,
-            on_batch=lambda events, cursor: self._on_batch(board, events),
+            on_batch=lambda events, cursor: self._on_batch(board, events, cursor),
             on_reset=lambda prev: self._on_reset(board, prev),
             latest_event_fetcher=self.latest_event_fetcher,
             ws_factory=self.ws_factory,
@@ -174,8 +213,21 @@ class EventHub:
         self._tails[board] = tail
         return tail
 
-    def _on_batch(self, board: str, events: list[dict[str, Any]]) -> None:
-        self.feed_rows(board, events)
+    def _on_batch(self, board: str, events: list[dict[str, Any]],
+                  cursor: Optional[int]) -> None:
+        """Acknowledge one upstream batch: rows are normalized, fanned out and
+        the batch cursor is persisted in the SAME atomic commit, so a crash
+        anywhere in the batch replays idempotently from the last committed
+        position — never half-landed (findings F1, F6)."""
+        self.store.begin_batch()
+        committed = False
+        try:
+            self.feed_rows(board, events)
+            if isinstance(cursor, int):
+                self.store.record_batch_cursor(board, cursor)
+            committed = True
+        finally:
+            self.store.end_batch(commit=committed)
         self._bump("batches")
 
     async def _on_reset(self, board: str, previous_cursor: Any) -> None:
@@ -216,3 +268,11 @@ class EventHub:
             except (asyncio.CancelledError, Exception):
                 pass
         self._tasks.clear()
+        sender = self.sender
+        if sender is not None:
+            aclose = getattr(sender, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
