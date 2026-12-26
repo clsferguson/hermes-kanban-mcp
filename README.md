@@ -174,12 +174,21 @@ A small race remains: the status could change between the read and the PATCH.
 
 `kanban_bulk_update` bypasses these guards by design (it can complete, reopen, reclaim or
 archive many tasks at once). Set `HERMES_KANBAN_BULK_STRICT=true` (or `--bulk-strict`) to make
-it reject any operation whose per-verb tool is disabled — the per-verb guards then apply to
-bulk too. Default off preserves the documented bypass.
+it reject any operation whose per-verb tools are disabled — the per-verb guards then apply to
+bulk too. The check is state-sensitive and fails closed: the bulk endpoint carries no per-id
+status guard, so a target status requires ALL the per-verb tools the core dispatch can invoke
+for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled), and
+`result`/`summary`/`metadata` are required only of the verb that consumes them for the
+payload's status (`done` → complete, `review` → request_review). Default off preserves the
+documented bypass.
 
 `kanban_create` always files into Triage and has no assignee argument, so you can enable it
 without allowing dispatch. `kanban_create_task` has every option; an assigned, ungated task
-lands in `ready` and can be picked up by a worker immediately.
+lands in `ready` and can be picked up by a worker immediately. Its four newer options
+(`completion_contract`, `initial_status`, `max_retries`, `branch_name`) are refused before
+creation unless the Hermes OpenAPI probe positively establishes that this core's
+`CreateTaskBody` accepts them — never create-then-detect, which would let the dispatcher race
+a silently dropped field.
 
 ## Configuration
 
@@ -193,7 +202,7 @@ lands in `ready` and can be picked up by a worker immediately.
 | `HERMES_LLM_TIMEOUT` | `--llm-timeout` | `180`        | Timeout for the auxiliary-LLM tools (specify, decompose, estimate). |
 | `HERMES_KANBAN_TOOLS` | `--tools`     | all tools     | Allowlist: names, globs, `@core`, `@readonly`, `@all`. |
 | `HERMES_KANBAN_EXCLUDE_TOOLS` | `--exclude-tools` | none | Denylist, same syntax. |
-| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tool is disabled. |
+| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tools are disabled (state-sensitive fail-closed union). |
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
 | `MCP_PORT`          | `--port`        | `8000`        | Port for the HTTP transports. The MCP endpoint path is `/mcp`. |

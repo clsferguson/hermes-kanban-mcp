@@ -24,9 +24,14 @@ PREFIX = "/api/plugins/kanban"
 
 
 class FakeHermes:
-    def __init__(self, token: Optional[str] = "secret", mount: str = ""):
+    def __init__(self, token: Optional[str] = "secret", mount: str = "",
+                 create_api: str = "supported"):
         self.token = token
         self.mount = mount.rstrip("/")
+        # "supported": new core (CreateTaskBody accepts the four gap fields);
+        # "legacy": old core (OpenAPI lacks them and create drops them, as Pydantic does);
+        # "noschema": capability cannot be established (OpenAPI 404s).
+        self.create_api = create_api
         self.tasks: dict[str, dict[str, Any]] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
         self.events: dict[str, list[dict[str, Any]]] = {}
@@ -64,6 +69,28 @@ class FakeHermes:
     def calls(self, method: str, path_suffix: str = "") -> list[httpx.Request]:
         return [r for r in self.requests if r.method == method and r.url.path.endswith(path_suffix)]
 
+    # CreateTaskBody fields every core accepts (plugin_api.py), plus the four newer gap fields
+    # only when create_api="supported" — the fake reproduces the Pydantic ignore-extras drop.
+    _CREATE_BASE_FIELDS = ("title", "body", "assignee", "tenant", "priority", "workspace_kind",
+                           "workspace_path", "parents", "triage", "idempotency_key",
+                           "max_runtime_seconds", "skills", "goal_mode", "goal_max_turns",
+                           "model_override", "provider_override", "reasoning_effort",
+                           "project_id")
+    _CREATE_GAP_FIELDS = ("completion_contract", "initial_status", "max_retries", "branch_name")
+
+    def _openapi(self) -> httpx.Response:
+        if self.create_api == "noschema":
+            return httpx.Response(404, json={"detail": "Not Found"})
+        props = {f: {"type": "string"} for f in self._CREATE_BASE_FIELDS}
+        if self.create_api == "supported":
+            props.update({f: {"type": ["string", "integer", "object"]}
+                          for f in self._CREATE_GAP_FIELDS})
+        return httpx.Response(200, json={
+            "openapi": "3.1.0",
+            "paths": {PREFIX + "/tasks": {"post": {"requestBody": {"content": {
+                "application/json": {"schema": {"$ref": "#/components/schemas/CreateTaskBody"}}}}}}},
+            "components": {"schemas": {"CreateTaskBody": {"properties": props}}}})
+
     # --- routing ----------------------------------------------------------
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -74,6 +101,8 @@ class FakeHermes:
         if self.token and request.headers.get("authorization") != f"Bearer {self.token}":
             return httpx.Response(401, json={"detail": "Unauthorized"})
         path = request.url.path
+        if request.method == "GET" and path == self.mount + "/openapi.json":
+            return self._openapi()
         base = self.mount + PREFIX
         if not path.startswith(base):
             return httpx.Response(404, json={"detail": "Not Found"})
@@ -170,6 +199,10 @@ class FakeHermes:
             "runs": self.runs.get(tid, [])})
 
     def _create(self, body: dict[str, Any]) -> httpx.Response:
+        if self.create_api != "supported":
+            # Legacy cores silently drop the gap fields (Pydantic ignore-extras), so a parked
+            # status or contract never reaches the task — the create-then-detect hazard.
+            body = {k: v for k, v in body.items() if k not in self._CREATE_GAP_FIELDS}
         if not (body.get("title") or "").strip():
             return httpx.Response(400, json={"detail": "title is required"})
         status = "triage" if body.get("triage") else ("ready" if body.get("assignee") else "todo")

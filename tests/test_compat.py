@@ -1,9 +1,11 @@
 """Regression tests for the compatibility and context-efficiency changes (card t_fd7ef467).
 
-Covers: kanban_create_task pass-through of the Hermes CreateTaskBody gap fields
-(completion_contract / initial_status / max_retries / branch_name), compact-by-default
-kanban_show sections with opt-in `expand`, kanban_bulk_update strict mode, kanban_projects
-all_agents, kanban_list client-side skip/search, and pinned bound/error-handling checks.
+Covers: kanban_create_task gap fields (completion_contract / initial_status / max_retries /
+branch_name) — forwarded when the OpenAPI probe establishes support, refused before POST when
+the legacy core drops them or capability is unestablishable; compact-by-default
+kanban_show sections with opt-in `expand`; state-sensitive kanban_bulk_update strict mode;
+kanban_projects all_agents; kanban_list client-side skip/search; pinned bounds and
+error-handling checks.
 """
 
 from __future__ import annotations
@@ -67,6 +69,47 @@ async def test_invalid_initial_status_rejected(mcp_client, hermes):
     assert err  # Literal["running", "blocked"] enforced by the tool schema
 
 
+async def test_create_task_refuses_gap_fields_on_legacy_core():
+    # Legacy core: OpenAPI lacks the gap fields -> refused BEFORE POST (no task created, no
+    # dispatch race on derived status); a plain create keeps working unchanged, so old and
+    # supported APIs both stay compatible when no new option is requested.
+    hermes = FakeHermes(create_api="legacy")
+    async with Client(_server(hermes)) as client:
+        err, text = await call(client, "kanban_create_task",
+                               {"title": "parked", "initial_status": "blocked"})
+        assert err and "initial_status" in text
+        assert not hermes.calls("POST", "/tasks")
+        assert hermes.tasks == {}
+        err2, out = await call(client, "kanban_create_task", {"title": "plain"})
+        assert not err2, out
+        assert out["status"] == "todo"
+        assert "initial_status" not in sent_json(hermes.calls("POST", "/tasks")[-1])
+
+
+async def test_create_task_probe_unavailable_fails_closed():
+    # Capability that cannot be established is treated as unsupported (fail closed).
+    hermes = FakeHermes(create_api="noschema")
+    async with Client(_server(hermes)) as client:
+        err, text = await call(client, "kanban_create_task", {"title": "x", "max_retries": 2})
+        assert err and "max_retries" in text
+        assert not hermes.calls("POST", "/tasks")
+        err2, out = await call(client, "kanban_create_task", {"title": "plain"})
+        assert not err2, out
+
+
+async def test_create_task_refusal_lists_every_unsupported_field():
+    hermes = FakeHermes(create_api="legacy")
+    async with Client(_server(hermes)) as client:
+        err, text = await call(client, "kanban_create_task",
+                               {"title": "x", "initial_status": "blocked", "branch_name": "b",
+                                "workspace_kind": "worktree", "completion_contract": "o/r",
+                                "max_retries": 1})
+        assert err
+        for field in ("initial_status", "branch_name", "completion_contract", "max_retries"):
+            assert field in text
+        assert not hermes.calls("POST", "/tasks")
+
+
 # --- kanban_show: compact sections with opt-in expand ------------------------------------
 
 def _seed_sections(hermes: FakeHermes, tid: str, n_comments: int = 0, n_runs: int = 0,
@@ -120,13 +163,59 @@ async def test_show_small_task_unchanged(mcp_client, hermes):
 
 def test_bulk_policy_mapping():
     assert _bulk_policy_violations({"status": "done"}, {"kanban_complete"}) == []
-    v = _bulk_policy_violations({"status": "done", "archive": True}, {"kanban_list"})
+    v = _bulk_policy_violations({"status": "done"}, {"kanban_list"})
     assert any("kanban_complete" in x for x in v)
+    v = _bulk_policy_violations({"archive": True}, {"kanban_list"})
     assert any("kanban_archive" in x for x in v)
-    # ready may be satisfied by move, reopen-review or reclaim
-    assert _bulk_policy_violations({"status": "ready"}, {"kanban_reclaim"}) == []
-    assert _bulk_policy_violations({"assignee": "dev", "reclaim_first": True}, {"kanban_assign"})
     assert _bulk_policy_violations({"priority": 3}, {"kanban_edit"}) == []
+    assert _bulk_policy_violations({"assignee": "dev", "reclaim_first": True}, {"kanban_assign"})
+
+
+def test_bulk_policy_ready_fails_closed_union():
+    # ready reaches the core via unblock (blocked/scheduled), reopen_review (review),
+    # reopen (done/archived), reclaim (running) or move (else): strict mode requires ALL of
+    # them, because BulkTaskBody has no per-id status guard to authorize narrowly without
+    # racing the dispatcher between any pre-read and the POST.
+    all_ready = {"kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim",
+                 "kanban_unblock"}
+    assert _bulk_policy_violations({"status": "ready"}, all_ready) == []
+    v = _bulk_policy_violations({"status": "ready"}, all_ready - {"kanban_unblock"})
+    assert any("kanban_unblock" in x for x in v)
+    assert any("needs all of" in x for x in v)
+    # todo/triage unions fail closed the same way.
+    assert _bulk_policy_violations({"status": "todo"},
+                                   {"kanban_move", "kanban_reopen", "kanban_reopen_review",
+                                    "kanban_reclaim"}) == []
+    assert _bulk_policy_violations({"status": "triage"}, {"kanban_move"})
+
+
+def test_bulk_policy_handoff_fields_resolve_by_status():
+    # result/summary/metadata are consumed only by the done (complete) and review
+    # (request_review) handlers: a legitimate review must not need kanban_complete, and
+    # without a done/review status the core ignores the fields (nothing is bypassed).
+    assert _bulk_policy_violations({"status": "review", "summary": "s"},
+                                   {"kanban_request_review"}) == []
+    assert _bulk_policy_violations({"status": "done", "result": "r", "metadata": {"a": 1}},
+                                   {"kanban_complete"}) == []
+    assert _bulk_policy_violations({"status": "done", "summary": "s"}, {"kanban_request_review"})
+    assert _bulk_policy_violations({"summary": "s", "metadata": {"a": 1}}, set()) == []
+
+
+def test_bulk_policy_reclaim_first_disambiguated():
+    # core reassign_task(reclaim_first=True) -> reclaim_task + assign_task: the task-scoped
+    # reclaim verb only (not terminate, which is run-scoped), and only when assignee is set —
+    # the core ignores the flag otherwise.
+    assert _bulk_policy_violations({"assignee": "dev", "reclaim_first": True},
+                                   {"kanban_assign", "kanban_reclaim"}) == []
+    assert _bulk_policy_violations({"assignee": "dev", "reclaim_first": True}, {"kanban_assign"})
+    assert _bulk_policy_violations({"reclaim_first": True}, set()) == []
+
+
+def test_bulk_policy_archive_precedence_and_unknown_status():
+    # core precedence: archive=True skips the status verb; an unmapped status fails closed.
+    assert _bulk_policy_violations({"archive": True, "status": "done"}, {"kanban_archive"}) == []
+    v = _bulk_policy_violations({"status": "running"}, {"kanban_move"})
+    assert any("no per-verb mapping" in x for x in v)
 
 
 async def test_bulk_strict_rejects_disabled_verbs(hermes):
@@ -151,6 +240,18 @@ async def test_bulk_strict_allows_enabled_verbs(hermes):
         err, out = await call(client, "kanban_bulk_update", {"ids": ["t_a"], "status": "done"})
         assert not err, out
         assert hermes.calls("POST", "/tasks/bulk")
+
+
+async def test_bulk_strict_refusal_mutates_nothing(hermes):
+    # A refused call must not touch the board at all: the strict check runs before the POST,
+    # and the per-verb tools' guards are bypassed only by an ALLOWED bulk.
+    hermes.add("a", id="t_a")
+    async with Client(_server(hermes, enabled=["@core", "kanban_bulk_update"],
+                              bulk_strict=True)) as client:
+        err, text = await call(client, "kanban_bulk_update", {"ids": ["t_a"], "status": "ready"})
+        assert err and "kanban_reopen_review" in text and "strict" in text
+        assert not hermes.calls("POST", "/tasks/bulk")
+        assert hermes.tasks["t_a"]["status"] == "todo"
 
 
 def test_env_bool_parsing():
