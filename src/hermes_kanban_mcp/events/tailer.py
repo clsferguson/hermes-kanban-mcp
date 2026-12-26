@@ -117,6 +117,12 @@ class EventTail:
                         result = self.on_batch(events, cursor)
                         if asyncio.iscoroutine(result):
                             await result
+                        # Resume cursor advances only on a successfully
+                        # acknowledged batch: a reconnect then replays exactly
+                        # the unacknowledged remainder — never the stale range,
+                        # never the events that arrived while disconnected.
+                        if isinstance(cursor, int) and (self.since is None or cursor > self.since):
+                            self.since = cursor
                         if not events and self.on_reset is not None and await self._reset_detected(cursor):
                             result = self.on_reset(self.since or 0)
                             if asyncio.iscoroutine(result):

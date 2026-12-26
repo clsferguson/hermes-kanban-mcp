@@ -224,7 +224,9 @@ async def test_quota_blocks_storm(tmp_path):
     envelope = {"eventId": "e", "name": "n", "timestamp": "t", "data": {}, "cursor": "c"}
     await sender.verify_endpoint(sub)
     results = [await sender.deliver(sub, envelope) for _ in range(61)]
-    assert results[-1][0] == "retry"  # per-subscriber quota exhausted -> retry later
+    # Per-subscriber quota exhausted -> deferred without consuming the retry
+    # budget (finding F5); the hub reschedules it via defer_retry.
+    assert results[-1][0] == "quota"
     await sender.aclose()
 
 @pytest.mark.anyio
