@@ -121,7 +121,7 @@ def test_meta_startup_handshake(live_fake):
                                                "HERMES_KANBAN_META_TOOLS": "true"},
                        capture_output=True, text=True, timeout=30)
     assert "meta-tool mode active" in r.stderr
-    assert "49 tools catalogued" in r.stderr
+    assert "50 tools catalogued" in r.stderr
 
 
 @pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
@@ -150,7 +150,7 @@ async def test_meta_flag_overrides_env(live_fake):
         "HERMES_KANBAN_META_TOOLS": "true"})
     async with Client(params) as client:
         names = {t.name for t in (await client.list_tools()).tools}
-        assert len(names) == 49 and "kanban_discover" not in names
+        assert len(names) == 50 and "kanban_discover" not in names
 
 
 @pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
@@ -208,7 +208,7 @@ async def test_docker_image(live_fake):
             try:
                 async with Client(f"http://127.0.0.1:{port}/mcp") as client:
                     names = {t.name for t in (await client.list_tools()).tools}
-                    assert len(names) == 49 and "kanban_complete" in names
+                    assert len(names) == 50 and "kanban_complete" in names
                     err, out = await call(client, "kanban_unblock", {"task_id": "t_seed"})
                     assert not err, out
                     assert out["status"] == "ready"

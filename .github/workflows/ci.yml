@@ -85,7 +85,7 @@ jobs:
           docker run --rm hermes-kanban-mcp:smoke \
             /app/.venv/bin/python -c "import websockets; print('websockets', websockets.__version__)"
 
-      - name: Events-enabled MCP smoke (51 tools + documented events contract)
+      - name: Events-enabled MCP smoke (52 tools + documented events contract)
         run: |
           set -euo pipefail
           docker run -d --rm --name mcp-events-smoke -p 127.0.0.1:8001:8000 \
@@ -96,7 +96,7 @@ jobs:
           trap 'docker rm -f mcp-events-smoke >/dev/null 2>&1 || true' EXIT
           deadline=$((SECONDS + 60))
           until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8001/mcp \
-              --expect-tools 51 --require-events; do
+              --expect-tools 52 --require-events; do
             if [ "$SECONDS" -ge "$deadline" ]; then
               docker logs mcp-events-smoke || true
               exit 1

@@ -417,7 +417,7 @@ ingest; the events cursor stayed 0). Both runtime `uv sync` steps now pass
 `--extra events`; the lockfile already pins `websockets` under the optional
 extra. The runtime feature remains **disabled by default** (`HERMES_KANBAN_EVENTS`
 opt-in): the extra is installed, not imported, until enabled mode opens tails.
-CI now smokes the events-enabled container (51 tools, `capabilities.events`,
+CI now smokes the events-enabled container (52 tools, `capabilities.events`,
 `events/list` definitions, fail-closed anonymous subscribe) and asserts the
 packaged image imports `websockets`.
 

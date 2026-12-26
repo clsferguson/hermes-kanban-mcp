@@ -260,6 +260,7 @@ async def test_link_and_unlink(mcp_client, hermes):
      "/tasks/T/home-subscribe/telegram", {}, None),
     ("kanban_home_unsubscribe", {"task_id": "T", "platform": "telegram"}, "DELETE",
      "/tasks/T/home-subscribe/telegram", {}, None),
+    ("kanban_notify_subs", {"task_id": "T"}, "GET", "/tasks/T/notify-subs", {}, None),
 ])
 async def test_simple_routes(tool, args, method, path, params, body):
     hermes = FakeHermes(token="secret")
@@ -386,3 +387,150 @@ async def test_upload_validation(mcp_client, hermes, args, msg):
 async def test_missing_attachment_404(mcp_client, hermes):
     err, text = await call(mcp_client, "kanban_get_attachment", {"attachment_id": 77})
     assert err and "404" in text
+
+
+# --- kanban_notify_subs (messaging subscription inspection) ---------------------------------
+
+async def test_notify_subs_route_and_board_param(mcp_client, hermes):
+    hermes.add("t", id="T")
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": "T", "board": "eng"})
+    assert not err, out
+    req = last(hermes, "GET", "/tasks/T/notify-subs")
+    assert req.url.params["board"] == "eng"
+    assert out["count"] == 0 and out["subscriptions"] == [] and out["info_partial"] is False
+
+
+async def test_notify_subs_default_board_scoping(hermes):
+    hermes.add("t", id="T")
+    http = HermesClient("http://h", token="secret", transport=hermes.transport, default_board="eng")
+    async with Client(build_server(http)) as client:
+        err, out = await call(client, "kanban_notify_subs", {"task_id": "T"})
+    assert not err, out
+    assert last(hermes, "GET", "/tasks/T/notify-subs").url.params["board"] == "eng"
+
+
+async def test_notify_subs_redacted_full_payload(mcp_client, hermes):
+    tid = hermes.add("t", id="T")
+    hermes.seed_home_channel("telegram", "HOMEC1", "")
+    hermes.seed_notify_sub(tid, platform="telegram", chat_id="HOMEC1", thread_id="",
+                           notifier_profile="dev", delivery_mode="notify+wake", chat_type="dm",
+                           delivery_metadata={"anchor": "***"}, created_at=11)
+    hermes.seed_notify_sub(tid, platform="discord", chat_id="SECRETCHAT", thread_id="SECRETTHREAD",
+                           notifier_profile="ops", delivery_mode="wake", chat_type="channel",
+                           user_id="SECRETUSER", created_at=12)
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": tid})
+    assert not err, out
+    assert out["count"] == 2 and out["truncated"] is False and out["info_partial"] is False
+    home_row, extra_row = out["subscriptions"]
+    assert home_row["matches_home"] is True and home_row["partial"] is False
+    assert home_row["delivery_mode"] == "notify+wake" and home_row["chat_type"] == "dm"
+    assert home_row["notifier_profile"] == "dev" and home_row["created_at"] == 11
+    assert extra_row["matches_home"] is False and extra_row["has_thread"] is True
+    assert extra_row["has_user_id"] is True
+    assert home_row["metadata_keys"] == ["anchor"]
+    wire = json.dumps(out)
+    for secret in ("HOMEC1", "SECRETCHAT", "SECRETTHREAD", "SECRETUSER", "SECRETVALUE"):
+        assert secret not in wire
+    assert set(home_row) == {"platform", "delivery_mode", "chat_type", "notifier_profile",
+                             "matches_home", "has_thread", "has_user_id", "metadata_keys",
+                             "created_at", "partial"}
+
+
+async def test_notify_subs_partial_row_not_fabricated(mcp_client, hermes):
+    tid = hermes.add("t", id="T")
+    hermes.seed_notify_sub(tid, platform="telegram", chat_id="C1", thread_id="",
+                           notifier_profile=None, chat_type=None, delivery_mode=None)
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": tid})
+    assert not err, out
+    row = out["subscriptions"][0]
+    assert row["partial"] is True and out["info_partial"] is True
+    assert row["delivery_mode"] is None and row["chat_type"] is None and row["notifier_profile"] is None
+
+
+async def test_notify_subs_missing_task_no_fallback(mcp_client, hermes):
+    err, text = await call(mcp_client, "kanban_notify_subs", {"task_id": "NOPE"})
+    assert err and "404" in text and "task NOPE not found" in text
+    assert not hermes.calls("GET", "/home-channels")  # task-not-found must not fall back
+
+
+async def test_notify_subs_legacy_core_fallback(mcp_client, hermes):
+    tid = hermes.add("t", id="T")
+    hermes.core_notify_route = False
+    hermes.seed_home_channel("telegram", "HOMEC1", "")
+    hermes.seed_notify_sub(tid, platform="telegram", chat_id="HOMEC1", thread_id="",
+                           notifier_profile="dev", delivery_mode="notify+wake", chat_type="dm")
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": tid})
+    assert not err, out
+    assert out["capability"] == "partial" and out["info_partial"] is True
+    assert out["count"] == 1
+    row = out["subscriptions"][0]
+    assert row["platform"] == "telegram" and row["subscribed"] is True and row["matches_home"] is True
+    # nothing fabricated: mode/profile/type/ids stay unknown
+    assert row["delivery_mode"] is None and row["chat_type"] is None
+    assert row["notifier_profile"] is None and row["partial"] is True
+    assert row["has_thread"] is None and row["has_user_id"] is None and row["metadata_keys"] is None
+    assert "HOMEC1" not in json.dumps(out)
+    fb = last(hermes, "GET", "/home-channels")
+    assert fb.url.params["task_id"] == tid
+    assert "route" in out["note"] and "not verified" in out["note"]
+
+
+async def test_notify_subs_legacy_fallback_missing_task_not_masked(mcp_client, hermes):
+    hermes.core_notify_route = False
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": "NOPE"})
+    assert not err, out
+    assert out["capability"] == "partial"
+    assert out["count"] == 0 and all(r["subscribed"] is False for r in out["subscriptions"])
+
+
+async def test_notify_subs_truncation(mcp_client, hermes):
+    tid = hermes.add("t", id="T")
+    for i in range(60):
+        hermes.seed_notify_sub(tid, platform="telegram", chat_id=f"C{i}", thread_id="",
+                               notifier_profile="dev", chat_type="dm", delivery_mode="notify")
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": tid})
+    assert not err, out
+    assert out["count"] == 50 and out["truncated"] is True
+
+
+async def test_notify_subs_seg_encoding(mcp_client, hermes):
+    hermes.add("t", id="T")
+    await call(mcp_client, "kanban_notify_subs", {"task_id": "../board"})
+    assert last(hermes, "GET").url.raw_path.endswith(b"/tasks/..%2Fboard/notify-subs")
+
+
+async def test_notify_subs_auth_error_propagates(hermes):
+    tid = hermes.add("t", id="T")
+    http = HermesClient("http://h", transport=hermes.transport)  # no token -> fake 401s
+    async with Client(build_server(http)) as client:
+        err, text = await call(client, "kanban_notify_subs", {"task_id": tid})
+    assert err and "401" in text
+
+
+async def test_notify_subs_selection_policy(hermes):
+    http = HermesClient("http://h", token="secret", transport=hermes.transport)
+    server = build_server(http, disabled=["kanban_notify*"])
+    async with Client(server) as client:
+        assert "kanban_notify_subs" not in {t.name for t in (await client.list_tools()).tools}
+    server = build_server(http, enabled=["@readonly"])
+    async with Client(server) as client:
+        assert "kanban_notify_subs" in {t.name for t in (await client.list_tools()).tools}
+
+
+async def test_notify_subs_discovery_meta_parity(hermes):
+    tid = hermes.add("t", id="T")
+    hermes.seed_notify_sub(tid, platform="telegram", chat_id="C1", thread_id="",
+                           notifier_profile="dev", chat_type="dm", delivery_mode="notify")
+    http = HermesClient("http://hermes.test:9119", token=hermes.token, transport=hermes.transport)
+    async with Client(build_server(http, meta_tools=True)) as client:
+        err, out = await call(client, "kanban_discover", {"category": "notifications"})
+        assert not err, out
+        assert "kanban_notify_subs" in [t["name"] for t in out["tools"]]
+        err, out = await call(client, "kanban_call", {"tool": "kanban_notify_subs", "args": {"task_id": tid}})
+        assert not err, out
+        assert out["count"] == 1
+
+
+async def test_notify_subs_guide_mentions_tool(mcp_client):
+    err, out = await call(mcp_client, "kanban_guide_get", {"topic": "notifications"})
+    assert not err and "kanban_notify_subs" in out["content"]

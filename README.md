@@ -3,7 +3,7 @@
 An MCP server for a self-hosted [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 Kanban board, through the dashboard's HTTP API (`/api/plugins/kanban/*`).
 
-It wraps every **agent-facing** route of Hermes' Kanban plugin API in 47 tools, enough for
+It wraps every **agent-facing** route of Hermes' Kanban plugin API in 48 tools, enough for
 creating, working and debugging tickets. `tests/test_coverage.py` checks this against Hermes
 v0.23.6. A few routes are left out on purpose:
 
@@ -45,7 +45,7 @@ toggles. Only enable it for agents you'd also trust with `kanban_complete` and `
 
 ## Discovery mode (optional)
 
-`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 49-tool typed surface to two meta
+`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 50-tool typed surface to two meta
 tools, for clients that struggle with a large tool list:
 
 - `kanban_discover(query, category)` — searches the tool catalog: names, descriptions, input
@@ -162,6 +162,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_home_channels` | `GET /home-channels` | read-only | Messaging platforms with a configured home channel (Telegram, Discord, ...). |
 | `kanban_home_subscribe` | `POST /tasks/{task_id}/home-subscribe/{platform}` | write | Send a task's updates to a platform's home channel. |
 | `kanban_home_unsubscribe` | `DELETE /tasks/{task_id}/home-subscribe/{platform}` | write | Stop sending a task's updates to a platform's home channel. |
+| `kanban_notify_subs` | `GET /tasks/{task_id}/notify-subs` | read-only | Every messaging subscription for a task: platform, delivery mode, chat type, notifier profile, home match; destination ids redacted. Falls back to a labelled partial home-channel view on older cores. |
 
 #### Events (optional — only when the event subsystem is enabled)
 
@@ -311,7 +312,8 @@ matrix: `src/hermes_kanban_mcp/events/manifest.json`.
 
 **Disabled mode is the default and stays that way:** no WebSocket sockets, no outbound requests,
 no state writes, no new runtime dependencies, and the tool surface is byte-identical to the base
-set (the 47-tool v0.2.0 set plus the two bundled guide tools). `HERMES_KANBAN_TOOLS` /
+set (the 47-tool v0.2.0 set, the notification-subscriptions reader, and the two bundled guide
+tools). `HERMES_KANBAN_TOOLS` /
 `HERMES_KANBAN_EXCLUDE_TOOLS` govern the two event tools exactly like the rest.
 
 ### Enabling
@@ -415,7 +417,7 @@ Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
 
-- **The surface:** all 49 tools annotated, admin writes absent, outcome tools marked destructive, and
+- **The surface:** all 50 tools annotated, admin writes absent, outcome tools marked destructive, and
   `kanban_create` still unable to assign or skip triage.
 - **Tool selection:** presets, globs, the denylist, and bad input.
 - **Request shapes:** for every tool, the method, path, query string and body it sends. That

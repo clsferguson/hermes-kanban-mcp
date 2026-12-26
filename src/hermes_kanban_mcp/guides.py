@@ -64,7 +64,8 @@ TOPICS: tuple[GuideTopic, ...] = (
     GuideTopic(
         "notifications", "Notification behavior",
         "Home-channel subscriptions, passive notify vs wake, creation-time subscriptions.",
-        ("kanban_home_channels", "kanban_home_subscribe", "kanban_home_unsubscribe"),
+        ("kanban_home_channels", "kanban_home_subscribe", "kanban_home_unsubscribe",
+         "kanban_notify_subs"),
     ),
 )
 

@@ -8,6 +8,11 @@ Shapes and status codes follow hermes-agent ``plugins/kanban/dashboard/plugin_ap
 - ``POST /tasks/{id}/comments`` -> ``{"ok": true}``; 400 on blank body
 - ``PATCH /tasks/{id}`` status=ready from blocked/scheduled -> unblock (todo while a parent is open);
   from review -> reopen; done/review/blocked/scheduled/archived/todo/triage set directly
+- ``GET /home-channels`` -> ``{"home_channels": [{platform, chat_id, thread_id, name, subscribed}]}``
+  (``subscribed`` computed for ``?task_id=`` from the seeded notify rows)
+- ``GET /tasks/{id}/notify-subs`` -> the redacted bounded payload of hermes-agent's
+  notification-subscription route; 404 ``task X not found`` for a missing task; with
+  ``core_notify_route = False`` (an older core) 404 ``Not Found`` — the route is absent
 - ``DELETE /tasks/{id}``, attachments (multipart upload, raw download), and every other route:
   recorded, answered with a canned ``{"ok": true, ...}`` echo of what was sent
 """
@@ -38,6 +43,9 @@ class FakeHermes:
         self.create_warning: Optional[str] = None
         self.force_status: Optional[tuple[int, str]] = None
         self.attachments: dict[int, dict[str, Any]] = {}
+        self.notify_subs: dict[str, list[dict[str, Any]]] = {}
+        self.home_channels: list[dict[str, Any]] = []
+        self.core_notify_route: bool = True  # False simulates an older core (route absent)
         self._n = 0
 
     # --- seeding ----------------------------------------------------------
@@ -56,6 +64,22 @@ class FakeHermes:
         self.events[tid] = [{"id": 1, "task_id": tid, "kind": "created", "payload": None,
                              "created_at": 1, "run_id": None}]
         return tid
+
+    def seed_home_channel(self, platform: str, chat_id: str, thread_id: str = "",
+                          name: str = "Home") -> None:
+        self.home_channels.append({"platform": platform, "chat_id": chat_id,
+                                   "thread_id": thread_id, "name": name})
+
+    def seed_notify_sub(self, task_id: str, *, platform: str = "telegram", chat_id: str = "C1",
+                        thread_id: str = "", notifier_profile: Optional[str] = None,
+                        delivery_mode: Optional[str] = None, chat_type: Optional[str] = None,
+                        user_id: Optional[str] = None, delivery_metadata: Optional[dict[str, Any]] = None,
+                        created_at: int = 1) -> None:
+        self.notify_subs.setdefault(task_id, []).append({
+            "task_id": task_id, "platform": platform, "chat_id": chat_id, "thread_id": thread_id,
+            "notifier_profile": notifier_profile, "delivery_mode": delivery_mode,
+            "chat_type": chat_type, "user_id": user_id,
+            "delivery_metadata": delivery_metadata, "created_at": created_at})
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -84,6 +108,15 @@ class FakeHermes:
 
         if m == "GET" and parts == ["board"]:
             return self._board(request)
+        if m == "GET" and parts == ["home-channels"]:
+            return self._home_channels(request)
+        if m == "GET" and len(parts) == 3 and parts[0] == "tasks" and parts[2] == "notify-subs":
+            if not self.core_notify_route:
+                return httpx.Response(404, json={"detail": "Not Found"})  # older core: route absent
+            tid = parts[1]
+            if tid not in self.tasks:
+                return httpx.Response(404, json={"detail": f"task {tid} not found"})
+            return self._notify_subs(tid)
         if m == "POST" and parts == ["tasks"]:
             return self._create(body)
         if parts[:1] == ["tasks"] and len(parts) >= 2 and parts[1] != "bulk":
@@ -168,6 +201,43 @@ class FakeHermes:
             "link_tasks": self.link_tasks.get(tid, []),
             "child_results": self.child_results.get(tid, []),
             "runs": self.runs.get(tid, [])})
+
+    @staticmethod
+    def _home_key(sub: dict[str, Any]) -> tuple[str, str, str]:
+        return (str(sub.get("platform") or ""), str(sub.get("chat_id") or ""),
+                str(sub.get("thread_id") or ""))
+
+    def _home_channels(self, request: httpx.Request) -> httpx.Response:
+        tid = request.url.params.get("task_id")
+        subscribed = {self._home_key(s) for s in self.notify_subs.get(tid, [])} if tid else set()
+        homes = [{**h, "subscribed": self._home_key(h) in subscribed} for h in self.home_channels]
+        return httpx.Response(200, json={"home_channels": homes})
+
+    def _notify_subs(self, tid: str) -> httpx.Response:
+        """Mirrors hermes-agent's redacted notify-subs payload (cap 50, partial rows)."""
+        subs = self.notify_subs.get(tid, [])
+        home_keys = {self._home_key(h) for h in self.home_channels}
+        rows = []
+        for s in subs[:50]:
+            profile = s.get("notifier_profile") or None
+            chat_type = s.get("chat_type") or None
+            rows.append({
+                "platform": str(s.get("platform") or ""),
+                "delivery_mode": s.get("delivery_mode") or None,
+                "chat_type": chat_type,
+                "notifier_profile": profile,
+                "matches_home": self._home_key(s) in home_keys,
+                "has_thread": bool(s.get("thread_id")),
+                "has_user_id": bool(s.get("user_id") or s.get("user_id_alt")),
+                "metadata_keys": sorted(str(k) for k in (s.get("delivery_metadata") or {})),
+                "created_at": s.get("created_at"),
+                "partial": not (profile and chat_type),
+            })
+        return httpx.Response(200, json={
+            "task_id": tid, "board": None, "count": len(rows),
+            "truncated": len(subs) > 50,
+            "info_partial": any(r["partial"] for r in rows),
+            "subscriptions": rows})
 
     def _create(self, body: dict[str, Any]) -> httpx.Response:
         if not (body.get("title") or "").strip():

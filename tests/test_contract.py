@@ -139,3 +139,49 @@ async def test_create_task_contract_fields_persist(real):
         pytest.skip("Hermes build lacks the CreateTaskBody gap fix (completion_contract dropped)")
     assert task["status"] == "blocked"
     assert task["max_retries"] == 1
+
+
+async def test_notify_subs_contract_on_real_router(real):
+    """MCP kanban_notify_subs against the real notify-subs route: redacted bounded payload.
+    Skips on a Hermes build without the route (the fallback is tested separately)."""
+    import json
+    import sys
+
+    from tests.conftest import call
+    client, _ = real
+    mod = sys.modules["hermes_kanban_mcp_contract_kanban_plugin"]
+    _, created = await call(client, "kanban_create", {"title": "subs"})
+    tid = created["task_id"]
+    with mod._board_conn(None) as (board, conn):
+        mod.kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="SECRETCHAT",
+                               thread_id=None, notifier_profile="contract",
+                               chat_type="dm", delivery_mode="notify+wake",
+                               delivery_metadata={"anchor": "***"})
+    err, out = await call(client, "kanban_notify_subs", {"task_id": tid})
+    assert not err, out
+    if out.get("capability") == "partial":
+        pytest.skip("Hermes build lacks the notify-subs route (fallback tested below)")
+    assert out["count"] == 1 and out["task_id"] == tid
+    row = out["subscriptions"][0]
+    assert row["platform"] == "telegram" and row["delivery_mode"] == "notify+wake"
+    assert row["chat_type"] == "dm" and row["notifier_profile"] == "contract"
+    assert row["metadata_keys"] == ["anchor", "chat_type"] and row["partial"] is False  # add_notify_sub mirrors chat_type into metadata
+    assert row["has_thread"] is False and row["has_user_id"] is False
+    wire = json.dumps(out)
+    assert "SECRETCHAT" not in wire and "SECRETVAL" not in wire
+
+
+async def test_notify_subs_legacy_fallback_on_real_router(real):
+    """On a build WITHOUT the route the tool must answer capability=partial from
+    /home-channels and fabricate nothing. Skips when the route exists."""
+    from tests.conftest import call
+    client, _ = real
+    _, created = await call(client, "kanban_create", {"title": "subs"})
+    err, out = await call(client, "kanban_notify_subs", {"task_id": created["task_id"]})
+    assert not err, out
+    if out.get("capability") != "partial":
+        pytest.skip("Hermes build has the notify-subs route (contract tested above)")
+    assert out["info_partial"] is True
+    assert all(r["partial"] is True and r["delivery_mode"] is None
+               and r["notifier_profile"] is None for r in out["subscriptions"])
+    assert "route" in out["note"] and "not verified" in out["note"]

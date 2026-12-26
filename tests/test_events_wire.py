@@ -102,7 +102,7 @@ async def test_wire_events_contract(live_fake, tmp_path):
 
         listing, _ = _post(base, {"jsonrpc": "2.0", "id": 2, "method": "tools/list",
                                   "params": {}}, sid)
-        assert len(listing["result"]["tools"]) == 51       # events-on surface
+        assert len(listing["result"]["tools"]) == 52       # events-on surface
 
         events, _ = _post(base, {"jsonrpc": "2.0", "id": 3, "method": "events/list",
                                  "params": {}}, sid)
