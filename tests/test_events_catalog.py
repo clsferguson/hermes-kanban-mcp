@@ -101,18 +101,23 @@ def test_envelope_suppresses_noise():
     assert make_envelope("default", _row(kind="notify_sent")) is None
 
 
-def test_summary_redacts_secrets_and_full_bodies():
+def test_summary_metadata_only_default_and_opt_in_preview():
     payload = {"token": "super-secret-value", "password": "hunter2", "note": "x" * 500,
                "author": "quinn", "len": 42, "nested": {"deep": "value"}}
-    summary = redact_summary(payload, "commented")
-    assert "super-secret-value" not in summary
-    assert "hunter2" not in summary
-    assert len(summary) <= 200
-    assert "author=quinn" in summary
-    assert "len=42" in summary
+    # Default: the event kind only — no arbitrary payload value crosses the
+    # wire; stable identifiers live in the other envelope data keys.
+    assert redact_summary(payload, "commented") == "commented"
     env = make_envelope("default", _row(kind="commented", payload=payload))
+    assert env["data"]["summary"] == "commented"
     assert len(env["data"]["summary"]) <= 200
     assert "super-secret" not in json.dumps(env)
+    # Opt-in preview: allowlisted safe fields only; secret-ish, body-like and
+    # nested values excluded; capped with explicit truncation markers.
+    preview = redact_summary(payload, "commented", preview=True)
+    assert "author=quinn" in preview
+    assert "super-secret-value" not in preview and "hunter2" not in preview
+    assert "note=" not in preview and "len=" not in preview and "nested" not in preview
+    assert len(preview) <= 200
 
 
 def test_envelope_within_256kib_cap():

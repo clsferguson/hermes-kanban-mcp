@@ -175,7 +175,12 @@ def test_run_failed_preserves_kind(tmp_path):
     env = hub.feed_rows("default", [_row(1, kind="failed", payload={"reason": "boom"})])[0]
     assert env["name"] == "kanban.task.run_failed"
     assert env["data"]["kind"] == "failed"
-    assert "reason=boom" in env["data"]["summary"]
+    # Metadata-only default: the summary carries the kind; payload detail
+    # stays behind kanban_show (or the opt-in preview, asserted below).
+    assert env["data"]["summary"] == "failed"
+    preview_hub = _hub(store, preview_payload=True)
+    env2 = preview_hub.feed_rows("default", [_row(2, kind="failed", payload={"reason": "boom"})])[0]
+    assert "reason=boom" in env2["data"]["summary"]
 
 
 # --- §9.15 credential rotation honored at delivery time ---------------------------------

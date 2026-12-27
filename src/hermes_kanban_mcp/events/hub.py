@@ -33,6 +33,7 @@ class EventHub:
         default_ttl: float = 3600.0,
         refresh_window: float = 300.0,
         drain_interval: float = 1.0,
+        preview_payload: bool = False,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.store = store
@@ -46,6 +47,7 @@ class EventHub:
         self.default_ttl = default_ttl
         self.refresh_window = refresh_window
         self.drain_interval = drain_interval
+        self.preview_payload = preview_payload
         self._sleep = sleep
         self._tails: dict[str, EventTail] = {}
         self._tasks: list[asyncio.Task] = []
@@ -80,7 +82,8 @@ class EventHub:
         committed = False
         try:
             for row in rows:
-                envelope = make_envelope(board, row, generation=generation)
+                envelope = make_envelope(board, row, generation=generation,
+                                         preview=self.preview_payload)
                 if envelope is None:
                     self._bump("suppressed")
                     continue

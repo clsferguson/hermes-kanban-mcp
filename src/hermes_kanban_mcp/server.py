@@ -1534,7 +1534,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                           latest_event_fetcher=_make_latest_event_fetcher(args.hermes_url,
                                                                          client.token),
                           default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
-                          drain_interval=config.drain_interval)
+                          drain_interval=config.drain_interval,
+                          preview_payload=config.payload_preview)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),
