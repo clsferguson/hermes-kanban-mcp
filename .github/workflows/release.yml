@@ -1,20 +1,74 @@
 name: Release
 
-# Publish the container image to GHCR when a version tag (v*) is pushed.
-# Minimal permissions; the image namespace follows the repository itself.
+# Publish the container image to GHCR when a strict-semver version tag
+# (vX.Y.Z[-prerelease][+build]) is pushed. Gate order, all GitHub-hosted:
+#
+#   classify   validate the tag is strict semver; compute the promotion plan
+#   pytest     run the test suite (release gate; same steps as CI)
+#   build-smoke  build the linux/amd64 + linux/arm64 candidate under an
+#              immutable sha-<commit> tag and smoke BOTH platforms of it
+#   promote    copy the exact tested digest to the public version tag, and
+#              add :latest only for stable (non-prerelease) releases
+#
+# Nothing public is published until every gate passes: a failure anywhere
+# leaves only the candidate sha tag behind, never an untested version/latest.
+# The image namespace follows the repository itself. GITHUB_TOKEN is the only
+# credential; no other secrets are used.
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 jobs:
-  publish:
-    name: Build and publish GHCR image
+  classify:
+    name: Classify release tag (strict semver)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.classify.outputs.version }}
+      stable: ${{ steps.classify.outputs.stable }}
+      candidate-tag: ${{ steps.classify.outputs.candidate_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate strict semver and compute the promotion plan
+        id: classify
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: python3 scripts/ci_release_tag.py >> "$GITHUB_OUTPUT"
+
+  pytest:
+    name: Test suite (release gate)
+    needs: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+      - name: Run test suite
+        run: uv run pytest -v
+
+  build-smoke:
+    name: Build dual-arch candidate and smoke both platforms
+    needs: [classify, pytest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,41 +83,96 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Version tags come from the pushed tag; :latest is added only for
-      # stable releases (no "-" prerelease suffix in the tag name).
-      - name: Docker metadata
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        id: meta
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-
-      - name: Build and push (linux/amd64, linux/arm64)
+      # Immutable candidate: pushed under sha-<commit> only, never a public
+      # version/latest tag, so a later failed smoke cannot leave a stale
+      # public tag pointing at it.
+      - name: Build and push candidate (linux/amd64, linux/arm64)
+        id: candidate
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ghcr.io/${{ github.repository }}:${{ needs.classify.outputs.candidate-tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke the published image
+      - name: Verify the candidate manifest carries both platforms
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
-          docker run -d --rm --name mcp-smoke -p 127.0.0.1:8000:8000 \
+          raw="$(docker buildx imagetools inspect --raw \
+            "ghcr.io/${{ github.repository }}:${{ needs.classify.outputs.candidate-tag }}")"
+          printf '%s' "$raw" | grep -q '"architecture":"amd64"'
+          printf '%s' "$raw" | grep -q '"architecture":"arm64"'
+
+      - name: Smoke linux/amd64 candidate
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name mcp-smoke-amd64 -p 127.0.0.1:8000:8000 \
             -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
-            "ghcr.io/${GITHUB_REPOSITORY}:${tag}"
-          trap 'docker rm -f mcp-smoke >/dev/null 2>&1 || true' EXIT
+            "ghcr.io/${{ github.repository }}:${{ needs.classify.outputs.candidate-tag }}"
+          trap 'docker rm -f mcp-smoke-amd64 >/dev/null 2>&1 || true' EXIT
           deadline=$((SECONDS + 120))
           until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8000/mcp; do
             if [ "$SECONDS" -ge "$deadline" ]; then
-              docker logs mcp-smoke || true
+              docker logs mcp-smoke-amd64 || true
               exit 1
             fi
             sleep 2
           done
+
+      - name: Smoke linux/arm64 candidate
+        run: |
+          set -euo pipefail
+          docker run -d --rm --platform linux/arm64 --name mcp-smoke-arm64 \
+            -p 127.0.0.1:8001:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            "ghcr.io/${{ github.repository }}:${{ needs.classify.outputs.candidate-tag }}"
+          trap 'docker rm -f mcp-smoke-arm64 >/dev/null 2>&1 || true' EXIT
+          deadline=$((SECONDS + 120))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8001/mcp; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs mcp-smoke-arm64 || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+  promote:
+    name: Promote tested digest to public tags
+    needs: [classify, build-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # imagetools create copies the manifest list at the exact digest that was
+      # built and smoked in build-smoke; no rebuild happens here, so the public
+      # tags can never drift from the tested image. :latest is added only for
+      # stable releases (no -prerelease component in the strict-semver tag).
+      - name: Promote candidate digest
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          CANDIDATE_TAG: ${{ needs.classify.outputs.candidate-tag }}
+          VERSION: ${{ needs.classify.outputs.version }}
+          STABLE: ${{ needs.classify.outputs.stable }}
+          DIGEST: ${{ needs.build-smoke.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tags="-t ${IMAGE}:${VERSION}"
+          if [ "$STABLE" = "true" ]; then
+            tags="${tags} -t ${IMAGE}:latest"
+          fi
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $tags "${IMAGE}@${DIGEST}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
