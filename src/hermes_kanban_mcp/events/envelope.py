@@ -1,10 +1,12 @@
 """Normalized immutable event envelope (design §5.2).
 
 One envelope shape for every delivery mode. ``eventId`` is derived from the
-append-only ``task_events`` row id (board-scoped, globally unique without
-coordination) and stable across retries, so consumers dedup on it. ``data``
-carries no secrets, no full comment/log bodies and no prompt directives —
-event text is data, never instructions.
+append-only ``task_events`` row id and stable across retries, so consumers
+dedup on it. Uniqueness is scoped to a board generation: a board reset bumps
+a durable per-board generation (design §5.4) and later-generation ids carry a
+``g<generation>`` segment, so recreated-board row ids never collide with
+retained events. ``data`` carries no secrets, no full comment/log bodies and
+no prompt directives — event text is data, never instructions.
 """
 
 from __future__ import annotations
@@ -58,10 +60,16 @@ def redact_summary(payload: Any, kind: str) -> str:
     return summary
 
 
-def make_envelope(board: str, row: dict[str, Any]) -> Optional[dict[str, Any]]:
+def make_envelope(board: str, row: dict[str, Any], generation: int = 1) -> Optional[dict[str, Any]]:
     """Build the envelope for one Hermes ``task_events`` row.
 
     Returns ``None`` for suppressed kinds (heartbeat / notify bookkeeping).
+
+    ``generation`` is the board's durable reset generation (design §5.4):
+    generation 1 keeps the legacy ``hbkmcp:<board>:<row>`` identity; later
+    generations insert a ``g<generation>:`` segment so recreated-board row ids
+    can never collide with retained old-generation event ids (existing events
+    are never relabeled — the archived generation keeps its own ids).
     """
     kind = str(row.get("kind") or "")
     rule: KindRule | None = normalize_kind(kind)
@@ -78,8 +86,9 @@ def make_envelope(board: str, row: dict[str, Any]) -> Optional[dict[str, Any]]:
         "wake_default": rule.wake_default,
         "summary": redact_summary(row.get("payload"), kind),
     }
+    gen_segment = f"g{int(generation)}:" if generation and int(generation) > 1 else ""
     envelope: dict[str, Any] = {
-        "eventId": f"hbkmcp:{board}:{row_id}",
+        "eventId": f"hbkmcp:{board}:{gen_segment}{row_id}",
         "name": rule.event_type,
         "timestamp": _iso_utc(row.get("created_at")),
         "data": data,
