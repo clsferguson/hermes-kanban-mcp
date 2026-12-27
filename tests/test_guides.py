@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from importlib import resources
 
 import pytest
@@ -119,3 +120,70 @@ async def test_guide_tools_obey_the_denylist(hermes):
         assert "kanban_guide_list" not in names and "kanban_guide_get" not in names
         assert "kanban_list" in names
     await http.aclose()
+
+
+# --- contract tests: guides reference real tools, real parameters ----------------
+
+_TOOL_REF = re.compile(r"\bkanban_[a-z0-9_]+\b")
+_CALL_EXAMPLE = re.compile(r"\b(kanban_[a-z0-9_]+)`?\(([^)]*)\)")
+
+
+def _example_arg_names(args: str) -> list[str]:
+    """Identifier names used in a ``kanban_tool(...)`` example (positional or keyword)."""
+    names = []
+    for part in args.split(","):
+        name = part.strip().strip("`").split("=", 1)[0].strip().strip("`").strip()
+        if not name or name == "..." or name.endswith("..."):
+            continue
+        names.append(name)
+    return names
+
+
+async def test_referenced_tool_identifiers_are_exported(mcp_client):
+    """Every kanban_* identifier in the guides and index is a real exported tool."""
+    exported = {t.name for t in (await mcp_client.list_tools()).tools}
+    texts = {t.topic: read_guide(t.topic) for t in TOPICS}
+    texts["index"] = build_index()
+    for source, text in texts.items():
+        for name in sorted(set(_TOOL_REF.findall(text))):
+            assert name in exported, (source, name)
+
+
+async def test_manifest_tools_are_exported(mcp_client):
+    """The TOPICS manifest only lists tools the server actually exports."""
+    exported = {t.name for t in (await mcp_client.list_tools()).tools}
+    for topic in TOPICS:
+        for tool in topic.tools:
+            assert tool in exported, (topic.topic, tool)
+
+
+async def test_example_call_parameters_match_tool_schemas(mcp_client):
+    """``kanban_tool(...)`` examples in the guides use real parameter names."""
+    schemas = {t.name: set((t.input_schema or {}).get("properties", {}))
+               for t in (await mcp_client.list_tools()).tools}
+    checked = 0
+    for topic in TOPICS:
+        for tool, args in _CALL_EXAMPLE.findall(read_guide(topic.topic)):
+            assert tool in schemas, (topic.topic, tool)
+            for name in _example_arg_names(args):
+                assert name in schemas[tool], (topic.topic, tool, name)
+            checked += 1
+    assert checked, "no call examples found — the contract test is vacuous"
+
+
+def test_index_table_lists_manifest_tools():
+    """The generated index stays consistent with the manifest (docs/index/resources)."""
+    text = build_index()
+    for topic in TOPICS:
+        row = next(line for line in text.splitlines()
+                   if line.startswith(f"| `{topic.topic}` "))
+        for tool in topic.tools:
+            assert f"`{tool}`" in row, (topic.topic, tool)
+
+
+def test_guides_are_platform_neutral():
+    """No local paths, hosts or personal names leak into the bundled guides."""
+    for topic in TOPICS:
+        text = read_guide(topic.topic)
+        for needle in ("/home/", "/Users/", "Cory", "cory"):
+            assert needle not in text, (topic.topic, needle)
