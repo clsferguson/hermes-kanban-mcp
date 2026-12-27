@@ -12,7 +12,11 @@ Ending work and routing it for verification. Tools: `kanban_request_review`,
    with a `review-required:` reason; either choice strands or duplicates the lane.
 2. **Same-card review.** `kanban_request_review(task_id, summary=..., reviewer=...)` moves
    a ready task to Review (optionally to a specific reviewer profile). It refuses running
-   tasks — stop the worker with `kanban_reclaim` first.
+   tasks. `kanban_reclaim` is the dashboard/orchestrator way to free a running card: it
+   *ends* the worker's run (SIGTERM, then SIGKILL) and returns the card to the queue — the
+   stopped run does not resume, so never plan to reclaim your own card and continue. A
+   worker that is done should `kanban_complete` (it overrides a live claim); an operator
+   reclaims first only to re-route the card for review.
 
 Reviewer verdicts: approve with `kanban_complete`; send back with `kanban_reopen_review`
 (a verdict that re-gates children — add a `kanban_comment` explaining what to fix); block
@@ -30,6 +34,8 @@ their card runs.
 
 Call `kanban_complete` only after verifying the task's acceptance criteria — a commit or
 a diff alone never completes a task. If you are blocked by something only a human can
-decide, `kanban_block(reason=...)` with the specific ask; put the deeper context in a
-comment. Heartbeat (`kanban_heartbeat`) during long operations so the dispatcher can see
-you are alive.
+decide, put the specific ask in a `kanban_comment`; `kanban_block(reason=...)` applies it
+and refuses running cards, so free the run first (an operator `kanban_reclaim`). There is
+no heartbeat tool here: the worker runtime records heartbeat *events* during long
+operations (`kanban_show(include_heartbeats=True)` shows them), and a card that stops
+heartbeating is reclaimed as stale.
