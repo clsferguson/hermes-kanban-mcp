@@ -293,6 +293,8 @@ TOOL_CATEGORIES: dict[str, str] = {
     "kanban_upload_attachment": "attachments", "kanban_delete_attachment": "attachments",
     "kanban_home_channels": "notifications", "kanban_home_subscribe": "notifications",
     "kanban_home_unsubscribe": "notifications",
+    # Bundled workflow-guide tools (guides feature branch): categorised here so
+    # discovery covers them once merged; inert on their own.
     "kanban_guide_list": "guides", "kanban_guide_get": "guides",
 }
 

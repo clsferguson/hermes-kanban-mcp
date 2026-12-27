@@ -19,6 +19,9 @@ import httpx
 import pytest
 from mcp import Client, StdioServerParameters
 
+from hermes_kanban_mcp.client import HermesClient
+from hermes_kanban_mcp.server import build_server
+
 from tests.conftest import call
 from tests.fake_hermes import FakeHermes
 
@@ -121,7 +124,8 @@ def test_meta_startup_handshake(live_fake):
                                                "HERMES_KANBAN_META_TOOLS": "true"},
                        capture_output=True, text=True, timeout=30)
     assert "meta-tool mode active" in r.stderr
-    assert "49 tools catalogued" in r.stderr
+    catalogued = len(build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs)
+    assert f"{catalogued} tools catalogued" in r.stderr
 
 
 @pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
@@ -150,7 +154,8 @@ async def test_meta_flag_overrides_env(live_fake):
         "HERMES_KANBAN_META_TOOLS": "true"})
     async with Client(params) as client:
         names = {t.name for t in (await client.list_tools()).tools}
-        assert len(names) == 49 and "kanban_discover" not in names
+        catalogued = len(build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs)
+        assert len(names) == catalogued and "kanban_discover" not in names
 
 
 @pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
