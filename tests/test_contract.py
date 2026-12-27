@@ -19,15 +19,53 @@ pytestmark = [pytest.mark.anyio,
               pytest.mark.skipif(not SRC, reason="HERMES_AGENT_SRC not set (contract test is opt-in)")]
 
 
+def assert_disposable(path: Path, sandbox: Path) -> Path:
+    """Fail-closed guard for the contract-test sandbox.
+
+    *path* must resolve inside the unique temporary *sandbox* and must not be
+    fenced: a dispatched-worker ``HERMES_DELEGATED_CHILD_CONTEXT`` marker
+    forces read-only/permission denial on any pinned path, which would block
+    the test's own disposable board. Raises ``AssertionError`` on escape —
+    never silently write outside the sandbox.
+    """
+    resolved = Path(path).expanduser().resolve()
+    try:
+        resolved.relative_to(Path(sandbox).expanduser().resolve())
+    except ValueError as exc:
+        raise AssertionError(f"contract test path escaped the sandbox: {resolved}") from exc
+    try:
+        from agent.delegation_context import kanban_path_is_fenced
+    except ImportError:  # hermes-agent absent: the sandbox check is the guard
+        return resolved
+    if kanban_path_is_fenced(resolved):
+        raise AssertionError(f"contract test path is fenced (worker marker): {resolved}")
+    return resolved
+
+
 @pytest.fixture
 def real_app(tmp_path, monkeypatch):
+    # Isolation first: inherited pins (the dispatcher/worker environment)
+    # outrank ``HERMES_HOME``/``Path.home`` in ``kanban_db_path`` resolution,
+    # so pin every durable Hermes root to ``tmp_path``, drop the delegation
+    # marker (the test owns its own disposable board), and verify fail-closed
+    # BEFORE the first initialization/write. Without this the fixture writes
+    # to the live board (contamination: stray "blocked one" cards).
+    for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_WORKSPACES_ROOT",
+                "HERMES_KANBAN_ATTACHMENTS_ROOT", "HERMES_KANBAN_BOARD",
+                "HERMES_DELEGATED_CHILD_CONTEXT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT", str(tmp_path / "attachments"))
     kb = pytest.importorskip("hermes_cli.kanban_db")
     fastapi = pytest.importorskip("fastapi")
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert_disposable(kb.kanban_db_path(), tmp_path)
     kb.init_db()
+    assert_disposable(tmp_path / "kanban.db", tmp_path)
     plugin_file = Path(SRC) / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location("hermes_kanban_mcp_contract_kanban_plugin", plugin_file)
     mod = importlib.util.module_from_spec(spec)
