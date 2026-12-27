@@ -138,34 +138,6 @@ _BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
 CREATE_GAP_FIELDS = ("completion_contract", "initial_status", "max_retries", "branch_name")
 
 
-def _bulk_policy_gaps(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """State-sensitive verb requirements implied by a bulk payload.
-
-    Each gap is ``{"feature", "required": tuple[str, ...]}``; an empty ``required`` marks an
-    unmapped (unknown) status, which callers report as a fail-closed violation. Shared by the
-    strict and meta formatters so both enforce one policy.
-    """
-    gaps: list[dict[str, Any]] = []
-    status = payload.get("status")
-    archive = bool(payload.get("archive"))
-    if status is not None and not archive:  # core precedence: archive skips the status verb
-        gaps.append({"feature": f"status={status}",
-                     "required": _BULK_STATUS_TOOLS.get(str(status), ())})
-    for field, required in _BULK_FIELD_TOOLS.items():
-        value = payload.get(field)
-        if value is None or value is False:
-            continue
-        if field == "reclaim_first" and payload.get("assignee") is None:
-            continue  # core consumes reclaim_first only inside the assignee branch
-        gaps.append({"feature": field, "required": required})
-    for field in ("result", "summary", "metadata"):
-        if payload.get(field) is None or archive:
-            continue  # the core ignores handoff fields without a done/review status
-        consumer = _BULK_HANDOFF_VERBS.get(str(status) if status is not None else "")
-        if consumer is not None:
-            gaps.append({"feature": field, "required": (consumer,)})
-    return gaps
-
 
 def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[str]:
     """Per-verb tools a bulk payload needs that are not in ``selected`` (strict mode)."""
@@ -360,7 +332,7 @@ def _bulk_policy_gaps(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return gaps
 
 
-def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
+def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
     """Bulk features whose per-verb tools are not all in ``selected`` (meta dispatch only)."""
     chosen = set(selected)
     violations: list[dict[str, Any]] = []
@@ -1313,7 +1285,7 @@ def build_server(
                 return _meta_error(f"Arguments failed validation for '{name}'.",
                                    error_type="validation_error", tool=name, issues=issues)
             if name == "kanban_bulk_update":
-                violations = _bulk_policy_violations(validated, typed_selected)
+                violations = _meta_bulk_violations(validated, typed_selected)
                 if violations:
                     return _meta_error("Bulk update would bypass disabled per-verb tools.",
                                        error_type="bulk_policy", tool=name, violations=violations)
