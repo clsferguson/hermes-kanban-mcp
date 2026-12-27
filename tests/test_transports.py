@@ -136,7 +136,7 @@ async def test_docker_image(live_fake):
             try:
                 async with Client(f"http://127.0.0.1:{port}/mcp") as client:
                     names = {t.name for t in (await client.list_tools()).tools}
-                    assert len(names) == 47 and "kanban_complete" in names
+                    assert len(names) == 48 and "kanban_complete" in names
                     err, out = await call(client, "kanban_unblock", {"task_id": "t_seed"})
                     assert not err, out
                     assert out["status"] == "ready"

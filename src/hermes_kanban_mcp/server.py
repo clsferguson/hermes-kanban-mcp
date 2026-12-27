@@ -39,6 +39,8 @@ Severity = Literal["warning", "error", "critical"]
 LIST_DEFAULT_LIMIT = 50
 LIST_MAX_LIMIT = 200
 SHOW_MAX_EVENTS = 50
+# Mirrors hermes-agent's _NOTIFY_SUBS_CAP; bounds the legacy /home-channels fallback too.
+NOTIFY_SUBS_CAP = 50
 ATTACHMENT_DEFAULT_MAX_BYTES = 1_000_000
 ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 DEFAULT_LLM_TIMEOUT = 180.0
@@ -821,6 +823,48 @@ def build_server(
         """Stop sending a task's updates to a platform's home channel."""
         return await api("DELETE", f"/tasks/{seg(task_id, 'task_id')}/home-subscribe/{seg(platform, 'platform')}",
                          board=board)
+
+    async def _notify_subs_home_only(task_id: str, board: Optional[str]) -> dict[str, Any]:
+        """Legacy-core fallback (no GET /tasks/{id}/notify-subs route): synthesize a partial
+        view from /home-channels. Only home-subscription booleans exist there, so mode,
+        profile, extra routes and task existence stay null/unknown — nothing is fabricated —
+        and the result is explicitly labelled ``capability: "partial"``. Row keys mirror the
+        full-route shape (plus ``subscribed``); ``metadata_other_count`` stays unknown."""
+        data = await api("GET", "/home-channels", board=board, params={"task_id": task_id})
+        homes = [h for h in (data.get("home_channels") or []) if isinstance(h, dict)]
+        rows = [{
+            "platform": h.get("platform"), "subscribed": bool(h.get("subscribed")),
+            "delivery_mode": None, "chat_type": None, "notifier_profile": None,
+            "matches_home": bool(h.get("subscribed")), "has_thread": None, "has_user_id": None,
+            "metadata_keys": None, "metadata_other_count": None, "created_at": None, "partial": True,
+        } for h in homes[:NOTIFY_SUBS_CAP]]
+        return {
+            "task_id": task_id, "board": board, "count": len(rows),
+            "truncated": len(homes) > NOTIFY_SUBS_CAP, "info_partial": True,
+            "capability": "partial",
+            "note": ("This Hermes core has no per-task subscription route; only home-channel "
+                     "subscription booleans are available. Delivery modes, owner profiles, extra "
+                     "routes and task existence are not verified by this fallback."),
+            "subscriptions": rows,
+        }
+
+    @tool(("GET", "/tasks/{task_id}/notify-subs"), read_only=True, idempotent=True)
+    async def kanban_notify_subs(
+        task_id: TaskId,
+        board: BoardArg = None,
+    ) -> dict[str, Any]:
+        """Every messaging notification subscription for a task (read-only): platform, delivery
+        mode, chat type, notifier profile, home match and creation time; destination ids are
+        redacted (allowlisted metadata keys plus a bounded count of the rest). On cores without
+        the route, returns a partial home-channel-only view (``capability: "partial"``)."""
+        try:
+            return await client.request("GET", f"/tasks/{seg(task_id, 'task_id')}/notify-subs", board=board)
+        except HermesError as exc:
+            # FastAPI's route-absent 404 ("Not Found") means an older core: fall back.
+            # A 404 "task ... not found" is a missing task — propagate, never mask it.
+            if exc.status == 404 and exc.detail.strip() == "Not Found":
+                return await _notify_subs_home_only(task_id, board)
+            raise ToolError(str(exc))
 
     # ===================================================================================
     # Boards, profiles, orchestration: read-only (the admin writes are in EXCLUDED_ROUTES)

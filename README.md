@@ -3,7 +3,7 @@
 An MCP server for a self-hosted [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 Kanban board, through the dashboard's HTTP API (`/api/plugins/kanban/*`).
 
-It wraps every **agent-facing** route of Hermes' Kanban plugin API in 47 tools, enough for
+It wraps every **agent-facing** route of Hermes' Kanban plugin API in 48 tools, enough for
 creating, working and debugging tickets. `tests/test_coverage.py` checks this against Hermes
 v0.23.6. A few routes are left out on purpose:
 
@@ -136,6 +136,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_home_channels` | `GET /home-channels` | read-only | Messaging platforms with a configured home channel (Telegram, Discord, ...). |
 | `kanban_home_subscribe` | `POST /tasks/{task_id}/home-subscribe/{platform}` | write | Send a task's updates to a platform's home channel. |
 | `kanban_home_unsubscribe` | `DELETE /tasks/{task_id}/home-subscribe/{platform}` | write | Stop sending a task's updates to a platform's home channel. |
+| `kanban_notify_subs` | `GET /tasks/{task_id}/notify-subs` | read-only | Every messaging subscription for a task: platform, delivery mode, chat type, notifier profile, home match; destination ids redacted (allowlisted metadata keys plus a bounded count of the rest). Falls back to a labelled partial home-channel view on older cores. |
 
 #### Boards, profiles & orchestration (read-only)
 
@@ -250,7 +251,7 @@ HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
 
-- **The surface:** all 47 tools annotated, admin writes absent, outcome tools marked destructive, and
+- **The surface:** all 48 tools annotated, admin writes absent, outcome tools marked destructive, and
   `kanban_create` still unable to assign or skip triage.
 - **Tool selection:** presets, globs, the denylist, and bad input.
 - **Request shapes:** for every tool, the method, path, query string and body it sends. That
