@@ -10,6 +10,7 @@ log/error/audit path via :func:`redact_text`.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -143,6 +144,7 @@ class SubscriberStore:
         self._audit: list[dict[str, Any]] = []
         self._verification_cache: dict[str, float] = {}
         self._batch_depth = 0
+        self._batch_snapshot: Optional[dict[str, Any]] = None
         self.counters: dict[str, int] = {}
         self._load()
 
@@ -151,13 +153,36 @@ class SubscriberStore:
     def begin_batch(self) -> None:
         """Defer every ``save()`` until the matching ``end_batch`` commits, so
         board-log rows, outbox fan-out and cursors persist all-or-nothing
-        (crash between phases replays idempotently instead of half-landing)."""
+        (crash between phases replays idempotently instead of half-landing).
+        A ``commit=False`` end restores the pre-batch snapshot, so a failed
+        batch never leaks an advanced cursor or partial fan-out into a later
+        unrelated save."""
+        if self._batch_depth == 0:
+            self._batch_snapshot = copy.deepcopy({
+                "subscribers": self._subscribers,
+                "boards": self._boards,
+                "outbox": self._outbox,
+                "audit": self._audit,
+                "verification_cache": self._verification_cache,
+            })
         self._batch_depth += 1
 
     def end_batch(self, commit: bool = True) -> None:
         self._batch_depth = max(0, self._batch_depth - 1)
-        if commit and self._batch_depth == 0:
-            self.save()
+        if self._batch_depth == 0:
+            if commit:
+                self.save()
+            elif self._batch_snapshot is not None:
+                # Roll back: the failed batch's in-memory mutations (cursor,
+                # rows, fan-out, audit) are discarded; the store keeps the
+                # exact pre-batch state that disk already describes.
+                snapshot = self._batch_snapshot
+                self._subscribers = snapshot["subscribers"]
+                self._boards = snapshot["boards"]
+                self._outbox = snapshot["outbox"]
+                self._audit = snapshot["audit"]
+                self._verification_cache = snapshot["verification_cache"]
+            self._batch_snapshot = None
 
     # --- persistence ------------------------------------------------------
 
@@ -336,6 +361,16 @@ class SubscriberStore:
         entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
         if isinstance(cursor, int):
             entry["cursor"] = max(entry["cursor"], cursor)
+        self.save()
+        return entry["cursor"]
+
+    def rebase_board_cursor(self, board: str, cursor: int) -> int:
+        """Board-reset re-baseline (design §5.4): ids restarted, so OVERWRITE
+        the persisted cursor with the new tail. ``max()`` semantics would
+        strand the tail above the dead generation and skip every new low-id
+        event until ids exceed the stale cursor."""
+        entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
+        entry["cursor"] = max(0, cursor)
         self.save()
         return entry["cursor"]
 

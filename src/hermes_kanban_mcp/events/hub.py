@@ -232,6 +232,22 @@ class EventHub:
 
     async def _on_reset(self, board: str, previous_cursor: Any) -> None:
         self.emit_resync(board, previous_cursor)
+        # Re-baseline the persisted cursor at the new generation's tail
+        # (design §5.4): the tail restarts from ``board_cursor``, so keeping
+        # the stale max() cursor would skip every new low-id event until ids
+        # exceed the dead generation's high-water.
+        fetch = self.latest_event_fetcher
+        if fetch is None:
+            return
+        try:
+            latest = fetch()
+            if asyncio.iscoroutine(latest):
+                latest = await latest
+            latest = int(latest)
+        except (TypeError, ValueError):
+            return
+        if latest >= 0:
+            self.store.rebase_board_cursor(board, latest)
 
     async def start(self) -> None:
         self._stop.clear()

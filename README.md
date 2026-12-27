@@ -348,7 +348,7 @@ identity. Poll subscriptions may remain anonymous (they reveal nothing the calle
 already read via tools). See `docs/events-subsystem-design.md` §11.4/§11.5 for the deployment
 identity assessment and the implemented auth route.
 
-### Optional MCP-level bearer auth (NPM pattern)
+### Optional MCP-level bearer auth
 
 `HERMES_KANBAN_MCP_ACCESS_TOKEN` (>=32 chars; a short value fails fast at startup) turns on a
 bearer gate for the HTTP transports: every MCP request — `initialize` included — must carry
@@ -360,6 +360,11 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
 
 - The token is never logged (startup banner, errors and audit redact it); no forwarded-header
   identity is trusted; malformed configuration fails at startup.
+- Proxy-agnostic: the gate only checks the `Authorization` header. Any trusted reverse proxy
+  that terminates TLS and passes the header through — or injects a static bearer after
+  validating the platform's own origin assertion (one worked example: Cloudflare Access →
+  cloudflared origin JWT → NPM-injected bearer, `docs/events-subsystem-design.md` §11.5) —
+  works unchanged. No dependency on a specific proxy, domain or vendor.
 - LAN compatibility: with auth enabled, LAN clients that need the endpoint must send the
   bearer header explicitly (a proxy injects it only for tunnel peers carrying the Access JWT
   assertion — a staging concern, `docs/events-subsystem-design.md` §11.5); with auth disabled
@@ -603,8 +608,10 @@ With this option the code and its dependencies live in an immutable, versioned i
 doesn't need git credentials or a uv cache, and a crash in this server can't affect MCPHub's
 process.
 
-**Security note:** in streamable-http mode this server has no auth of its own. Anyone who can
-reach port 8000 can use every enabled tool, including destructive ones. Keep it on a ClusterIP Service (or a
+**Security note:** in streamable-http mode the server has no auth of its own by default: anyone
+who can reach port 8000 can use every enabled tool, including destructive ones. Set
+`HERMES_KANBAN_MCP_ACCESS_TOKEN` (see "Optional MCP-level bearer auth" above) to require a
+bearer on every request. Otherwise keep it on a ClusterIP Service (or a
 private Docker network), don't expose it through an ingress, and let agents connect through
 MCPHub, which enforces bearer auth on `/mcp`.
 

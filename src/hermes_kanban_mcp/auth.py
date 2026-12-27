@@ -1,4 +1,4 @@
-"""Optional NPM-style bearer auth for the MCP endpoint (design t_e6f25521 #233).
+"""Optional NPM-style bearer auth for the MCP endpoint.
 
 When ``HERMES_KANBAN_MCP_ACCESS_TOKEN`` is set (>= 32 characters) the HTTP
 transports require ``Authorization: Bearer <token>`` on every MCP request
