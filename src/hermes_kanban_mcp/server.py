@@ -33,6 +33,7 @@ from pydantic import Field, ValidationError
 
 from hermes_kanban_mcp import __version__
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
+from hermes_kanban_mcp.guides import GUIDES_VERSION, guide_topics, read_guide, register_guide_resources
 
 # Mirrors hermes_cli.kanban_workflow.DEFAULT_WORKFLOW column keys + ARCHIVED.
 TaskStatus = Literal["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"]
@@ -233,9 +234,11 @@ INSTRUCTIONS = (
     "Tools for a Hermes Agent Kanban board. Some may be disabled by the operator.\n"
     + _TOOL_GROUPS
     + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
-    "takes an optional `board`."
+    "takes an optional `board`.\n"
+    "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
+    "domain; the same guides are MCP resources under kanban://guides/*."
 )
-# Discovery mode (HERMES_KANBAN_META_TOOLS=true): the 47 catalogued tools collapse to two meta tools.
+# Discovery mode (HERMES_KANBAN_META_TOOLS=true): the catalogued tools collapse to two meta tools.
 META_INSTRUCTIONS = (
     "Tools for a Hermes Agent Kanban board, in discovery mode. Some catalogued tools may be disabled "
     "by the operator.\n"
@@ -244,7 +247,9 @@ META_INSTRUCTIONS = (
     "- kanban_call(tool, args): run a catalogued tool by name; args are validated against its schema.\n"
     + _TOOL_GROUPS
     + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
-    "takes an optional `board`."
+    "takes an optional `board`.\n"
+    "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
+    "domain; the same guides are MCP resources under kanban://guides/*."
 )
 
 # The two meta-tool names: they stay registered under an allow list of catalogued names; only an
@@ -1186,8 +1191,30 @@ def build_server(
         return await api("GET", "/orchestration", scoped=False)
 
     # ===================================================================================
-
+    # Workflow guides (bundled skills): callable fallback for clients without MCP resources.
+    # The kanban://guides/* resources carry the same content and are registered below,
+    # regardless of tool policy.
     # ===================================================================================
+
+    @tool(read_only=True, idempotent=True)
+    async def kanban_guide_list() -> dict[str, Any]:
+        """List the bundled workflow guides (topic, domain, tools covered, resource uri).
+        The same content is available as kanban://guides/* MCP resources; read one with
+        kanban_guide_get(topic)."""
+        return {"guides_version": GUIDES_VERSION, "topics": guide_topics()}
+
+    @tool(read_only=True, idempotent=True)
+    async def kanban_guide_get(
+        topic: Annotated[str, Field(description="Guide topic (from kanban_guide_list).")],
+    ) -> dict[str, Any]:
+        """Read one bundled workflow guide (markdown) for the tools you are about to use."""
+        try:
+            content = read_guide(topic)
+        except ValueError as exc:
+            raise ToolError(str(exc))
+        return {"topic": topic, "guides_version": GUIDES_VERSION, "content": content}
+
+
     # Discovery mode: the collapsed kanban_discover / kanban_call surface (meta mode only)
     # ===================================================================================
 
@@ -1318,6 +1345,7 @@ def build_server(
     mcp.kanban_tool_specs = {n: s for n, s in reg.specs.items() if n in selected}  # type: ignore[attr-defined]
     mcp.kanban_all_tool_specs = dict(reg.specs)  # type: ignore[attr-defined]
     mcp.kanban_meta_mode = meta_tools  # type: ignore[attr-defined]
+    mcp.kanban_guide_resource_count = register_guide_resources(mcp)  # type: ignore[attr-defined]
     return mcp
 
 

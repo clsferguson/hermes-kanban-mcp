@@ -175,6 +175,13 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | `kanban_list_profiles` | `GET /profiles` | read-only | Installed Hermes profiles with their model, provider, description and skill count. |
 | `kanban_get_orchestration` | `GET /orchestration` | read-only | Orchestration settings: orchestrator profile, default assignee, auto-decompose, auto-promote-children (explicit and resolved values). |
 
+#### Workflow guides (callable fallback)
+
+| Tool | Hermes route | Kind | What it does |
+| --- | --- | --- | --- |
+| `kanban_guide_list` | *(bundled content)* | read-only | List the bundled workflow guides (topic, domain, tools covered, resource uri). |
+| `kanban_guide_get` | *(bundled content)* | read-only | Read one workflow guide (markdown) — the same content as the `kanban://guides/*` MCP resources. |
+
 ### Status guards
 
 Hermes has no dedicated unblock, reopen or move routes. The dashboard does all of them with
@@ -219,6 +226,23 @@ lands in `ready` and can be picked up by a worker immediately. Its four newer op
 creation unless the Hermes OpenAPI probe positively establishes that this core's
 `CreateTaskBody` accepts them — never create-then-detect, which would let the dispatcher race
 a silently dropped field.
+
+## Workflow guides (bundled skills)
+
+The server ships five concise, platform-neutral workflow guides (task creation,
+dependency-aware delegation, reviews/handoffs, diagnostics, safe state changes)
+inside the package (`src/hermes_kanban_mcp/skills/`). They are exposed two ways, so
+clients without MCP resources support are not left out:
+
+- **MCP resources** — `resources/list` shows a versioned index (`kanban://guides/index`) plus
+  one resource per topic (`kanban://guides/<topic>`, `text/markdown`). Read one with
+  `resources/read`.
+- **Callable fallback** — `kanban_guide_list` / `kanban_guide_get` return the same content for
+  clients that only speak tools. They are ordinary tools: `HERMES_KANBAN_TOOLS` /
+  `HERMES_KANBAN_EXCLUDE_TOOLS` (and MCPHub/Claude toggles) switch them off like anything else.
+
+Resources are registered regardless of tool policy — they change nothing, and clients that do
+not support resources ignore them. Guides are documentation only; no board state changes.
 
 ## Configuration
 
@@ -309,7 +333,7 @@ GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commi
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
 
-- **The surface:** all 47 tools annotated, admin writes absent, outcome tools marked destructive, and
+- **The surface:** all 49 tools annotated, admin writes absent, outcome tools marked destructive, and
   `kanban_create` still unable to assign or skip triage.
 - **Tool selection:** presets, globs, the denylist, and bad input.
 - **Request shapes:** for every tool, the method, path, query string and body it sends. That
@@ -326,6 +350,9 @@ status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers
   disabled-tool invisibility, the bulk-policy enforcement in `kanban_call`, typed/meta
   equivalence, and the stdio/streamable-http meta handshakes (`tests/test_meta.py`,
   `tests/test_transports.py`).
+- **Workflow guides:** the versioned resource index and per-topic resources, the fallback
+  tools over both transports, and their policy behaviour (allowlist/denylist; resources
+  survive).
 
 **Route coverage.** `tests/test_coverage.py` scans the real router source for `@router.*`
 routes. It fails if a route has no tool and isn't listed in `EXCLUDED_ROUTES`, or if a tool
