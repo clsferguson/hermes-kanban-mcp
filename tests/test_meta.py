@@ -25,6 +25,11 @@ def _client(hermes: FakeHermes, token: str | None = None, **kw) -> Client:
     return Client(build_server(http, **kw))
 
 
+def _catalogued_names() -> set[str]:
+    """Tool names this build registers in typed mode (47 alone; 49 with guides)."""
+    return set(build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs)
+
+
 # --- surface ----------------------------------------------------------------
 
 async def test_meta_surface_is_exactly_the_two_meta_tools(hermes):
@@ -44,7 +49,7 @@ async def test_meta_surface_is_exactly_the_two_meta_tools(hermes):
 async def test_typed_mode_default_is_unchanged(hermes):
     async with _client(hermes) as client:
         names = {t.name for t in (await client.list_tools()).tools}
-        assert len(names) == 47
+        assert names == _catalogued_names()
         assert not names & set(META_TOOL_NAMES)
 
 
@@ -57,13 +62,37 @@ async def test_meta_instructions_point_at_discovery(hermes):
 
 
 async def test_categories_cover_the_whole_catalogue(hermes):
-    # Drift guard: every catalogued tool has exactly one category, and every
-    # category is used. Checked against the full spec map, not the selection.
+    # Drift guard: every catalogued tool has exactly one category. The only
+    # tolerated extras are the two guide names (the guides feature registers
+    # them when merged in); the category set must be exactly the real ones.
     all_specs = build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs
-    assert set(TOOL_CATEGORIES) == set(all_specs)
-    assert set(TOOL_CATEGORIES.values()) == {"core", "create-edit", "status", "dependencies",
-                                             "workers-runs", "board-reads", "llm", "attachments",
-                                             "notifications"}
+    assert set(all_specs) <= set(TOOL_CATEGORIES)
+    assert set(TOOL_CATEGORIES) - set(all_specs) <= {"kanban_guide_list", "kanban_guide_get"}
+    expected = {"core", "create-edit", "status", "dependencies", "workers-runs",
+                "board-reads", "llm", "attachments", "notifications"}
+    assert set(TOOL_CATEGORIES.values()) == expected | (
+        {"guides"} if "kanban_guide_list" in TOOL_CATEGORIES else set())
+
+
+async def test_guide_tools_are_categorised_and_discoverable(hermes):
+    # Regression for the guides x discovery integration: once the bundled guide
+    # tools are exposed, they carry a category and are reachable through
+    # kanban_discover (empty-query index and category filter) and kanban_call,
+    # with no KeyError in the category mapping.
+    all_specs = build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs
+    if not {"kanban_guide_list", "kanban_guide_get"} <= set(all_specs):
+        pytest.skip("guide tools not present in this build")
+    assert TOOL_CATEGORIES["kanban_guide_list"] == "guides"
+    assert TOOL_CATEGORIES["kanban_guide_get"] == "guides"
+    async with _client(hermes, meta_tools=True) as client:
+        err, out = await call(client, "kanban_discover", {"category": "guides"})
+        assert not err and out["ok"]
+        assert sorted(t["name"] for t in out["tools"]) == ["kanban_guide_get", "kanban_guide_list"]
+        err, out = await call(client, "kanban_discover")
+        assert not err and out["ok"] and out["mode"] == "categories"
+        assert out["categories"]["guides"]["count"] == 2
+        _, out = await call(client, "kanban_call", {"tool": "kanban_guide_list"})
+        assert "topics" in out and "guides_version" in out
 
 
 # --- kanban_discover ---------------------------------------------------------
@@ -72,8 +101,9 @@ async def test_discover_empty_query_lists_category_index(hermes):
     async with _client(hermes, meta_tools=True) as client:
         err, out = await call(client, "kanban_discover")
         assert not err and out["ok"] and out["mode"] == "categories"
-        assert out["total"] == 47
-        assert sum(c["count"] for c in out["categories"].values()) == 47
+        catalogued = len(_catalogued_names())
+        assert out["total"] == catalogued
+        assert sum(c["count"] for c in out["categories"].values()) == catalogued
         assert "tools" not in out  # index only; schemas come with a search
 
 
@@ -108,7 +138,7 @@ async def test_discover_results_are_bounded(hermes):
     async with _client(hermes, meta_tools=True) as client:
         _, out = await call(client, "kanban_discover", {"query": "kanban"})
         assert out["count"] == DISCOVER_MAX_RESULTS == 20
-        assert out["total_matching"] == 47 and out["truncated"] is True
+        assert out["total_matching"] == len(_catalogued_names()) and out["truncated"] is True
 
 
 async def test_discover_never_shows_disabled_tools(hermes):
@@ -128,7 +158,7 @@ async def test_call_unknown_tool_suggests_close_matches(hermes):
         _, out = await call(client, "kanban_call", {"tool": "kanban_lst"})
         assert out["ok"] is False and out["error_type"] == "unknown_tool"
         assert "kanban_list" in out["close_matches"]
-        assert out["known_tool_count"] == 47
+        assert out["known_tool_count"] == len(_catalogued_names())
 
 
 async def test_call_cannot_recurse_into_the_meta_tools(hermes):
