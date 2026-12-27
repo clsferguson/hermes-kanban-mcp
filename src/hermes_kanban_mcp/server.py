@@ -9,13 +9,16 @@ its own in MCPHub / Claude, and each carries MCP annotations (``readOnlyHint``,
 ``destructiveHint``, ``idempotentHint``) for annotation-based filtering.
 
 The server itself can also be narrowed with ``HERMES_KANBAN_TOOLS`` / ``HERMES_KANBAN_EXCLUDE_TOOLS``
-(names, globs, or the presets ``@core``, ``@readonly``, ``@all``).
+(names, globs, or the presets ``@core``, ``@readonly``, ``@all``), and with ``HERMES_KANBAN_META_TOOLS``
+(``--meta-tools``) collapsed to the ``kanban_discover`` + ``kanban_call`` discovery surface; the
+typed tools remain the default.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import fnmatch
 import os
 import sys
@@ -24,8 +27,9 @@ from typing import Annotated, Any, Callable, Iterable, Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools.base import Tool
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from hermes_kanban_mcp import __version__
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
@@ -213,8 +217,7 @@ def _drop_none(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if v is not None}
 
 
-INSTRUCTIONS = (
-    "Tools for a Hermes Agent Kanban board. Some may be disabled by the operator.\n"
+_TOOL_GROUPS = (
     "- Discover/read: kanban_list (ids + status), kanban_show (full task), kanban_task_log, kanban_stats, "
     "kanban_diagnostics, kanban_assignees, kanban_list_boards.\n"
     "- File work: kanban_create (always into Triage, safest) or kanban_create_task (full options; an "
@@ -225,9 +228,143 @@ INSTRUCTIONS = (
     "- Outcome decisions (only when you are entitled to make them): kanban_complete, "
     "kanban_reopen_review, kanban_reopen, kanban_archive, kanban_delete.\n"
     "- Worker control: kanban_reclaim, kanban_terminate_run, kanban_dispatch.\n"
-    "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
+)
+INSTRUCTIONS = (
+    "Tools for a Hermes Agent Kanban board. Some may be disabled by the operator.\n"
+    + _TOOL_GROUPS
+    + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
     "takes an optional `board`."
 )
+# Discovery mode (HERMES_KANBAN_META_TOOLS=true): the 47 catalogued tools collapse to two meta tools.
+META_INSTRUCTIONS = (
+    "Tools for a Hermes Agent Kanban board, in discovery mode. Some catalogued tools may be disabled "
+    "by the operator.\n"
+    "- kanban_discover(query, category): search the tool catalog (names, descriptions, input schemas, "
+    "annotation hints); an empty query lists the categories.\n"
+    "- kanban_call(tool, args): run a catalogued tool by name; args are validated against its schema.\n"
+    + _TOOL_GROUPS
+    + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
+    "takes an optional `board`."
+)
+
+# The two meta-tool names: they stay registered under an allow list of catalogued names; only an
+# explicit deny (name or glob) removes them. They are never catalogued, so kanban_call cannot
+# recurse into itself.
+META_TOOL_NAMES = ("kanban_discover", "kanban_call")
+# Bound on kanban_discover results (total_matching/truncated report what was cut).
+DISCOVER_MAX_RESULTS = 20
+
+# Discovery categories, one per README tool group. Checked by tests/test_meta.py against the
+# catalogued tool names so it cannot drift.
+TOOL_CATEGORIES: dict[str, str] = {
+    "kanban_list": "core", "kanban_show": "core", "kanban_create": "core",
+    "kanban_comment": "core", "kanban_unblock": "core",
+    "kanban_create_task": "create-edit", "kanban_edit": "create-edit",
+    "kanban_assign": "create-edit", "kanban_delete": "create-edit",
+    "kanban_complete": "status", "kanban_request_review": "status",
+    "kanban_reopen_review": "status", "kanban_block": "status", "kanban_schedule": "status",
+    "kanban_move": "status", "kanban_reopen": "status", "kanban_archive": "status",
+    "kanban_bulk_update": "status",
+    "kanban_link": "dependencies", "kanban_unlink": "dependencies",
+    "kanban_reclaim": "workers-runs", "kanban_active_workers": "workers-runs",
+    "kanban_get_run": "workers-runs", "kanban_inspect_run": "workers-runs",
+    "kanban_terminate_run": "workers-runs", "kanban_task_log": "workers-runs",
+    "kanban_dispatch": "workers-runs",
+    "kanban_stats": "board-reads", "kanban_assignees": "board-reads",
+    "kanban_diagnostics": "board-reads", "kanban_workflow": "board-reads",
+    "kanban_config": "board-reads", "kanban_model_options": "board-reads",
+    "kanban_projects": "board-reads", "kanban_list_boards": "board-reads",
+    "kanban_list_profiles": "board-reads", "kanban_get_orchestration": "board-reads",
+    "kanban_specify": "llm", "kanban_decompose": "llm", "kanban_estimate": "llm",
+    "kanban_list_attachments": "attachments", "kanban_get_attachment": "attachments",
+    "kanban_upload_attachment": "attachments", "kanban_delete_attachment": "attachments",
+    "kanban_home_channels": "notifications", "kanban_home_subscribe": "notifications",
+    "kanban_home_unsubscribe": "notifications",
+}
+
+# Meta-dispatch bulk policy: the per-verb tools each kanban_bulk_update feature stands in
+# for, resolved state-sensitively against the real Hermes bulk dispatch (plugin_api.py
+# _STATUS_HANDLERS/_drag_to/_set_status_direct/_bulk_apply_one), so a disabled verb cannot
+# be reached through the bulk bypass. Typed mode keeps the documented upstream bypass; only
+# kanban_call enforces this.
+#
+# Each target status maps to EVERY per-verb tool the bulk endpoint can invoke for it,
+# depending on each task's current status at apply time:
+#   ready:  blocked/scheduled -> unblock, review -> reopen_review, done/archived -> reopen,
+#           running -> reclaim (the direct write ends the run), else move
+#   todo:   review -> reopen_review, done/archived -> reopen, running -> reclaim, else move
+#   triage: done/archived -> reopen, running -> reclaim, else move (the core never queries
+#           the current status for triage, but the direct write still duplicates those verbs)
+# BulkTaskBody carries no per-id expected-status guard, so the check fails closed: ALL
+# candidate verbs of the target status must be enabled (a pre-read would race the
+# dispatcher). result/summary/metadata resolve against the payload's own status (done ->
+# complete, review -> request_review; any other status the core ignores them). reclaim_first
+# is the task-scoped kanban_reclaim (core reassign_task -> reclaim_task + assign_task),
+# consumed only when assignee is set. Archive precedence is mirrored (the core skips the
+# status verb when archive is set); unknown statuses fail closed.
+_BULK_STATUS_TOOLS: dict[str, tuple[str, ...]] = {
+    "done": ("kanban_complete",),
+    "review": ("kanban_request_review",),
+    "blocked": ("kanban_block",),
+    "scheduled": ("kanban_schedule",),
+    "triage": ("kanban_move", "kanban_reopen", "kanban_reclaim"),
+    "todo": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim"),
+    "ready": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim",
+              "kanban_unblock"),
+}
+_BULK_HANDOFF_VERBS = {"done": "kanban_complete", "review": "kanban_request_review"}
+_BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
+    "archive": ("kanban_archive",),
+    "assignee": ("kanban_assign",),
+    "reclaim_first": ("kanban_reclaim",),
+    "priority": ("kanban_edit",),
+    "model_override": ("kanban_edit",),
+    "provider_override": ("kanban_edit",),
+    "reasoning_effort": ("kanban_edit",),
+    "clear_model_override": ("kanban_edit",),
+    "clear_reasoning_effort": ("kanban_edit",),
+}
+
+
+def _bulk_policy_gaps(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """State-sensitive verb requirements implied by a bulk payload.
+
+    Each gap is ``{"feature", "required": tuple[str, ...]}``; an empty ``required`` marks an
+    unmapped (unknown) status, which callers report as a fail-closed violation. Shared by the
+    strict and meta formatters so both enforce one policy.
+    """
+    gaps: list[dict[str, Any]] = []
+    status = payload.get("status")
+    archive = bool(payload.get("archive"))
+    if status is not None and not archive:  # core precedence: archive skips the status verb
+        gaps.append({"feature": f"status={status}",
+                     "required": _BULK_STATUS_TOOLS.get(str(status), ())})
+    for field, required in _BULK_FIELD_TOOLS.items():
+        value = payload.get(field)
+        if value is None or value is False:
+            continue
+        if field == "reclaim_first" and payload.get("assignee") is None:
+            continue  # core consumes reclaim_first only inside the assignee branch
+        gaps.append({"feature": field, "required": required})
+    for field in ("result", "summary", "metadata"):
+        if payload.get(field) is None or archive:
+            continue  # the core ignores handoff fields without a done/review status
+        consumer = _BULK_HANDOFF_VERBS.get(str(status) if status is not None else "")
+        if consumer is not None:
+            gaps.append({"feature": field, "required": (consumer,)})
+    return gaps
+
+
+def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
+    """Bulk features whose per-verb tools are not all in ``selected`` (meta dispatch only)."""
+    chosen = set(selected)
+    violations: list[dict[str, Any]] = []
+    for gap in _bulk_policy_gaps(payload):
+        required = gap["required"]
+        missing = [t for t in required if t not in chosen] if required else ["(no per-verb mapping)"]
+        if missing:
+            violations.append({"feature": gap["feature"], "disabled_tool": missing[0]})
+    return violations
 
 
 def build_server(
@@ -238,15 +375,22 @@ def build_server(
     enabled: Optional[Iterable[str]] = None,
     disabled: Optional[Iterable[str]] = None,
     bulk_strict: bool = False,
+    meta_tools: bool = False,
 ) -> MCPServer:
     """Build the server. ``enabled`` / ``disabled`` take tool names, fnmatch globs, or the presets
     ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``.
     ``bulk_strict`` makes kanban_bulk_update reject operations whose per-verb tools are disabled
     (env HERMES_KANBAN_BULK_STRICT), state-sensitively: a target status requires ALL per-verb
     tools the core bulk dispatch can invoke for it (no per-id status guard exists, so a pre-read
-    would race the dispatcher). Default off keeps the documented bulk bypass."""
-    mcp = MCPServer("hermes-kanban", instructions=INSTRUCTIONS, version=__version__)
+    would race the dispatcher). Default off keeps the documented bulk bypass.
+    ``meta_tools`` (HERMES_KANBAN_META_TOOLS=true / --meta-tools) collapses the surface to
+    ``kanban_discover`` + ``kanban_call``; the typed tools stay catalogued behind them and the
+    same selection policy applies. Typed mode is the compatibility default."""
+    mcp = MCPServer("hermes-kanban",
+                    instructions=META_INSTRUCTIONS if meta_tools else INSTRUCTIONS,
+                    version=__version__)
     reg = _Registry()
+    catalog: dict[str, dict[str, Any]] = {}
     selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check
     _gap_support: Optional[dict[str, bool]] = None  # create gap-field probe cache; None = unprobed
 
@@ -271,6 +415,12 @@ def build_server(
                 destructive_hint=(destructive if not read_only else False),
                 idempotent_hint=(True if read_only else idempotent),
                 open_world_hint=False)
+            if meta_tools:
+                # Catalogue the SDK Tool (same schema generation as typed registration) instead of
+                # exposing it; kanban_discover/kanban_call dispatch through it.
+                catalog[fn.__name__] = {"tool": Tool.from_function(fn, name=fn.__name__, annotations=ann),
+                                        "fn": fn}
+                return fn
             return mcp.tool(annotations=ann)(fn)
         return deco
 
@@ -1037,19 +1187,147 @@ def build_server(
 
     # ===================================================================================
 
-    selected = select_tools(reg.specs, enabled, disabled)
+    # ===================================================================================
+    # Discovery mode: the collapsed kanban_discover / kanban_call surface (meta mode only)
+    # ===================================================================================
+
+    if meta_tools:
+        universe = set(reg.specs) | set(META_TOOL_NAMES)
+        deny_tokens = [t for t in (disabled or []) if t.strip()]
+        allow_tokens = [t for t in (enabled or []) if t.strip()]
+        denied = _expand(deny_tokens, reg.specs, universe)
+        typed_selected = (_expand(allow_tokens, reg.specs, universe) if allow_tokens
+                          else set(reg.specs)) - denied
+        if not typed_selected:
+            raise ValueError("tool selection is empty: check HERMES_KANBAN_TOOLS / HERMES_KANBAN_EXCLUDE_TOOLS")
+        catalog = {n: e for n, e in catalog.items() if n in typed_selected}
+        policy_excluded = set(reg.specs) - typed_selected
+
+        def _meta_error(message: str, **extra: Any) -> dict[str, Any]:
+            return {"ok": False, "message": message, **extra}
+
+        @mcp.tool(
+            description=("Search the Kanban tool catalog by keyword and/or category. Returns matching tool "
+                         "names, descriptions, input schemas and annotation hints. Invoke a tool with "
+                         "kanban_call(tool=<name>, args=<arguments>). An empty query lists the categories."),
+            annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
+                                        idempotent_hint=True, open_world_hint=False),
+        )
+        async def kanban_discover(query: str = "", category: Optional[str] = None) -> dict[str, Any]:
+            """Catalog lookup only; never touches the board, so it works before any Hermes call."""
+            needle = (query or "").strip().lower()
+            cat = (category or "").strip()
+            names = sorted(catalog)
+            if cat:
+                valid = sorted(set(TOOL_CATEGORIES.values()))
+                exact = [c for c in valid if c.lower() == cat.lower()]
+                if not exact:
+                    return _meta_error(f"Unknown category '{cat}'.", error_type="unknown_category",
+                                       valid_categories=valid)
+                cat = exact[0]
+                names = [n for n in names if TOOL_CATEGORIES[n] == cat]
+            if not needle and not cat:
+                index: dict[str, list[str]] = {}
+                for n in names:
+                    index.setdefault(TOOL_CATEGORIES[n], []).append(n)
+                return {"ok": True, "mode": "categories", "total": len(names),
+                        "categories": {c: {"count": len(v), "tools": sorted(v)}
+                                       for c, v in sorted(index.items())},
+                        "hint": "Search with kanban_discover(query=<keyword>) or "
+                                "kanban_discover(category=<group>) for input schemas."}
+            matches: list[dict[str, Any]] = []
+            for n in names:
+                entry = catalog[n]
+                description = entry["tool"].description or ""
+                if needle and needle not in n.lower() and needle not in description.lower():
+                    continue
+                ann = entry["tool"].annotations
+                matches.append({"name": n, "category": TOOL_CATEGORIES[n], "description": description,
+                                "input_schema": entry["tool"].parameters,
+                                "annotations": (ann.model_dump(by_alias=True, exclude_none=True)
+                                                if ann is not None else None)})
+            capped = matches[:DISCOVER_MAX_RESULTS]
+            return {"ok": True, "count": len(capped), "total_matching": len(matches),
+                    "truncated": len(matches) > DISCOVER_MAX_RESULTS, "tools": capped,
+                    "hint": "Invoke with kanban_call(tool=<name>, args={...}) using the tool's "
+                            "input_schema fields."}
+
+        @mcp.tool(
+            description=("Run a catalogued Kanban tool by name. Args are validated against the tool's input "
+                         "schema (see kanban_discover) before dispatch; unknown tool names return close "
+                         "matches. kanban_bulk_update is checked against the tool policy so disabled "
+                         "per-verb operations cannot be reached through the bulk bypass."),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                        idempotent_hint=False, open_world_hint=False),
+        )
+        async def kanban_call(tool: str, args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            name = (tool or "").strip()
+            entry = catalog.get(name)
+            if entry is None:
+                if name in policy_excluded:
+                    return _meta_error(f"Tool '{name}' is excluded by the current tool policy "
+                                       "(HERMES_KANBAN_TOOLS / HERMES_KANBAN_EXCLUDE_TOOLS).",
+                                       error_type="tool_not_allowed", tool=name)
+                close = difflib.get_close_matches(name, sorted(catalog), n=5, cutoff=0.2)
+                return _meta_error(f"Unknown tool '{name}'.", error_type="unknown_tool",
+                                   close_matches=close, known_tool_count=len(catalog))
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                return _meta_error("args must be a JSON object mapping the tool's parameter names to values.",
+                                   error_type="validation_error", tool=name)
+            sdk_tool = entry["tool"]
+            try:
+                validated = sdk_tool.fn_metadata.validate_arguments(dict(args))
+            except ValidationError as exc:
+                issues = [{"field": ".".join(str(part) for part in issue.get("loc", ())),
+                           "error": issue.get("msg"), "type": issue.get("type")}
+                          for issue in exc.errors()]
+                return _meta_error(f"Arguments failed validation for '{name}'.",
+                                   error_type="validation_error", tool=name, issues=issues)
+            if name == "kanban_bulk_update":
+                violations = _bulk_policy_violations(validated, typed_selected)
+                if violations:
+                    return _meta_error("Bulk update would bypass disabled per-verb tools.",
+                                       error_type="bulk_policy", tool=name, violations=violations)
+            try:
+                return await entry["fn"](**validated)
+            except ToolError as exc:
+                return _meta_error(str(exc), error_type="tool_error", tool=name)
+            except Exception as exc:  # keep diagnostics, but the bearer token never appears in them
+                return _meta_error(f"Unexpected {type(exc).__name__}: {exc}",
+                                   error_type=type(exc).__name__, tool=name)
+
+        print(f"hermes-kanban-mcp: meta-tool mode active: exposing kanban_discover + kanban_call only "
+              f"({len(catalog)} tools catalogued, {len(policy_excluded)} excluded by policy).",
+              file=sys.stderr)
+        mcp.kanban_catalog = catalog  # type: ignore[attr-defined]
+        mcp.kanban_policy_excluded = policy_excluded  # type: ignore[attr-defined]
+        # Meta names survive an allow list (like the npm pattern); only an explicit
+        # deny — name or glob — removes them from the surface.
+        for n in META_TOOL_NAMES:
+            if n in denied:
+                mcp.remove_tool(n)
+
+    selected = typed_selected if meta_tools else select_tools(reg.specs, enabled, disabled)
     selected_holder.update(selected)
-    for name in list(reg.specs):
-        if name not in selected:
-            mcp.remove_tool(name)
+    if not meta_tools:
+        for name in list(reg.specs):
+            if name not in selected:
+                mcp.remove_tool(name)
     mcp.kanban_tool_specs = {n: s for n, s in reg.specs.items() if n in selected}  # type: ignore[attr-defined]
     mcp.kanban_all_tool_specs = dict(reg.specs)  # type: ignore[attr-defined]
+    mcp.kanban_meta_mode = meta_tools  # type: ignore[attr-defined]
     return mcp
 
 
 # --- tool selection ------------------------------------------------------------------
 
-def _expand(tokens: Iterable[str], specs: dict[str, ToolSpec]) -> set[str]:
+def _expand(tokens: Iterable[str], specs: dict[str, ToolSpec],
+            universe: Optional[Iterable[str]] = None) -> set[str]:
+    """Resolve selection tokens against ``specs``; globs match ``universe`` (specs plus, in
+    discovery mode, the meta-tool names) so a deny rule naming a meta tool validates."""
+    names = set(specs) if universe is None else set(universe)
     out: set[str] = set()
     for raw in tokens:
         tok = raw.strip()
@@ -1064,7 +1342,7 @@ def _expand(tokens: Iterable[str], specs: dict[str, ToolSpec]) -> set[str]:
         elif tok.startswith("@"):
             raise ValueError(f"unknown tool preset {tok!r} (use @all, @core or @readonly)")
         else:
-            matched = set(fnmatch.filter(specs, tok))
+            matched = {n for n in names if fnmatch.fnmatchcase(n, tok)}
             if not matched:
                 raise ValueError(f"{tok!r} matches no tool")
         out |= matched
@@ -1122,6 +1400,10 @@ def _filename_from(disposition: Optional[str]) -> Optional[str]:
 
 # --- entry point ------------------------------------------------------------------------
 
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     env = os.environ
     p = argparse.ArgumentParser(prog="hermes-kanban-mcp", description=__doc__,
@@ -1147,6 +1429,10 @@ def main(argv: Optional[list[str]] = None) -> None:
                    help="Reject kanban_bulk_update operations whose per-verb tools are disabled "
                         "(state-sensitive fail-closed union; env HERMES_KANBAN_BULK_STRICT; "
                         "default off keeps the documented bypass)")
+    p.add_argument("--meta-tools", dest="meta_tools", action=argparse.BooleanOptionalAction,
+                   default=_env_flag("HERMES_KANBAN_META_TOOLS"),
+                   help="Discovery mode: expose kanban_discover + kanban_call only, with the "
+                        "catalogued tools behind them (env HERMES_KANBAN_META_TOOLS)")
     p.add_argument("--transport", choices=["stdio", "streamable-http", "sse"],
                    default=env.get("MCP_TRANSPORT", "stdio"), help="MCP transport (env MCP_TRANSPORT)")
     p.add_argument("--host", default=env.get("MCP_HOST", "127.0.0.1"),
@@ -1163,11 +1449,17 @@ def main(argv: Optional[list[str]] = None) -> None:
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),
-                              bulk_strict=args.bulk_strict)
+                              bulk_strict=args.bulk_strict,
+                              meta_tools=args.meta_tools)
     except ValueError as exc:
         p.error(str(exc))
-    print(f"hermes-kanban-mcp {__version__}: {len(server.kanban_tool_specs)} tools enabled",  # type: ignore[attr-defined]
-          file=sys.stderr)
+    if getattr(server, "kanban_meta_mode", False):  # type: ignore[attr-defined]
+        print(f"hermes-kanban-mcp {__version__}: meta-tool mode active: exposing kanban_discover + "
+              f"kanban_call only ({len(server.kanban_tool_specs)} tools catalogued)",  # type: ignore[attr-defined]
+              file=sys.stderr)
+    else:
+        print(f"hermes-kanban-mcp {__version__}: {len(server.kanban_tool_specs)} tools enabled",  # type: ignore[attr-defined]
+              file=sys.stderr)
     if args.transport == "stdio":
         server.run("stdio")
     else:
