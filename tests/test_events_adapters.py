@@ -115,6 +115,17 @@ def test_parse_rejects_defects():
             parse_adapter_specs(entry)
 
 
+def test_parse_rejects_nonfinite_timeout():
+    # nan/inf/1e999 slip past a bare `<= 0` check (nan <= 0 and inf <= 0 are
+    # both False); a non-finite timeout starves asyncio.wait_for at push time,
+    # so parse must require a finite positive number.
+    for entry in ("a=mod:build?timeout=nan", "a=mod:build?timeout=inf",
+                  "a=mod:build?timeout=-inf", "a=mod:build?timeout=Infinity",
+                  "a=mod:build?timeout=1e999"):
+        with pytest.raises(AdapterLoadError):
+            parse_adapter_specs(entry)
+
+
 # --- dotted loading (no discovery, no remote code) -----------------------------
 
 def test_load_reference_adapter_by_dotted_path():

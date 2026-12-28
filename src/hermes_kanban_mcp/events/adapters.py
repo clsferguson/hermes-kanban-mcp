@@ -33,6 +33,7 @@ extension).
 from __future__ import annotations
 
 import importlib
+import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -176,9 +177,10 @@ def parse_adapter_specs(raw: Optional[str]) -> tuple[AdapterSpec, ...]:
         if max_pending < 1:
             raise AdapterLoadError(f"adapter {name!r}: max_pending must be >= 1",
                                    reason="spec")
-        if push_timeout <= 0:
-            raise AdapterLoadError(f"adapter {name!r}: timeout must be > 0",
-                                   reason="spec")
+        if not math.isfinite(push_timeout) or push_timeout <= 0:
+            raise AdapterLoadError(
+                f"adapter {name!r}: timeout must be a finite number > 0",
+                reason="spec")
         specs.append(AdapterSpec(
             name=name, target=target,
             boards=tuple(b for b in filters.get("boards", "").split("|") if b),

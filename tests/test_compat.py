@@ -11,6 +11,7 @@ error-handling checks.
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -108,6 +109,16 @@ async def test_create_task_refusal_lists_every_unsupported_field():
         for field in ("initial_status", "branch_name", "completion_contract", "max_retries"):
             assert field in text
         assert not hermes.calls("POST", "/tasks")
+
+
+async def test_create_task_refusal_leaks_no_internal_card_ids():
+    # The public refusal text must not carry internal kanban card references
+    # (e.g. "t_fd7ef467") — only generic wording.
+    hermes = FakeHermes(create_api="legacy")
+    async with Client(_server(hermes)) as client:
+        err, text = await call(client, "kanban_create_task", {"title": "x", "initial_status": "blocked"})
+        assert err
+        assert not re.search(r"\bt_[0-9a-f]{8}\b", text), text
 
 
 # --- kanban_show: compact sections with opt-in expand ------------------------------------

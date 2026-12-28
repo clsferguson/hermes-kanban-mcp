@@ -668,7 +668,7 @@ def build_server(
                 raise ToolError(
                     f"this Hermes' CreateTaskBody does not support {', '.join(unsupported)} on "
                     "create; refused before creating so no task is dispatched on stale semantics "
-                    "(a companion API extension is needed — see t_fd7ef467)")
+                    "(a companion API extension is needed)")
         payload = _drop_none({
             "title": title.strip(), "body": body, "assignee": assignee, "triage": triage,
             "parents": parents, "priority": int(priority), "tenant": tenant,
