@@ -210,6 +210,11 @@ async def test_create_task_contract_fields_persist(real):
     err, out = await call(client, "kanban_create_task", {
         "title": "contract-fields", "completion_contract": "owner/repo",
         "initial_status": "blocked", "max_retries": 1})
+    if err and "refused before creating" in str(out):
+        # PR#1's fail-closed probe refuses the gap fields before create on a stale
+        # core — the same old-core semantics the drop-guard below skips on, so the
+        # persistence contract stays discriminating on gap-capable cores (N3).
+        pytest.skip("Hermes build lacks the CreateTaskBody gap fix (refused before create)")
     assert not err, out
     task = (await http.get_task(out["task_id"]))["task"]
     if task.get("completion_contract") != "owner/repo":
