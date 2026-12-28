@@ -1,4 +1,4 @@
-"""Durability / reset / replay regressions for the ChatGPT P30 audit (card t_736c9be8).
+"""Durability / reset / replay regressions for the ChatGPT P30 audit.
 
 The three reproduced defects plus the production wiring gap, each pinned by a
 test that was RED on the exact base source 8f67c73:

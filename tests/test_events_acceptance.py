@@ -249,7 +249,7 @@ async def test_bridge_contract_failures_are_isolated(tmp_path):
     bad = RecordingBridge("bad", accept=False)
     hub = _hub(store, bridges=[good, bad, BoomBridge()])
     envs = hub.feed_rows("default", [_row(1)])
-    await hub.drain()
+    await hub._flush_bridges()  # the independent adapter lane's flush pass
     assert good.received == envs
     outcomes = {(a["detail"], a["outcome"]) for a in store._audit if a["event_id"] == "hbkmcp:default:1"}
     assert ("good", "bridge_pushed") in outcomes

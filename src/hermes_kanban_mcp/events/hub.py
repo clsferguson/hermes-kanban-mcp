@@ -59,6 +59,7 @@ class EventHub:
         self._sleep = sleep
         self._tails: dict[str, EventTail] = {}
         self._tasks: list[asyncio.Task] = []
+        self._adapter_task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
         self._pending_bridges: list[tuple[Any, dict[str, Any]]] = []
         self.counters: dict[str, int] = {}
@@ -164,17 +165,18 @@ class EventHub:
         self._pending_bridges.append((target, envelope))
 
     async def _flush_bridges(self) -> None:
-        """Push queued envelopes with bounded cost per drain pass.
+        """Push queued envelopes with bounded cost per lane pass.
 
-        Each push honours the target's timeout (a hung adapter is audited as
-        ``bridge_timeout``, never awaited forever) and each target flushes at
-        most ``FLUSH_MAX_PER_TARGET`` envelopes per pass, so a transient
-        adapter outage cannot block the native webhook drain below (design
-        §12.3). Outcome/ack contract: ``push`` returns True on acceptance
-        (``bridge_pushed``) or False on refusal (``bridge_rejected``); raising
-        adapters are treated as refusals. There is no adapter retry — adapters
-        are documented best-effort; the webhook outbox keeps the durable
-        at-least-once semantics.
+        Driven by the independent adapter lane (``_adapter_loop``), never
+        awaited from ``drain()``. Each push honours the target's timeout (a
+        hung adapter is audited as ``bridge_timeout``, never awaited forever)
+        and each target flushes at most ``FLUSH_MAX_PER_TARGET`` envelopes per
+        pass, so a transient adapter outage cannot block the native webhook
+        drain (design §12.3). Outcome/ack contract: ``push`` returns True on
+        acceptance (``bridge_pushed``) or False on refusal
+        (``bridge_rejected``); raising adapters are treated as refusals. There
+        is no adapter retry — adapters are documented best-effort; the webhook
+        outbox keeps the durable at-least-once semantics.
         """
         queued, self._pending_bridges = self._pending_bridges, []
         flushed: dict[int, int] = {}
@@ -201,9 +203,13 @@ class EventHub:
     # --- webhook draining ---------------------------------------------------
 
     async def drain(self) -> None:
-        """One drain pass: flush bridge queues, then deliver every pending
-        outbox item whose subscriber still passes the delivery-time checks
-        (scope, credential, TTL).
+        """One drain pass: deliver every pending outbox item whose subscriber
+        still passes the delivery-time checks (scope, credential, TTL).
+
+        Optional delivery adapters are NOT awaited here: they are pushed by
+        the independent bounded lane task (``_adapter_loop``, design §12.3),
+        so a cooperative slow or hung adapter cannot delay native webhook
+        delivery across passes.
 
         Eligibility is rechecked against current store state immediately
         before EVERY send (design §6.2): a subscriber revoked or TTL-expired
@@ -213,7 +219,6 @@ class EventHub:
         resurrected (``revoke`` pops them; the recheck stops the loop)."""
         import time as _time
 
-        await self._flush_bridges()
         if self.sender is None:
             return
         self.store.expire_sweep(_time.time())
@@ -265,6 +270,29 @@ class EventHub:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.drain_interval)
             except asyncio.TimeoutError:
                 pass
+
+    async def _adapter_loop(self) -> None:
+        """The independent bounded adapter lane (design §12.3).
+
+        Flushes the pending bridge queues on the drain cadence, but is never
+        awaited from ``drain()``: native webhook delivery does not wait on
+        optional adapters, so a cooperative slow or hung adapter cannot delay
+        the native pass across events. Each push stays bounded by the
+        target's (capped) timeout and the per-pass flush cap; ``stop()``
+        cancels this task."""
+        while not self._stop.is_set():
+            try:
+                await self._flush_bridges()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self.drain_interval)
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
 
     # --- tails ---------------------------------------------------------------
 
@@ -335,6 +363,8 @@ class EventHub:
             tail = self._tail_for(board)
             self._tasks.append(asyncio.create_task(self._run_tail(tail, board)))
         self._tasks.append(asyncio.create_task(self._drain_loop()))
+        self._adapter_task = asyncio.create_task(self._adapter_loop())
+        self._tasks.append(self._adapter_task)
 
     async def _run_tail(self, tail: EventTail, board: str) -> None:
         from hermes_kanban_mcp.events.tailer import BoardGone

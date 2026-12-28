@@ -3,6 +3,12 @@
 An MCP server for a self-hosted [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 Kanban board, through the dashboard's HTTP API (`/api/plugins/kanban/*`).
 
+> **Original project:** Hermes Kanban MCP by
+> [Logan Johnson](https://github.com/ljohnson20/hermes-kanban-mcp) — thanks for the
+> foundation. This repository is Cory's independently maintained continuation with its own
+> event-subsystem and compatibility roadmap; it is not an official upstream release, and no
+> upstream endorsement is claimed.
+
 It wraps every **agent-facing** route of Hermes' Kanban plugin API in 49 tools (47 route
 tools plus two bundled workflow-guide tools), enough for creating, working and debugging
 tickets. `tests/test_coverage.py` checks this against Hermes v0.23.6. A few routes are left
@@ -493,14 +499,20 @@ def build_adapter(context: AdapterContext):
     return MyConnector()
 ```
 
-Delivery is independently bounded per adapter: a pending queue (`max_pending`, default 64;
-oldest dropped + audited on overflow), a per-push `timeout` (default 5 s) and a per-pass
-flush cap, so a transient adapter outage cannot block the native webhook drain. Every
-outcome is audited (`bridge_pushed`, `bridge_rejected`, `bridge_timeout`,
-`bridge_dropped`) — adapters are explicitly best-effort in this first extension (no durable
-replay, no retry contract); the webhook outbox keeps the at-least-once semantics. Embedded
-servers keep the existing `EventHub(bridges=[...])` injection API unchanged — raw bridges
-are normalized onto the same bounded path, so no migration is required. Contract tests:
+Delivery is independently bounded per adapter on a dedicated background lane: a pending
+queue (`max_pending`, default 64; oldest dropped + audited on overflow), a per-push
+`timeout` (default 5 s, clamped to the documented practical cap `MAX_PUSH_TIMEOUT` = 30 s —
+an extreme finite value like `1e308` would otherwise leave `asyncio.wait_for` waiting
+effectively forever) and a per-pass flush cap. The lane is its own hub task (spawned by
+`EventHub.start()`, cancelled by `stop()`); `drain()` never awaits it, so a cooperative
+slow or hung adapter cannot delay native webhook delivery across passes. Every outcome is
+audited (`bridge_pushed`, `bridge_rejected`, `bridge_timeout`, `bridge_dropped`) — adapters
+are explicitly best-effort in this first extension (no durable replay, no retry contract);
+the webhook outbox keeps the at-least-once semantics. A trusted in-process adapter runs on
+the server's event loop: its `push` must be genuinely awaitable — blocking synchronous code
+inside `push` stalls the whole server, lane or not. Embedded servers keep the existing
+`EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the
+same bounded path, so no migration is required. Contract tests:
 `tests/test_events_adapters.py`.
 
 ### Limitations and troubleshooting

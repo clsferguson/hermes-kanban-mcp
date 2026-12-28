@@ -3,9 +3,10 @@
 Covers: spec parsing fail-closed rules, dotted-module loading (no discovery,
 no remote code), the reference fake adapter, operator-scoped filters, bounded
 per-target delivery (max_pending drop-oldest + audit), per-push timeout
-isolation from the native webhook drain, the per-pass flush cap, raw-bridge
-backward compatibility, EventsConfig parsing and main() wiring.
-No external services or provider credentials.
+isolation from the native webhook drain (independent adapter lane), the
+practical timeout cap, the per-pass flush cap, raw-bridge backward
+compatibility, lane shutdown cancellation, EventsConfig parsing and main()
+wiring. No external services or provider credentials.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import pytest
 from hermes_kanban_mcp.events.adapters import (
     ADAPTER_CONTRACT_VERSION,
     FLUSH_MAX_PER_TARGET,
+    MAX_PUSH_TIMEOUT,
     AdapterLoadError,
     BridgeTarget,
     load_adapter,
@@ -162,7 +164,7 @@ async def test_adapter_scope_filters_delivery(tmp_path):
     (spec,) = parse_adapter_specs("demo=tests.test_events_adapters:build_fake?task_id=t_keep")
     hub = _hub(store, bridges=[load_adapter(spec)])
     hub.feed_rows("default", [_row(1, task_id="t_keep"), _row(2, task_id="t_other")])
-    await hub.drain()
+    await hub._flush_bridges()  # the independent adapter lane's flush pass
     assert [e["data"]["task_id"] for e in hub.bridges[0].bridge.received] == ["t_keep"]
 
 
@@ -180,8 +182,9 @@ async def test_pending_bound_drops_oldest_and_audits(tmp_path):
 
 @pytest.mark.anyio
 async def test_timeout_does_not_block_webhook_drain(tmp_path):
-    """A hung adapter is audited bridge_timeout; the native webhook drain in
-    the same pass still delivers (independent bounded failure)."""
+    """A hung adapter cannot delay the native drain at all (adapters are
+    pushed by the independent lane, never awaited inside ``drain()``); the
+    lane's own bounded flush pass audits the hang as ``bridge_timeout``."""
     store = SubscriberStore(str(tmp_path / "s.json"))
     store.upsert(principal=None, delivery="webhook", callback_url="https://a.test/h",
                  secret=generate_secret())
@@ -206,8 +209,52 @@ async def test_timeout_does_not_block_webhook_drain(tmp_path):
     envs = hub.feed_rows("default", [_row(1)])
     await hub.drain()
     assert sender.delivered == [envs[0]["eventId"]]
+    # The native pass never touched the adapter: no timeout audit yet.
+    assert not [a for a in store._audit if a["outcome"] == "bridge_timeout"]
+    await hub._flush_bridges()  # the lane's flush pass: bounded, audited
     timeouts = [a for a in store._audit if a["outcome"] == "bridge_timeout"]
     assert len(timeouts) == 1 and timeouts[0]["detail"] == "hanging"
+
+
+@pytest.mark.anyio
+async def test_repeated_native_drains_never_wait_on_hung_adapter(tmp_path):
+    """Queued repeated native events while the adapter is waiting: every
+    drain pass delivers within a short bounded test budget (the lane is
+    independent), and the pending adapter queue stays bounded meanwhile."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    store.upsert(principal=None, delivery="webhook", callback_url="https://a.test/h",
+                 secret=generate_secret())
+
+    class FakeSender:
+        max_attempts = 5
+
+        def __init__(self):
+            self.delivered = []
+
+        async def deliver(self, subscriber, envelope):
+            self.delivered.append(envelope["eventId"])
+            return "delivered", 200
+
+        def retry_delay(self, attempts):
+            return 0.0
+
+    class NeverBridge:
+        name = "never"
+
+        async def push(self, envelope):
+            await asyncio.Event().wait()  # never completes on its own
+            return True
+
+    sender = FakeSender()
+    hub = _hub(store, sender=sender, bridges=[BridgeTarget(NeverBridge())])
+    envs = hub.feed_rows("default", [_row(i) for i in range(1, 11)])
+    # Every pass must deliver without waiting on the never-returning adapter.
+    await asyncio.wait_for(
+        asyncio.gather(*(hub.drain() for _ in range(3))), timeout=2.0)
+    assert sender.delivered == [e["eventId"] for e in envs]
+    assert not [a for a in store._audit if a["outcome"] == "bridge_timeout"]
+    # The adapter side accumulated its queue untouched (bounded by max_pending).
+    assert len(hub._pending_bridges) == 10
 
 
 @pytest.mark.anyio
@@ -215,7 +262,7 @@ async def test_flush_cap_defers_remainder(tmp_path):
     store = SubscriberStore(str(tmp_path / "s.json"))
     hub = _hub(store, bridges=[RecordingBridge("demo")])
     hub.feed_rows("default", [_row(i) for i in range(1, FLUSH_MAX_PER_TARGET + 5)])
-    await hub.drain()
+    await hub._flush_bridges()
     assert len(hub.bridges[0].bridge.received) == FLUSH_MAX_PER_TARGET
     assert len(hub._pending_bridges) == 4  # remainder waits for the next pass
 
@@ -229,8 +276,56 @@ async def test_raw_bridge_injection_backward_compatible(tmp_path):
     hub = _hub(store, bridges=[good])
     assert hub.bridges[0].max_pending == 64 and hub.bridges[0].scope is None
     envs = hub.feed_rows("default", [_row(1)])
-    await hub.drain()
+    await hub._flush_bridges()
     assert good.received == envs
+
+
+def test_extreme_finite_timeout_clamped_to_practical_cap():
+    """A finite but extreme timeout (1e308) passes the isfinite gate yet would
+    leave asyncio.wait_for waiting effectively forever: parse and raw
+    BridgeTarget injection both clamp to the documented practical cap."""
+    (spec,) = parse_adapter_specs("a=mod:build?timeout=1e308")
+    assert spec.push_timeout == MAX_PUSH_TIMEOUT
+    (spec2,) = parse_adapter_specs("a=mod:build?timeout=31")
+    assert spec2.push_timeout == MAX_PUSH_TIMEOUT  # above the cap: clamped
+    (spec3,) = parse_adapter_specs("a=mod:build?timeout=29.5")
+    assert spec3.push_timeout == 29.5  # below the cap: preserved
+    target = BridgeTarget(RecordingBridge("x"), push_timeout=1e308)
+    assert target.push_timeout == MAX_PUSH_TIMEOUT  # raw-injection defence
+
+
+@pytest.mark.anyio
+async def test_adapter_lane_delivers_queued_envelopes(tmp_path):
+    """The independent lane itself delivers: start() + feed + one cadence
+    wait pushes queued envelopes with no drain() involvement."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    hub = _hub(store, bridges=[RecordingBridge("demo")], drain_interval=0.05)
+    envs = hub.feed_rows("default", [_row(1)])
+    await hub.start()
+    await asyncio.sleep(0.2)  # the lane flushes on its own cadence
+    assert hub.bridges[0].bridge.received == envs
+    await asyncio.wait_for(hub.stop(), timeout=1.0)
+
+
+@pytest.mark.anyio
+async def test_adapter_lane_shutdown_cancels_hung_flush(tmp_path):
+    """stop() cancels the independent lane mid-flush: a never-returning push
+    cannot keep shutdown waiting past its bounded budget."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+
+    class NeverBridge:
+        name = "never"
+
+        async def push(self, envelope):
+            await asyncio.Event().wait()
+            return True
+
+    hub = _hub(store, bridges=[BridgeTarget(NeverBridge())])
+    hub.feed_rows("default", [_row(1)])
+    await hub.start()
+    await asyncio.sleep(0.05)  # let the lane enter its bounded push wait
+    await asyncio.wait_for(hub.stop(), timeout=1.0)
+    assert hub._adapter_task.done()
 
 
 # --- config and main() wiring ---------------------------------------------------

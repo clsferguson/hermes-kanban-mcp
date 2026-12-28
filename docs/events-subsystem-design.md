@@ -610,11 +610,20 @@ outbox are untouched.
 
 - Per-target in-memory pending queue, `max_pending` bound (default 64): on
   overflow the oldest queued envelope is dropped and audited `bridge_dropped`.
-- Per-push `asyncio.wait_for` timeout (default 5 s): a hung adapter is audited
-  `bridge_timeout` and skipped; the push coroutine is cancelled.
-- Per-pass flush cap (`FLUSH_MAX_PER_TARGET` = 8 per target per drain pass):
-  the remainder stays queued for the next pass, so a transient adapter outage
-  cannot block the native webhook drain below in `drain()`.
+- Per-push `asyncio.wait_for` timeout (default 5 s, clamped to the practical
+  cap `MAX_PUSH_TIMEOUT` = 30 s — an extreme finite value such as 1e308 passes
+  the isfinite gate but would starve `wait_for` effectively forever): a hung
+  adapter is audited `bridge_timeout` and skipped; the push coroutine is
+  cancelled.
+- Per-pass flush cap (`FLUSH_MAX_PER_TARGET` = 8 per target per lane pass):
+  the remainder stays queued for the next pass.
+- Independent adapter lane: `EventHub.start()` spawns a dedicated bounded lane
+  task (`_adapter_loop`) that flushes the pending queues on the drain cadence;
+  `drain()` never awaits it, so a cooperative slow or hung adapter cannot delay
+  native webhook delivery across passes. `stop()` cancels the lane (shutdown
+  is not bounded by adapter latency). A trusted in-process adapter runs on the
+  server's event loop: its `push` must be genuinely awaitable — blocking
+  synchronous code inside `push` stalls the whole server, lane or not.
 - Outcome/ack contract: `push` returns True on acceptance (`bridge_pushed`) or
   False on refusal (`bridge_rejected`); raising adapters count as refusals.
   There is no adapter retry and no durable replay — adapters are explicitly

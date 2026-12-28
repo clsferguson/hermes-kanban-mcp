@@ -1,4 +1,4 @@
-"""Regression tests for the compatibility and context-efficiency changes (card t_fd7ef467).
+"""Regression tests for the compatibility and context-efficiency changes.
 
 Covers: kanban_create_task gap fields (completion_contract / initial_status / max_retries /
 branch_name) — forwarded when the OpenAPI probe establishes support, refused before POST when
@@ -113,7 +113,7 @@ async def test_create_task_refusal_lists_every_unsupported_field():
 
 async def test_create_task_refusal_leaks_no_internal_card_ids():
     # The public refusal text must not carry internal kanban card references
-    # (e.g. "t_fd7ef467") — only generic wording.
+    # (e.g. "t_1a2b3c4d") — only generic wording.
     hermes = FakeHermes(create_api="legacy")
     async with Client(_server(hermes)) as client:
         err, text = await call(client, "kanban_create_task", {"title": "x", "initial_status": "blocked"})

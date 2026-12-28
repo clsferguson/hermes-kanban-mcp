@@ -1,4 +1,4 @@
-"""Transaction + privacy regressions for the documented events/* contract (task t_9632b2e6).
+"""Transaction + privacy regressions for the documented events/* contract.
 
 Every defect ChatGPT reproduced on the isolated source is pinned here:
 - subscribe commits only after the challenge verifies (rejected challenge leaves

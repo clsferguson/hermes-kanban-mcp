@@ -1,4 +1,4 @@
-"""Failure-path regression tests for the events lifecycle audit (card t_014e042c).
+"""Failure-path regression tests for the events lifecycle audit.
 
 One test group per confirmed finding. Synthetic events only: scripted fake WS
 connections, mock HTTP transports and tmp_path stores — no live callbacks, no

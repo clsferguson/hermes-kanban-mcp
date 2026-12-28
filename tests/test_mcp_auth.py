@@ -1,4 +1,4 @@
-"""Optional NPM-style bearer auth for the MCP endpoint (design t_e6f25521 #233).
+"""Optional NPM-style bearer auth for the MCP endpoint (design doc item #233).
 
 Covers the full contract of ``HERMES_KANBAN_MCP_ACCESS_TOKEN``:
 - config validation: unset/blank disabled, <32 chars fails fast at startup;

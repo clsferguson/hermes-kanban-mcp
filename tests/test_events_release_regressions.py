@@ -1,4 +1,4 @@
-"""Release-correction regressions for the portable callback review (card t_b5e49672).
+"""Release-correction regressions for the portable callback review.
 
 Two release-critical cursor paths demonstrated by independent review:
 

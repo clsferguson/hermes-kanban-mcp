@@ -21,9 +21,15 @@ Fail-closed rules:
   else is rejected at load time.
 
 Delivery is best-effort and bounded (design §12.3): a per-target in-memory
-pending queue (``max_pending``), a per-push timeout (``timeout``) and a
-per-pass flush cap so a transient adapter outage cannot block the native
-webhook drain. Every outcome is audited in the store (``bridge_pushed``,
+pending queue (``max_pending``), a per-push timeout (``timeout``, clamped to
+the documented practical cap ``MAX_PUSH_TIMEOUT``) and a per-pass flush cap.
+Adapters are pushed by an INDEPENDENT bounded lane task owned by the hub
+(``EventHub.start()`` spawns it, ``stop()`` cancels it); ``drain()`` never
+awaits the lane, so a cooperative slow or hung adapter cannot delay native
+webhook delivery across passes. A trusted in-process adapter runs on the
+server's event loop: its ``push`` must be genuinely awaitable — blocking
+synchronous code inside ``push`` stalls the whole server, lane or not.
+Every outcome is audited in the store (``bridge_pushed``,
 ``bridge_rejected``, ``bridge_timeout``, ``bridge_dropped``) — nothing is
 silently pretended to be reliable, and adapters do not participate in the
 durable webhook outbox (no duplicate-delivery protocol in this first
@@ -46,6 +52,12 @@ ADAPTER_CONTRACT_VERSION = 1
 #: Per-target defaults: in-memory pending bound and per-push timeout (seconds).
 DEFAULT_MAX_PENDING = 64
 DEFAULT_PUSH_TIMEOUT = 5.0
+#: Practical upper cap for the per-push timeout. A finite but extreme value
+#: (e.g. 1e308) passes the isfinite/> 0 gate yet would leave
+#: ``asyncio.wait_for`` waiting effectively forever, so both spec parsing and
+#: raw ``BridgeTarget`` injection clamp to this bound. Documented in the
+#: README and design §12.3.
+MAX_PUSH_TIMEOUT = 30.0
 #: Per drain pass, at most this many envelopes are pushed per target; the
 #: remainder stays queued for the next pass (bounded webhook-drain coupling).
 FLUSH_MAX_PER_TARGET = 8
@@ -115,7 +127,12 @@ class BridgeTarget:
         self.name = str(getattr(bridge, "name", "?"))
         self.scope = scope
         self.max_pending = max(1, int(max_pending))
-        self.push_timeout = float(push_timeout)
+        # Defence in depth for raw injection: the timeout is bounded even if
+        # the spec gate was bypassed (non-finite or extreme finite values
+        # would otherwise starve asyncio.wait_for at push time).
+        value = float(push_timeout)
+        self.push_timeout = value if math.isfinite(value) and value <= MAX_PUSH_TIMEOUT \
+            else MAX_PUSH_TIMEOUT
 
 
 def parse_adapter_specs(raw: Optional[str]) -> tuple[AdapterSpec, ...]:
@@ -128,8 +145,9 @@ def parse_adapter_specs(raw: Optional[str]) -> tuple[AdapterSpec, ...]:
     ``name`` is optional (defaults to the module path). Query keys: ``boards``
     (pipe-separated list), ``task_id``, ``events`` (pipe-separated name globs),
     ``categories`` (pipe-separated list), ``max_pending`` (positive int),
-    ``timeout`` (positive seconds). Unknown keys, empty targets, duplicate
-    names and bad numbers all raise ``AdapterLoadError``.
+    ``timeout`` (positive seconds, clamped to ``MAX_PUSH_TIMEOUT``). Unknown
+    keys, empty targets, duplicate names and bad numbers all raise
+    ``AdapterLoadError``.
     """
     entries = [e.strip() for e in (raw or "").split(",") if e.strip()]
     specs: list[AdapterSpec] = []
@@ -181,6 +199,9 @@ def parse_adapter_specs(raw: Optional[str]) -> tuple[AdapterSpec, ...]:
             raise AdapterLoadError(
                 f"adapter {name!r}: timeout must be a finite number > 0",
                 reason="spec")
+        # Truly bounded: a finite but extreme value (1e308) would leave
+        # asyncio.wait_for waiting effectively forever; clamp to the cap.
+        push_timeout = min(push_timeout, MAX_PUSH_TIMEOUT)
         specs.append(AdapterSpec(
             name=name, target=target,
             boards=tuple(b for b in filters.get("boards", "").split("|") if b),
