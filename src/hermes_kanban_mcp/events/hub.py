@@ -10,6 +10,8 @@ invocation — events are notifications (design §6.4).
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import concurrent.futures.thread
 import threading
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
@@ -48,6 +50,57 @@ class _ThreadWakingSelectorLoop(asyncio.SelectorEventLoop):
         return super().call_soon(callback, *args, context=context)
 
 
+class _DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
+    """``ThreadPoolExecutor`` whose workers are daemons outside the
+    interpreter-exit join table (Vera P1, t_1b2d9068).
+
+    Adapter ``push``/``aclose`` code may delegate its I/O to threads
+    (``asyncio.to_thread`` / ``run_in_executor(None, ...)``), which run on the
+    executor loop's default executor. CPython joins every registered
+    ``ThreadPoolExecutor`` worker at interpreter exit — ``_python_exit()``
+    joins the whole join table even for daemonized workers, and the threading
+    module joins the non-daemon ones — so a never-returning blocked operation
+    holds process exit open even after the hub abandons the waiting coroutine
+    at its deadline. Daemonizing the workers AND removing them from the join
+    table closes that last exit boundary: saturated or resistant thread I/O
+    is never joined at exit. Every other ``ThreadPoolExecutor`` semantic
+    (bounded workers, work queue, cancel-before-start, shutdown) is inherited
+    unchanged (design §12.3).
+    """
+
+    #: Serializes the global ``threading.Thread`` patch below: two hubs'
+    #: executor threads spawning workers at once must never interleave
+    #: patch/restore, or one would spawn a non-daemon worker.
+    _patch_lock = threading.Lock()
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("thread_name_prefix", "kanban-events-io")
+        super().__init__(*args, **kwargs)
+
+    def _adjust_thread_count(self) -> None:
+        # Spawn this round's workers daemonized: Thread is looked up on the
+        # threading module at call time, so the temporary subclass is the
+        # only daemon hook that works across interpreter versions.
+        with type(self)._patch_lock:
+            real_thread = threading.Thread
+
+            class _DaemonThread(real_thread):
+                def __init__(self, *t_args: Any, **t_kwargs: Any) -> None:
+                    t_kwargs["daemon"] = True
+                    super().__init__(*t_args, **t_kwargs)
+
+            threading.Thread = _DaemonThread
+            try:
+                super()._adjust_thread_count()
+            finally:
+                threading.Thread = real_thread
+        # Unregister from the interpreter-exit join table: _python_exit()
+        # joins every registered worker regardless of its daemon flag.
+        join_table = concurrent.futures.thread._threads_queues
+        for worker in list(self._threads):
+            join_table.pop(worker, None)
+
+
 class _AdapterExecutor:
     """One lazily-started daemon thread running a dedicated event loop for
     adapter I/O (``push`` calls and ``aclose`` cleanup hooks).
@@ -60,7 +113,10 @@ class _AdapterExecutor:
     of the server loop's task set: callers race each call against their
     deadline, cancel it best-effort on expiry and abandon the result, so
     neither :meth:`EventHub.stop` nor the runner/process exit is ever held
-    open by adapter resistance (design §12.3).
+    open by adapter resistance (design §12.3). Thread-backed adapter I/O
+    (``asyncio.to_thread``) runs on this loop's
+    :class:`_DaemonThreadPoolExecutor` default executor, so a never-returning
+    blocked operation cannot join at interpreter exit either.
     """
 
     def __init__(self) -> None:
@@ -73,6 +129,7 @@ class _AdapterExecutor:
         with self._lock:
             if self._loop is None:
                 self._loop = _ThreadWakingSelectorLoop()
+                self._loop.set_default_executor(_DaemonThreadPoolExecutor())
                 self._thread = threading.Thread(
                     target=self._run, name="kanban-events-adapter", daemon=True)
                 self._thread.start()

@@ -612,6 +612,68 @@ def test_subprocess_exits_with_resistant_push_and_cleanup(tmp_path):
     assert "runner exited" in proc.stdout
 
 
+#: Subprocess fixture for the thread-backed exit boundary (Vera P1,
+#: t_1b2d9068): the adapter's push delegates to ``asyncio.to_thread`` for a
+#: never-returning blocked operation and swallows the cancellation. The hub
+#: abandons the coroutine at the deadline, but the adapter-owned thread must
+#: not join at interpreter exit — the daemon default executor closes that
+#: boundary. Pairs with the pure-async proof above; together they pin BOTH
+#: execution shapes at the process-exit boundary.
+_THREAD_IO_LIFESPAN_SCRIPT = """
+import anyio
+import asyncio
+import sys
+import threading
+import time
+
+from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.server import _events_lifespan
+
+
+class ResistantThreadIoAdapter:
+    name = "resistant-thread-io"
+
+    def blocked_io(self):
+        threading.Event().wait()  # never released: fully resistant
+
+    async def push(self, envelope):
+        try:
+            await asyncio.to_thread(self.blocked_io)
+        except asyncio.CancelledError:
+            await asyncio.Event().wait()  # resistant forever
+
+
+async def main(store_path):
+    hub = EventHub(SubscriberStore(store_path), boards=[],
+                   base_url="http://127.0.0.1:9",
+                   bridges=[ResistantThreadIoAdapter()])
+    hub._queue_bridge(hub.bridges[0], {"eventId": "0"})
+    async with _events_lifespan(hub)(None):
+        await asyncio.sleep(0.05)  # thread-backed push is in flight at shutdown
+        started = time.monotonic()
+    print(f"lifespan returned after {time.monotonic() - started:.3f}s")
+
+
+anyio.run(main, sys.argv[1], backend="asyncio")
+print("runner exited")
+"""
+
+
+def test_subprocess_exits_with_thread_backed_resistant_io(tmp_path):
+    """Vera's thread-backed boundary proof at the process level: an adapter
+    whose push blocks in ``asyncio.to_thread`` and swallows cancellation must
+    not hold interpreter exit open — the abandoned coroutine's thread work is
+    daemonized and unjoined at exit."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _THREAD_IO_LIFESPAN_SCRIPT,
+         str(tmp_path / "s.json")],
+        capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "lifespan returned" in proc.stdout
+    assert "runner exited" in proc.stdout
+
+
 # --- config and main() wiring ---------------------------------------------------
 
 def test_config_parses_adapter_env():

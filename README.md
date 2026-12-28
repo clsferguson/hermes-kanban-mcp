@@ -510,9 +510,11 @@ audited (`bridge_pushed`, `bridge_rejected`, `bridge_timeout`, `bridge_dropped`)
 are explicitly best-effort in this first extension (no durable replay, no retry contract);
 the webhook outbox keeps the at-least-once semantics. Adapter `push`/`aclose` calls run on a
 per-hub daemon executor thread and are abandoned at their shared shutdown deadline, so even a
-cancellation-resistant adapter never holds shutdown or process exit open. A trusted in-process
-adapter: its `push` must be genuinely awaitable — blocking synchronous code inside `push`
-stalls the adapter thread, not the server. Embedded servers keep the existing
+cancellation-resistant adapter never holds shutdown or process exit open. Adapter thread
+I/O (`asyncio.to_thread`) runs on daemon pool workers kept out of the interpreter-exit
+join table, so a blocked operation never holds process exit open either. A trusted
+in-process adapter: its `push` must be genuinely awaitable — blocking synchronous code
+inside `push` stalls the adapter thread, not the server. Embedded servers keep the existing
 `EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the
 same bounded path, so no migration is required. Contract tests:
 `tests/test_events_adapters.py`.

@@ -31,8 +31,11 @@ during a slow flush cannot exceed ``max_pending``; sheds are audited
 sender's close share one budget; every adapter call runs on the hub's
 dedicated executor thread and is abandoned at its deadline, so even a
 cancellation-resistant ``push``/``aclose`` never holds shutdown or process
-exit open. Adapters are pushed by an INDEPENDENT bounded lane task owned by
-the hub (``EventHub.start()`` spawns it, ``stop()`` cancels it); ``drain()``
+exit open; adapter thread I/O (``asyncio.to_thread``) runs on daemon pool
+workers kept out of the interpreter-exit join table, so a blocked operation
+never holds process exit open either. Adapters are pushed by an INDEPENDENT
+bounded lane task owned by the hub (``EventHub.start()`` spawns it,
+``stop()`` cancels it); ``drain()``
 never awaits the lane, so a cooperative slow or hung adapter cannot delay
 native webhook delivery across passes. A trusted in-process adapter runs on
 the hub's executor-thread loop (one lazily-started daemon thread per hub):
