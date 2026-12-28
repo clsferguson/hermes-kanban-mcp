@@ -3,8 +3,8 @@
 Incident: the old ``real_app`` fixture imported ``hermes_cli.kanban_db`` before touching
 the environment and overrode only ``HERMES_HOME``/``Path.home``, so the inherited worker
 pins (``HERMES_KANBAN_DB`` pointing at the live DB, ``HERMES_KANBAN_BOARD``, the
-``HERMES_DELEGATED_CHILD_CONTEXT`` fence marker) won resolution and contract runs deleted
-production fixture cards. These tests drive the fixture helpers directly against a
+``HERMES_DELEGATED_CHILD_CONTEXT`` fence marker) won resolution, so contract runs created
+and leaked production fixture cards. These tests drive the fixture helpers directly against a
 disposable synthetic decoy DB that stands in for the inherited 'live' pin — no production
 database, no gateway, no live API. Same opt-in environment as ``tests/test_contract.py``
 (``HERMES_AGENT_SRC`` + importable hermes-agent).
