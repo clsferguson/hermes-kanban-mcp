@@ -19,6 +19,27 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 RELEASE_PATH = REPO / ".github/workflows/release.yml"
 RELEASE = RELEASE_PATH.read_text()
+CI_PATH = REPO / ".github/workflows/ci.yml"
+CI = CI_PATH.read_text()
+README = (REPO / "README.md").read_text()
+
+
+def _trigger_keys(text: str) -> set[str]:
+    """Top-level trigger keys of a workflow's ``on:`` block (indentation-scoped)."""
+    keys: set[str] = set()
+    inside = False
+    for line in text.splitlines():
+        if re.match(r"^on:\s*(#.*)?$", line):
+            inside = True
+            continue
+        if not inside:
+            continue
+        match = re.match(r"^  ([A-Za-z_][\w-]*):", line)
+        if match:
+            keys.add(match.group(1))
+        elif line and not line.startswith((" ", "#")):
+            inside = False
+    return keys
 
 
 def _load_script(name: str):
@@ -87,6 +108,39 @@ def test_main_fails_on_bad_sha(monkeypatch, capsys):
 
 def test_release_triggers_only_on_version_tags():
     assert re.search(r'^on:\n  push:\n    tags: \["v\*"\]', RELEASE, re.M)
+
+
+def test_trigger_surface_is_main_push_and_version_tag_only():
+    """Vera release blocker 1: the documented publishing policy is a push to
+    ``main`` (CI, including its gated publish job) plus a strict-semver ``v*``
+    tag (Release) and nothing else. No pull-request, schedule, dispatch, call,
+    release or create trigger may appear without a documented reason."""
+    assert _trigger_keys(CI) == {"push"}
+    assert _trigger_keys(RELEASE) == {"push"}
+    for text in (CI, RELEASE):
+        for forbidden in ("pull_request", "pull_request_target", "schedule",
+                          "workflow_dispatch", "workflow_call", "release:",
+                          "create:", "delete:"):
+            assert forbidden not in text
+
+
+def test_each_workflow_names_its_trigger_scope():
+    # The trigger is scoped, not a bare push: CI on the main branch, Release on
+    # version tags — the two documented publishing paths.
+    assert re.search(r"^on:\n  push:\n    branches: \[main\]", CI, re.M)
+    assert re.search(r'^on:\n  push:\n    tags: \["v\*"\]', RELEASE, re.M)
+
+
+def test_readme_documents_the_tag_publishing_path():
+    """The policy sentence and the Release justification must both exist, so
+    the tag path cannot stay undocumented and no trigger can be added silently
+    (docs and workflow surface drift together here)."""
+    flat = " ".join(README.split())
+    assert "strict-semver `v*` tags" in flat
+    assert "push to `main`" in flat
+    assert "no pull-request, schedule or dispatch triggers anywhere" in flat
+    assert "release.yml" in flat
+    assert "immutable release point" in flat  # the justification, not just the name
 
 
 def test_top_level_permissions_are_empty():

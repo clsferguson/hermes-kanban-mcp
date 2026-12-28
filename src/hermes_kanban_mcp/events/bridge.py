@@ -15,7 +15,13 @@ from typing import Protocol, runtime_checkable
 
 @runtime_checkable
 class Bridge(Protocol):
-    """Portable bridge contract: push one envelope, report acceptance."""
+    """Portable bridge contract: push one envelope, report acceptance.
+
+    Optional cleanup hook (NOT part of the required contract): an adapter may
+    expose ``async def aclose()``; :meth:`hermes_kanban_mcp.events.hub.EventHub.stop`
+    calls it under a bounded shutdown budget, so async cleanup can never hold
+    process exit open. Adapters that need no cleanup simply omit it.
+    """
 
     name: str
 

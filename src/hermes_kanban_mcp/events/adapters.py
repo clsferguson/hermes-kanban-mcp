@@ -23,6 +23,12 @@ Fail-closed rules:
 Delivery is best-effort and bounded (design §12.3): a per-target in-memory
 pending queue (``max_pending``), a per-push timeout (``timeout``, clamped to
 the documented practical cap ``MAX_PUSH_TIMEOUT``) and a per-pass flush cap.
+The pending bound counts every outstanding envelope for a target — queued,
+deferred by the flush cap and in-flight — so concurrent ingress arriving
+during a slow flush cannot exceed ``max_pending``; sheds are audited
+(``bridge_dropped``) exactly once. Shutdown is bounded too
+(``EventHub.stop``): cancelling the lane, any adapter ``aclose`` hook and the
+sender's close share one budget, so cleanup never holds process exit open.
 Adapters are pushed by an INDEPENDENT bounded lane task owned by the hub
 (``EventHub.start()`` spawns it, ``stop()`` cancels it); ``drain()`` never
 awaits the lane, so a cooperative slow or hung adapter cannot delay native

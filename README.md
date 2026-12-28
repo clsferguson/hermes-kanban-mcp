@@ -553,18 +553,29 @@ HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 ### Continuous integration
 
 GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commit SHA.
-Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch triggers):
+Two workflows and exactly two triggers between them — a push to `main` (CI, including its
+gated publish job) and a strict-semver `v*` tag (Release); no pull-request, schedule or
+dispatch triggers anywhere (`tests/test_release_workflow.py` pins this surface):
 
-- **CI** (push to `main`): runs the pytest suite in a frozen `uv` environment, builds the
-  Docker image for `linux/amd64` and `linux/arm64` without pushing, and runs an MCP
-  `initialize`/`tools/list` smoke test (`scripts/ci_mcp_smoke.py`, standard library only)
-  against the built image. No secrets are required.
+- **CI** (`.github/workflows/ci.yml`, push to `main`): runs the pytest suite in a frozen
+  `uv` environment, builds the Docker image for `linux/amd64` and `linux/arm64` without
+  pushing, and runs an MCP `initialize`/`tools/list` smoke test
+  (`scripts/ci_mcp_smoke.py`, standard library only) against the built image. No secrets
+  are required.
 - **Publish** (same workflow, gated): only on a `main` push to the canonical fork, and only
   after the test suite and the image smoke pass for the same commit, logs in to GHCR with
   the workflow token and publishes `ghcr.io/<owner>/<repo>:latest` plus the immutable
   `:<commit-sha>` tag for both architectures, records the digest, then smokes the published
   image. The publish job is the only one holding `packages: write` (its `contents: read`
-  covers the checkout); the CI jobs hold `contents: read` only.
+  covers the checkout); the CI jobs hold `contents: read` only. `:latest` tracks `main`.
+- **Release** (`.github/workflows/release.yml`, strict-semver `v*` tags): the single
+  documented tag-triggered publishing path, and the one behind "Option D" below. A tag is
+  an immutable release point, so a versioned image is published from the tagged commit and
+  from nothing else. It follows the same gate order: classify the tag, run the test suite,
+  build and smoke the `sha-<commit>` candidate on BOTH architectures, then promote that
+  exact tested digest to `:<version>` (plus `:latest` for a stable release, which is the
+  only other way `:latest` moves). A failure anywhere leaves only the candidate tag behind,
+  never an untested version or `:latest`. GITHUB_TOKEN is the only credential used.
 
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:

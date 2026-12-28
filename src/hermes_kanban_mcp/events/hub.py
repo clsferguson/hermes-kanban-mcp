@@ -21,6 +21,12 @@ from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.store import SubscriberStore
 from hermes_kanban_mcp.events.tailer import EventTail
 
+#: Overall budget for :meth:`EventHub.stop`: cancelling the lane tasks, the
+#: optional adapter cleanup hooks and the sender's own close all share this
+#: one deadline, so a stubborn adapter can never hold process exit open
+#: (design §12.3).
+STOP_TIMEOUT = 5.0
+
 
 class EventHub:
     def __init__(
@@ -62,6 +68,10 @@ class EventHub:
         self._adapter_task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
         self._pending_bridges: list[tuple[Any, dict[str, Any]]] = []
+        #: ``id(envelope)`` of pushes currently in flight; they stay counted in
+        #: ``_pending_bridges`` until settled, so the per-target ``max_pending``
+        #: bound is exact under concurrent ingress.
+        self._bridge_inflight: set[int] = set()
         self.counters: dict[str, int] = {}
 
     # --- configuration ------------------------------------------------------
@@ -151,18 +161,50 @@ class EventHub:
         """Enqueue one envelope for a target, enforcing its pending bound.
 
         Best-effort adapters carry no durable outbox: when the target's queue
-        is full the OLDEST pending envelope is dropped and audited, so a slow
+        is full the OLDEST queued envelope is dropped and audited, so a slow
         adapter cannot grow the queue without limit and nothing is silently
         lost without an audit trail (design §12.3).
+
+        The bound counts EVERY outstanding envelope for the target — queued,
+        deferred by the per-pass flush cap and in-flight pushes all remain in
+        ``_pending_bridges`` until settled (``_flush_bridges`` retires an item
+        only after its push completes) — so concurrent ingress arriving during
+        a slow flush cannot push the backlog past ``max_pending``. An in-flight
+        envelope is never re-dropped: the shed target is the oldest QUEUED one,
+        and when everything outstanding is already in flight the incoming
+        envelope is the one shed (audited exactly once either way).
         """
         queued = [i for i, (t, _e) in enumerate(self._pending_bridges) if t is target]
         if len(queued) >= target.max_pending:
-            drop_at = queued[0]
+            drop_at = next((i for i in queued
+                            if id(self._pending_bridges[i][1]) not in self._bridge_inflight),
+                           None)
+            if drop_at is None:
+                # Every slot is an in-flight push: shed the incoming envelope.
+                self.store.audit("-", envelope["eventId"], "bridge_dropped", None, 0,
+                                 target.name)
+                self._bump("bridge_dropped")
+                return
             _t, dropped = self._pending_bridges.pop(drop_at)
             self.store.audit("-", dropped["eventId"], "bridge_dropped", None, 0,
                              target.name)
             self._bump("bridge_dropped")
         self._pending_bridges.append((target, envelope))
+
+    def _queued_index(self, target: BridgeTarget,
+                      envelope: dict[str, Any]) -> Optional[int]:
+        """Index of one outstanding envelope in the pending queue, or None."""
+        for i, (t, e) in enumerate(self._pending_bridges):
+            if t is target and e is envelope:
+                return i
+        return None
+
+    def _settle_bridge(self, target: BridgeTarget, envelope: dict[str, Any]) -> None:
+        """Retire one settled envelope from the pending queue. Idempotent: a
+        concurrent shed may already have removed it."""
+        i = self._queued_index(target, envelope)
+        if i is not None:
+            self._pending_bridges.pop(i)
 
     async def _flush_bridges(self) -> None:
         """Push queued envelopes with bounded cost per lane pass.
@@ -172,33 +214,39 @@ class EventHub:
         hung adapter is audited as ``bridge_timeout``, never awaited forever)
         and each target flushes at most ``FLUSH_MAX_PER_TARGET`` envelopes per
         pass, so a transient adapter outage cannot block the native webhook
-        drain (design §12.3). Outcome/ack contract: ``push`` returns True on
-        acceptance (``bridge_pushed``) or False on refusal
-        (``bridge_rejected``); raising adapters are treated as refusals. There
-        is no adapter retry — adapters are documented best-effort; the webhook
-        outbox keeps the durable at-least-once semantics.
+        drain (design §12.3). Deferred and in-flight envelopes stay counted in
+        the pending queue until settled, which is what keeps the per-target
+        ``max_pending`` bound exact under concurrent ingress. Outcome/ack
+        contract: ``push`` returns True on acceptance (``bridge_pushed``) or
+        False on refusal (``bridge_rejected``); raising adapters are treated as
+        refusals. There is no adapter retry — adapters are documented
+        best-effort; the webhook outbox keeps the durable at-least-once
+        semantics.
         """
-        queued, self._pending_bridges = self._pending_bridges, []
         flushed: dict[int, int] = {}
-        for target, envelope in queued:
+        for target, envelope in list(self._pending_bridges):
+            if self._queued_index(target, envelope) is None:
+                continue  # shed concurrently while this pass was running
             if flushed.get(id(target), 0) >= FLUSH_MAX_PER_TARGET:
-                self._pending_bridges.append((target, envelope))  # next pass
-                continue
+                continue  # stays queued (and counted) for the next pass
             flushed[id(target)] = flushed.get(id(target), 0) + 1
+            self._bridge_inflight.add(id(envelope))
             try:
-                accepted = await asyncio.wait_for(target.bridge.push(envelope),  # type: ignore[arg-type]
-                                                  timeout=target.push_timeout)
-            except asyncio.TimeoutError:
-                self.store.audit("-", envelope["eventId"], "bridge_timeout", None, 0,
-                                 target.name)
-                self._bump("bridge_timeout")
-                continue
-            except Exception:
-                accepted = False
-            self.store.audit("-", envelope["eventId"],
-                             "bridge_pushed" if accepted else "bridge_rejected",
-                             None, 0, target.name)
-            self._bump("bridge_pushed" if accepted else "bridge_rejected")
+                try:
+                    accepted = await asyncio.wait_for(target.bridge.push(envelope),  # type: ignore[arg-type]
+                                                      timeout=target.push_timeout)
+                except asyncio.TimeoutError:
+                    outcome = "bridge_timeout"
+                except Exception:
+                    outcome = "bridge_rejected"
+                else:
+                    outcome = "bridge_pushed" if accepted else "bridge_rejected"
+            finally:
+                self._bridge_inflight.discard(id(envelope))
+                self._settle_bridge(target, envelope)
+            self.store.audit("-", envelope["eventId"], outcome, None, 0,
+                             target.name)
+            self._bump(outcome)
 
     # --- webhook draining ---------------------------------------------------
 
@@ -359,6 +407,7 @@ class EventHub:
 
     async def start(self) -> None:
         self._stop.clear()
+        self._bridge_inflight.clear()  # stale ids from an abandoned push
         for board in self.boards:
             tail = self._tail_for(board)
             self._tasks.append(asyncio.create_task(self._run_tail(tail, board)))
@@ -384,21 +433,45 @@ class EventHub:
                 return
             await self._sleep(min(30.0, tail.backoff_base * (2 ** tail.attempts)))
 
-    async def stop(self) -> None:
+    async def stop(self, timeout: float = STOP_TIMEOUT) -> None:
+        """Stop the tails, lanes and senders — bounded, never holding exit open.
+
+        Cancels every task and waits at most ``timeout`` seconds for them to
+        finish; a task that swallows its cancellation is abandoned rather than
+        awaited forever. Optional async cleanup then runs inside the SAME
+        budget: every adapter's ``aclose`` (when it exposes one), then the
+        sender's own close. Every cleanup error or timeout is swallowed, so
+        shutdown always completes and process exit is never blocked by a slow
+        or hung adapter (design §12.3).
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
         self._stop.set()
-        for task in self._tasks:
-            task.cancel()
-        for task in self._tasks:
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        tasks = [t for t in self._tasks if not t.done()]
         self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        for aclose in self._cleanup_hooks():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break  # budget spent: cleanup never holds exit open
+            try:
+                await asyncio.wait_for(aclose(), timeout=remaining)
+            except Exception:
+                pass
+
+    def _cleanup_hooks(self) -> list[Callable[[], Awaitable[Any]]]:
+        """The optional async cleanup hooks: each adapter's ``aclose`` (only
+        when it exposes a callable one), then the sender's own."""
+        hooks: list[Callable[[], Awaitable[Any]]] = []
+        for target in self.bridges:
+            aclose = getattr(target.bridge, "aclose", None)
+            if callable(aclose):
+                hooks.append(aclose)
         sender = self.sender
-        if sender is not None:
-            aclose = getattr(sender, "aclose", None)
-            if aclose is not None:
-                try:
-                    await aclose()
-                except Exception:
-                    pass
+        aclose = getattr(sender, "aclose", None) if sender is not None else None
+        if callable(aclose):
+            hooks.append(aclose)
+        return hooks

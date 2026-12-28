@@ -12,6 +12,7 @@ wiring. No external services or provider credentials.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -326,6 +327,167 @@ async def test_adapter_lane_shutdown_cancels_hung_flush(tmp_path):
     await asyncio.sleep(0.05)  # let the lane enter its bounded push wait
     await asyncio.wait_for(hub.stop(), timeout=1.0)
     assert hub._adapter_task.done()
+
+
+@pytest.mark.anyio
+async def test_concurrent_ingress_never_exceeds_max_pending(tmp_path):
+    """Vera release blocker 2: ingress arriving while pushes are in flight must
+    not grow the per-target backlog past ``max_pending``. Queued, deferred and
+    in-flight envelopes are all counted until settled, and every shed is
+    audited exactly once (never both ``bridge_dropped`` and ``bridge_pushed``).
+
+    The probe measures the hub's TRUE outstanding backlog: queued envelopes
+    plus any envelope already handed to the adapter but not yet settled.
+    """
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    gate = asyncio.Event()
+    observed: list[int] = []
+
+    class GatedBridge:
+        name = "gated"
+        detached = False  # True while a push is in flight OUTSIDE the queue
+
+        async def push(self, envelope):
+            self.detached = not any(e is envelope for _t, e in hub._pending_bridges)
+            observed.append(len(hub._pending_bridges) + int(self.detached))
+            try:
+                await gate.wait()  # block mid-push: the lane stays in flight
+            finally:
+                self.detached = False
+            return True
+
+    bridge = GatedBridge()
+    hub = _hub(store, bridges=[BridgeTarget(bridge, max_pending=4)],
+               drain_interval=0.02)
+    hub.feed_rows("default", [_row(i) for i in range(1, 5)])  # fills the bound
+    await hub.start()
+    await asyncio.sleep(0.05)  # the lane is now blocked inside push()
+    for batch in range(4):
+        hub.feed_rows("default", [_row(100 + batch * 4 + i) for i in range(4)])
+        observed.append(len(hub._pending_bridges) + int(bridge.detached))
+    assert max(observed) <= 4, f"backlog exceeded max_pending: {max(observed)}"
+    assert len(hub._pending_bridges) == 4
+    assert hub._bridge_inflight  # the probe observed a genuinely in-flight push
+    gate.set()
+    await asyncio.wait_for(hub.stop(), timeout=1.0)
+    sheds = [a for a in store._audit if a["outcome"] == "bridge_dropped"]
+    assert sheds and {a["detail"] for a in sheds} == {"gated"}
+    ids = [a["event_id"] for a in store._audit if a["outcome"].startswith("bridge_")]
+    assert len(ids) == len(set(ids))  # each envelope audited exactly once
+
+
+@pytest.mark.anyio
+async def test_concurrent_ingress_bounds_each_target_independently(tmp_path):
+    """The bound is per target: a saturated adapter cannot consume another
+    target's ``max_pending`` slots, and a flush retires each lane separately."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    gate = asyncio.Event()
+
+    class GatedBridge:
+        def __init__(self, name):
+            self.name = name
+
+        async def push(self, envelope):
+            await gate.wait()
+            return True
+
+    class CountingBridge:
+        def __init__(self):
+            self.name = "counting"
+            self.received: list[dict] = []
+
+        async def push(self, envelope):
+            self.received.append(envelope)
+            return True
+
+    slow = BridgeTarget(GatedBridge("slow"), max_pending=2, push_timeout=0.05)
+    fast = BridgeTarget(CountingBridge(), max_pending=3)
+    hub = _hub(store, bridges=[slow, fast])
+    hub.feed_rows("default", [_row(i) for i in range(1, 12)])
+    per_target: dict[int, int] = {}
+    for t, _e in hub._pending_bridges:
+        per_target[id(t)] = per_target.get(id(t), 0) + 1
+    assert per_target == {id(slow): 2, id(fast): 3}  # each bound enforced alone
+    await hub._flush_bridges()
+    assert len(fast.bridge.received) == 3  # the healthy lane delivered everything
+    assert sum(1 for a in store._audit if a["outcome"] == "bridge_timeout") == 2
+    assert hub._pending_bridges == []  # both lanes' pushes retired exactly once
+
+
+@pytest.mark.anyio
+async def test_stop_is_bounded_when_adapter_cleanup_hangs(tmp_path):
+    """Vera release blocker 3: an adapter ``aclose`` and the sender's close
+    that never complete must not hold shutdown open. Both run inside one
+    bounded budget; their timeouts are swallowed and ``stop()`` returns."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+
+    class HangingCloseBridge:
+        name = "hangclose"
+
+        async def push(self, envelope):
+            return True
+
+        async def aclose(self):
+            await asyncio.Event().wait()  # cleanup that never finishes
+
+    class HangingCloseSender:
+        max_attempts = 3
+
+        async def deliver(self, subscriber, envelope):
+            return "delivered", 200
+
+        def retry_delay(self, attempts):
+            return 0.0
+
+        async def aclose(self):
+            await asyncio.Event().wait()
+
+    hub = _hub(store, sender=HangingCloseSender(),
+               bridges=[HangingCloseBridge()], drain_interval=0.02)
+    envs = hub.feed_rows("default", [_row(1)])
+    await hub.start()
+    await asyncio.sleep(0.05)  # let the lane push before shutdown
+    started = time.monotonic()
+    await hub.stop(timeout=0.2)
+    assert time.monotonic() - started < 1.0  # bounded, not hung
+    assert hub._tasks == []
+    assert [a["outcome"] for a in store._audit
+            if a["event_id"] == envs[0]["eventId"]
+            and a["outcome"].startswith("bridge_")] == ["bridge_pushed"]
+
+
+@pytest.mark.anyio
+async def test_stop_abandons_a_task_that_ignores_cancellation(tmp_path):
+    """A lane task that swallows ``CancelledError`` must not hold shutdown
+    open either: ``stop()`` waits its budget, abandons the task and completes.
+    """
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    release = asyncio.Event()
+
+    class ImmuneBridge:
+        name = "immune"
+
+        async def push(self, envelope):
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    continue  # ignores cancellation: the task never ends
+            return True
+
+    hub = _hub(store, bridges=[BridgeTarget(ImmuneBridge(), push_timeout=0.05)],
+               drain_interval=0.02)
+    hub.feed_rows("default", [_row(1)])
+    await hub.start()
+    lane = hub._adapter_task
+    await asyncio.sleep(0.05)  # the lane is inside its immune push
+    started = time.monotonic()
+    await hub.stop(timeout=0.2)
+    assert time.monotonic() - started < 1.0
+    assert hub._tasks == []
+    release.set()  # let the abandoned task finish so the loop closes clean
+    await asyncio.wait([lane], timeout=0.5)
+    assert lane.done()
 
 
 # --- config and main() wiring ---------------------------------------------------
