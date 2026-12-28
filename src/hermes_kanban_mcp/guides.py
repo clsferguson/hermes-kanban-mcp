@@ -1,6 +1,6 @@
 """Bundled workflow guides (skills): MCP resources plus a callable fallback.
 
-Five concise, platform-neutral guides ship inside the package under ``skills/`` and
+Six concise, platform-neutral guides ship inside the package under ``skills/`` and
 are exposed two ways, so clients without MCP resources support are not left out:
 
 - MCP resources: ``kanban://guides/index`` (versioned index) and ``kanban://guides/<topic>``
@@ -60,6 +60,13 @@ TOPICS: tuple[GuideTopic, ...] = (
         ("kanban_unblock", "kanban_block", "kanban_schedule", "kanban_move", "kanban_reopen",
          "kanban_archive", "kanban_delete", "kanban_bulk_update", "kanban_reclaim",
          "kanban_terminate_run"),
+    ),
+    GuideTopic(
+        "notifications", "Notification behavior",
+        "Home-channel and creation-time subscriptions, passive notify vs wake, the optional "
+        "event subsystem (poll tools, events/subscribe, webhook delivery).",
+        ("kanban_home_channels", "kanban_home_subscribe", "kanban_home_unsubscribe",
+         "kanban_events_list", "kanban_events_poll"),
     ),
 )
 

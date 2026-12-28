@@ -126,6 +126,9 @@ async def test_guide_tools_obey_the_denylist(hermes):
 
 _TOOL_REF = re.compile(r"\bkanban_[a-z0-9_]+\b")
 _CALL_EXAMPLE = re.compile(r"\b(kanban_[a-z0-9_]+)`?\(([^)]*)\)")
+# Optional event-subsystem tools: registered only when an EventHub is wired in, so the
+# default (events-off) test surface never exports them.
+_EVENTS_OPTIONAL_TOOLS = frozenset({"kanban_events_list", "kanban_events_poll"})
 
 
 def _example_arg_names(args: str) -> list[str]:
@@ -142,19 +145,24 @@ def _example_arg_names(args: str) -> list[str]:
 async def test_referenced_tool_identifiers_are_exported(mcp_client):
     """Every kanban_* identifier in the guides and index is a real exported tool."""
     exported = {t.name for t in (await mcp_client.list_tools()).tools}
+    # The migrated notification guide covers the optional event subsystem, whose two
+    # tools are absent from the default (events-off) fixture surface; they are covered
+    # by tests/test_events_tools.py when the hub is wired in.
+    allowed = exported | _EVENTS_OPTIONAL_TOOLS
     texts = {t.topic: read_guide(t.topic) for t in TOPICS}
     texts["index"] = build_index()
     for source, text in texts.items():
         for name in sorted(set(_TOOL_REF.findall(text))):
-            assert name in exported, (source, name)
+            assert name in allowed, (source, name)
 
 
 async def test_manifest_tools_are_exported(mcp_client):
     """The TOPICS manifest only lists tools the server actually exports."""
     exported = {t.name for t in (await mcp_client.list_tools()).tools}
+    allowed = exported | _EVENTS_OPTIONAL_TOOLS  # optional event-subsystem tools (see above)
     for topic in TOPICS:
         for tool in topic.tools:
-            assert tool in exported, (topic.topic, tool)
+            assert tool in allowed, (topic.topic, tool)
 
 
 async def test_example_call_parameters_match_tool_schemas(mcp_client):
