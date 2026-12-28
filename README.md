@@ -345,6 +345,7 @@ export HERMES_KANBAN_EVENTS_CREDENTIALS=ops:RECIPIENT_TOKEN   # operator-owned s
 export HERMES_KANBAN_EVENTS_TTL_SECONDS=3600      # webhook grant TTL
 export HERMES_KANBAN_EVENTS_REFRESH_WINDOW=300    # refreshBefore lead time
 export HERMES_KANBAN_EVENTS_DRAIN_INTERVAL=1      # outbox drain seconds
+export HERMES_KANBAN_EVENTS_PAYLOAD_PREVIEW=0     # opt-in allowlisted summary preview (default: metadata-only kind)
 ```
 
 Webhook tails need the optional extra: `pip install "hermes-kanban-mcp[events]"` (pulls
@@ -399,9 +400,16 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   documented OpenAI MCP Events contract: `capabilities.events` advertised in both legacy
   `initialize` and 2026-07-28 `server/discover` results; `events/list` returns event
   definitions (`name`/`description`/`delivery`/`inputSchema`/`payloadSchema`);
-  `events/subscribe` takes `{name, arguments, delivery: {mode, url, secret}, ttlMs?}` and
-  returns `{id, refreshBefore, cursor, truncated}`; `events/unsubscribe` takes
+  `events/subscribe` takes `{name, arguments, delivery: {mode, url, secret}, ttlMs?,
+  cursor?}` and returns `{id, refreshBefore, cursor, truncated}`; `events/unsubscribe` takes
   `{name, arguments, delivery: {mode, url}}` and returns `{}` (idempotent, authorized).
+  Acceptance is transactional: the record commits only after the challenge verifies, so a
+  rejected challenge leaves no active record and a failed refresh keeps the previous good
+  grant/secret; ownership is checked against the correct principal (two principals may hold
+  the same URL+scope; each stops its own). `ttlMs` zero/negative/oversized (>30 days) is an
+  explicit `-32602`; `cursor` replays the retained window strictly newer than the position
+  (deduplicated), returns the current tail, and sets `truncated: true` for any position
+  outside the retained window — nothing is silently lost.
   Delivery is webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only
   callbacks, fresh single-use challenge verification (`msg_verification_*` webhook ids,
   `X-MCP-Subscription-Id` correlation header), Standard Webhooks HMAC-SHA256 signatures with

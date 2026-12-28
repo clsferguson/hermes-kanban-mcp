@@ -185,7 +185,7 @@ webhook body):
     "kind": "completed",
     "category": "lifecycle",
     "cursor": 1234,
-    "summary": "<=200-char redacted one-liner: title, status, scalar payload fields>"
+    "summary": "<=200-char metadata-only pointer: the event kind (opt-in allowlisted preview may add safe fields)>",
   },
   "cursor": "<board>:1234"
 }
@@ -194,9 +194,14 @@ webhook body):
 Rules:
 - `eventId` is stable and derived from the append-only row id (board-scoped → globally unique
   without coordination); retries preserve it (ChatGPT requirement); dedup key for consumers.
-- `data` carries **no secrets** (no tokens), **no full comment/log bodies** (payload scalars
-  truncated; `commented` rows only carry `{author, len}` upstream anyway), and **no prompt
-  directives** — event text is data, never instructions to the model.
+- `data` carries **no secrets** (no tokens), **no full comment/log bodies** and **no prompt
+  directives** — event text is data, never instructions to the model. The `summary` is
+  metadata-only by default (the event kind; `board`/`task_id`/`run_id`/`kind`/`category`/
+  `cursor`/`timestamp` are the stable identifiers that cross the wire); operators may opt in
+  to a small **allowlisted preview** (`HERMES_KANBAN_EVENTS_PAYLOAD_PREVIEW`:
+  `title`/`status`/`author`/`reason`, case-insensitive secret-key exclusion, explicit
+  truncation markers). Consumers fetch full task data with `kanban_show` — the summary is a
+  pointer, not a payload copy.
 - `timestamp` is the row's `created_at` (epoch seconds → ISO 8601 UTC with timezone).
 - `cursor` is opaque to clients; the server persists per-subscriber positions.
 - Envelope budget: ≤256 KiB hard cap (ChatGPT doc), typical <1 KiB.
@@ -450,9 +455,29 @@ the `events` capability is the load-bearing advertisement.
   signing; a replacement secret at re-subscribe rotates through a bounded
   dual-signature window (Standard Webhooks space-separated signatures).
   `ttlMs` absent -> server default grant; explicit `null` -> no expiry
-  (`refreshBefore: null`); positive -> the requested grant (never more).
-  Subscription IDs stay deterministic from (principal, delivery, callback URL,
-  scope-with-name), so creation and refresh are idempotent.
+  (`refreshBefore: null`); positive -> the requested grant (never more);
+  zero/negative/oversized (>30 days) -> `-32602` `ttl_out_of_range` (never a
+  silent default). Subscription IDs stay deterministic from (principal,
+  delivery, callback URL, scope-with-name), so creation and refresh are
+  idempotent.
+  **Transactional acceptance**: the record upsert/revive and any secret
+  rotation commit only after the fresh challenge verifies (one atomic batch):
+  a rejected challenge leaves the store exactly as it was — no active record
+  for a new identity, the previous good grant/secret intact for a refresh, a
+  revoked record stays revoked — and a concurrent unsubscribe landing during
+  the awaited verification stays committed-revoked, receiving nothing
+  unverified. **Ownership** is checked against the correct principal: A and B
+  can both hold a record for the same URL+scope (distinct deterministic
+  identities); B stops B's own; a principal with no record of its own gets
+  `-32024` when another principal holds the URL+scope (never a silent `{}`).
+  **Resume cursor** (`cursor: "<board>:<row>"`): the retained window strictly
+  newer than the cursor replays into the subscriber outbox (deduplicated
+  against acknowledged deliveries), the returned `cursor` is the current tail
+  position, and `truncated: true` explicitly flags a requested position
+  outside the retained window — older than evicted history, ahead of the board
+  tail (board-reset aware: a dead-generation cursor above the re-baselined
+  tail), or on a board outside the subscription scope; a malformed cursor is
+  `-32602` `cursor_invalid`. Nothing is silently lost.
 - Callback verification before acceptance: fresh single-use challenge,
   `webhook-id` shaped `msg_verification_<rand>`, signed with the subscription
   secret, `X-MCP-Subscription-Id` correlation header on verification and
@@ -515,6 +540,16 @@ required nor proven.
 - Principal binding: `authenticated_principal` yields the stable
   credential-bound principal; the extension binds subscribe/refresh/unsubscribe
   owners with zero extension changes and no additive `credential` parameter.
+- Credential route distinction (compatibility kept; migration is additive):
+  `HERMES_KANBAN_MCP_ACCESS_TOKEN` is the plain dedicated bearer (the NPM
+  `API_ACCESS_TOKEN` pattern) — SDK-verified, one stable service principal, no
+  `name:token` parsing, no additive `credential` parameter.
+  `HERMES_KANBAN_EVENTS_CREDENTIALS` is the legacy operator route — comma-
+  separated `name:token` pairs presented at subscribe time, binding
+  `credential:<name>` principals; its parse errors redact the token (name-only
+  reporting). Both routes may coexist during migration; recipients move to the
+  bearer route by presenting the SDK bearer (then no legacy fallback is
+  required) — nothing is removed without that migration path.
 - Ownership hardening: legacy unsubscribe by `subscription_id` re-proves
   ownership (owning credential or verified principal; anonymous → `-32015`,
   mismatch → `-32024`); cross-principal refresh stays a new deterministic

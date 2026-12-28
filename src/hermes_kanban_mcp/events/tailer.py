@@ -95,6 +95,18 @@ class EventTail:
 
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            # Live board-reset detection against the real dashboard API
+            # (design §5.4): the board's tail query (latest_event_fetcher)
+            # reports ids restarted below the persisted cursor. Bounded — one
+            # query per connection attempt, no polling loop; an unavailable or
+            # incomplete query is "unknown" and the tail resumes normally.
+            if self.since and self.latest_event_fetcher is not None:
+                latest = await self._fetch_latest()
+                if latest is not None and latest >= 0 and self.since > latest:
+                    result = self.on_reset(self.since) if self.on_reset else None
+                    if asyncio.iscoroutine(result):
+                        await result
+                    return  # re-baselined; the caller restarts the tail at the tail
             factory = self._ws_factory or self._default_ws_factory
             url = ws_url_for(self.base_url, board=self.board, since=self.since, token=self.token)
             try:
@@ -139,15 +151,20 @@ class EventTail:
             self.attempts += 1
             await self._sleep(self._backoff_delay())
 
+    async def _fetch_latest(self) -> Optional[int]:
+        """The board's current tail via the injected fetcher; ``None`` when no
+        fetcher is wired or the query fails (never a false reset)."""
+        if self.latest_event_fetcher is None:
+            return None
+        try:
+            latest = self.latest_event_fetcher()
+            if asyncio.iscoroutine(latest):
+                latest = await latest
+            return int(latest)
+        except Exception:
+            return None
+
     async def _reset_detected(self, cursor: Optional[int]) -> bool:
         """Zero-row replay while the persisted cursor exceeds the board's tail."""
-        if self.latest_event_fetcher is None:
-            return False
-        latest = self.latest_event_fetcher()
-        if asyncio.iscoroutine(latest):
-            latest = await latest
-        try:
-            latest = int(latest)
-        except (TypeError, ValueError):
-            return False
-        return latest >= 0 and (self.since or 0) > latest
+        latest = await self._fetch_latest()
+        return latest is not None and latest >= 0 and (self.since or 0) > latest

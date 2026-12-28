@@ -162,7 +162,9 @@ EVENT_PAYLOAD_SCHEMA: dict[str, Any] = {
         "cursor": {"type": "integer", "description": "Append-only task_events row id."},
         "wake_default": {"type": "boolean"},
         "summary": {"type": "string",
-                    "description": "Redacted one-line summary; never full comment/log bodies."},
+                    "description": "One-line metadata pointer (the event kind; "
+                                   "stable identifiers are the other data keys). "
+                                   "Fetch full task data with kanban_show."},
     },
     "required": ["board", "task_id", "run_id", "kind", "category", "cursor",
                  "wake_default", "summary"],

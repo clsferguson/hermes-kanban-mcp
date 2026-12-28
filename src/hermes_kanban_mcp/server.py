@@ -1501,6 +1501,55 @@ def _filename_from(disposition: Optional[str]) -> Optional[str]:
 
 # --- entry point ------------------------------------------------------------------------
 
+def _make_latest_event_fetcher(base_url: str, token: Optional[str], *,
+                               idle_seconds: float = 1.5,
+                               max_seconds: float = 45.0) -> Optional[Callable[[str], Any]]:
+    """Board-specific tail query for the events subsystem's reset detection.
+
+    The only supported source API for a board's latest ``task_events`` id is
+    the dashboard ``/events`` WebSocket (no HTTP route exposes it; no private
+    DB read, no gateway patch). Replaying that board from id 0 until the
+    stream goes idle yields its current tail: the last batch cursor. Returns
+    ``None`` (reset detection stays dormant) when the optional ``websockets``
+    extra is missing; an incomplete replay within ``max_seconds`` also
+    returns ``None`` — an unknown tail never forces a false reset.
+    """
+    try:
+        import websockets
+    except ImportError:
+        return None
+    from hermes_kanban_mcp.events.tailer import ws_url_for
+
+    async def fetch_latest(board: str) -> Optional[int]:
+        import asyncio
+        import json
+        import time
+
+        url = ws_url_for(base_url, board=board, since=0, token=token)
+        latest = 0
+        started = time.monotonic()
+        last = started
+        async with websockets.connect(url, close_timeout=5) as ws:
+            while True:
+                elapsed = time.monotonic() - started
+                if elapsed >= max_seconds:
+                    return None  # incomplete replay: unknown tail
+                try:
+                    raw = await asyncio.wait_for(ws.recv(),
+                                                 timeout=min(0.5, max_seconds - elapsed))
+                except asyncio.TimeoutError:
+                    if time.monotonic() - last >= idle_seconds:
+                        return latest  # replay exhausted: the tail is stable
+                    continue
+                last = time.monotonic()
+                batch = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+                cursor = (batch or {}).get("cursor")
+                if isinstance(cursor, int):
+                    latest = max(latest, cursor)
+
+    return fetch_latest
+
+
 def _env_flag(name: str) -> bool:
     return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1579,9 +1628,12 @@ def main(argv: Optional[list[str]] = None) -> None:
         store = SubscriberStore(os.path.join(config.state_dir, "events-store.json"))
         events = EventHub(store, boards=config.boards, base_url=args.hermes_url,
                           token=client.token, sender=WebhookSender(store=store),
+                          latest_event_fetcher=_make_latest_event_fetcher(args.hermes_url,
+                                                                         client.token),
                           default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
                           drain_interval=config.drain_interval,
-                          bridges=adapter_bridges)
+                          bridges=adapter_bridges,
+                          preview_payload=config.payload_preview)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),
@@ -1599,7 +1651,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         print(f"hermes-kanban-mcp {__version__}: {len(server.kanban_tool_specs)} tools enabled",  # type: ignore[attr-defined]
               file=sys.stderr)
     if events is not None:
-        print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}",
+        print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}"
+              + ("; reset detection: on" if events.latest_event_fetcher is not None
+                 else "; reset detection: off (install the events extra for WS tails)"),
               file=sys.stderr)
         if adapter_bridges:
             print("events adapters: " + ", ".join(t.name for t in adapter_bridges)

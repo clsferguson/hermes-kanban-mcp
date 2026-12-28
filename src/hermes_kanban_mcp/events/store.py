@@ -26,6 +26,14 @@ from hermes_kanban_mcp.events.filters import SubscriptionScope
 POLL_LOG_MAX = 500
 #: Outbox retention per subscriber: entries beyond this are dropped-and-audited.
 OUTBOX_MAX = 200
+#: Bounded archive of superseded board generations (reset history, design
+#: §5.4): the most recent HISTORY_MAX envelopes per board; older archived
+#: envelopes are dropped. Resets never drop or relabel the live generation.
+HISTORY_MAX = POLL_LOG_MAX
+#: Bounded per-subscriber record of acknowledged event ids: a replay of an
+#: already-delivered event is deduped, while unacknowledged (ambiguous) sends
+#: stay in the queue until acknowledged — at-least-once is preserved.
+DELIVERED_MAX = 1000
 SECRET_PREFIX = "whsec_"
 MIN_SECRET_BYTES = 24
 MAX_SECRET_BYTES = 64
@@ -139,8 +147,9 @@ class SubscriberStore:
     def __init__(self, path: str):
         self.path = path
         self._subscribers: dict[str, Subscriber] = {}
-        self._boards: dict[str, dict[str, Any]] = {}   # board -> {"events": [...], "cursor": int}
+        self._boards: dict[str, dict[str, Any]] = {}   # board -> {"events", "cursor", "generation", ...}
         self._outbox: dict[str, list[dict[str, Any]]] = {}
+        self._delivered: dict[str, list[str]] = {}     # subscriber id -> acknowledged event ids (bounded)
         self._audit: list[dict[str, Any]] = []
         self._verification_cache: dict[str, float] = {}
         self._batch_depth = 0
@@ -162,6 +171,7 @@ class SubscriberStore:
                 "subscribers": self._subscribers,
                 "boards": self._boards,
                 "outbox": self._outbox,
+                "delivered": self._delivered,
                 "audit": self._audit,
                 "verification_cache": self._verification_cache,
             })
@@ -171,18 +181,31 @@ class SubscriberStore:
         self._batch_depth = max(0, self._batch_depth - 1)
         if self._batch_depth == 0:
             if commit:
-                self.save()
-            elif self._batch_snapshot is not None:
-                # Roll back: the failed batch's in-memory mutations (cursor,
-                # rows, fan-out, audit) are discarded; the store keeps the
-                # exact pre-batch state that disk already describes.
-                snapshot = self._batch_snapshot
-                self._subscribers = snapshot["subscribers"]
-                self._boards = snapshot["boards"]
-                self._outbox = snapshot["outbox"]
-                self._audit = snapshot["audit"]
-                self._verification_cache = snapshot["verification_cache"]
+                try:
+                    self.save()
+                except BaseException:
+                    # Fail closed: the commit did not land, so the in-memory
+                    # state must not diverge from the file the disk already
+                    # describes. Restore the pre-batch snapshot and re-raise —
+                    # the caller sees the failure and the batch replays
+                    # idempotently from the last committed position.
+                    self._restore_batch_snapshot()
+                    raise
+            else:
+                self._restore_batch_snapshot()
             self._batch_snapshot = None
+
+    def _restore_batch_snapshot(self) -> None:
+        """Roll the store back to the pre-batch snapshot the disk describes."""
+        snapshot = self._batch_snapshot
+        if snapshot is None:
+            return
+        self._subscribers = snapshot["subscribers"]
+        self._boards = snapshot["boards"]
+        self._outbox = snapshot["outbox"]
+        self._delivered = snapshot["delivered"]
+        self._audit = snapshot["audit"]
+        self._verification_cache = snapshot["verification_cache"]
 
     # --- persistence ------------------------------------------------------
 
@@ -198,7 +221,12 @@ class SubscriberStore:
             record = Subscriber.from_dict(sub)
             self._subscribers[record.id] = record
         self._boards = data.get("boards", {})
+        for entry in self._boards.values():   # migration: pre-generation stores
+            entry.setdefault("generation", 1)
+            entry.setdefault("history", [])
+            entry.setdefault("reset_at", None)
         self._outbox = data.get("outbox", {})
+        self._delivered = data.get("delivered", {})
         self._audit = data.get("audit", [])[-1000:]
         self._verification_cache = data.get("verification_cache", {})
 
@@ -210,6 +238,7 @@ class SubscriberStore:
             "subscribers": [s.to_dict() for s in self._subscribers.values()],
             "boards": self._boards,
             "outbox": self._outbox,
+            "delivered": self._delivered,
             "audit": self._audit[-1000:],
             "verification_cache": self._verification_cache,
         }
@@ -336,8 +365,26 @@ class SubscriberStore:
 
     # --- board event log (poll replay) -------------------------------------
 
+    def _board_entry(self, board: str) -> dict[str, Any]:
+        """The board's durable log entry, normalized (migration-safe): every
+        entry carries ``generation``/``history``/``reset_at`` (design §5.4)."""
+        entry = self._boards.get(board)
+        if entry is None:
+            entry = {"events": [], "cursor": 0, "generation": 1,
+                     "history": [], "reset_at": None}
+            self._boards[board] = entry
+        entry.setdefault("generation", 1)
+        entry.setdefault("history", [])
+        entry.setdefault("reset_at", None)
+        return entry
+
+    def board_generation(self, board: str) -> int:
+        """Durable per-board reset generation: bumped on every reset so
+        recreated-board row ids produce collision-free event ids."""
+        return int(self._board_entry(board).get("generation", 1))
+
     def record_board_event(self, board: str, envelope: dict[str, Any]) -> int:
-        entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
+        entry = self._board_entry(board)
         row_cursor = (envelope.get("data") or {}).get("cursor")
         if any(item.get("eventId") == envelope["eventId"] for item in entry["events"]):
             # Replay idempotence (at-least-once): an identical row is already
@@ -358,7 +405,7 @@ class SubscriberStore:
         """Persist the upstream batch cursor (acknowledged tail position), so
         reconnects and restarts resume past every processed row — including
         batches whose rows were all suppressed/filtered (no silent loss)."""
-        entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
+        entry = self._board_entry(board)
         if isinstance(cursor, int):
             entry["cursor"] = max(entry["cursor"], cursor)
         self.save()
@@ -369,8 +416,26 @@ class SubscriberStore:
         the persisted cursor with the new tail. ``max()`` semantics would
         strand the tail above the dead generation and skip every new low-id
         event until ids exceed the stale cursor."""
-        entry = self._boards.setdefault(board, {"events": [], "cursor": 0})
+        entry = self._board_entry(board)
         entry["cursor"] = max(0, cursor)
+        self.save()
+        return entry["cursor"]
+
+    def reset_board(self, board: str, cursor: int) -> int:
+        """Atomic board-reset re-baseline with generation bump (design §5.4):
+        the current generation's retained events are ARCHIVED into a bounded
+        history (never silently dropped or relabeled), the generation advances
+        so the recreated board's row ids yield collision-free event ids, a
+        durable reset marker is recorded, and the cursor is OVERWRITTEN at the
+        new generation's tail. Callers batch this with the resync notice so a
+        crash mid-reset replays idempotently."""
+        entry = self._board_entry(board)
+        if entry["events"]:
+            entry["history"] = (entry["history"] + entry["events"])[-HISTORY_MAX:]
+        entry["generation"] = int(entry.get("generation", 1)) + 1
+        entry["events"] = []
+        entry["cursor"] = max(0, cursor)
+        entry["reset_at"] = time.time()
         self.save()
         return entry["cursor"]
 
@@ -418,20 +483,25 @@ class SubscriberStore:
 
     def oldest_cursor(self, board: str) -> Optional[int]:
         """Oldest retained row id for ``board`` (None when the log is empty)."""
-        for entry in (self._boards.get(board, {}).get("events") or []):
-            row = (entry.get("data") or {}).get("cursor")
-            if isinstance(row, int):
-                return row
-        return None
+        cursors = [(entry.get("data") or {}).get("cursor")
+                   for entry in (self._boards.get(board, {}).get("events") or [])]
+        ints = [c for c in cursors if isinstance(c, int)]
+        return min(ints) if ints else None
 
     # --- outbox (webhook delivery) -----------------------------------------
 
     def enqueue(self, sid: str, envelope: dict[str, Any]) -> None:
         queue = self._outbox.setdefault(sid, [])
-        # At-least-once dedup: a stable eventId never enters twice.
-        if any(item["event_id"] == envelope["eventId"] for item in queue):
+        event_id = envelope["eventId"]
+        # At-least-once dedup: a stable eventId never enters twice — neither
+        # while queued nor after acknowledgement (delivered ids are recorded
+        # in a bounded per-subscriber set, so an acknowledged replay is not
+        # redelivered; unacknowledged/ambiguous sends stay queued).
+        if any(item["event_id"] == event_id for item in queue):
             return
-        queue.append({"event_id": envelope["eventId"], "envelope": envelope,
+        if event_id in set(self._delivered.get(sid, ())):
+            return
+        queue.append({"event_id": event_id, "envelope": envelope,
                       "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False})
         if len(queue) > OUTBOX_MAX:
             dropped = queue.pop(0)
@@ -447,6 +517,10 @@ class SubscriberStore:
     def mark_delivered(self, sid: str, event_id: str, status: Optional[int]) -> None:
         queue = self._outbox.get(sid, [])
         self._outbox[sid] = [item for item in queue if item["event_id"] != event_id]
+        delivered = self._delivered.setdefault(sid, [])
+        delivered.append(event_id)
+        if len(delivered) > DELIVERED_MAX:
+            del delivered[: len(delivered) - DELIVERED_MAX]
         self.save()
 
     def schedule_retry(self, sid: str, event_id: str, delay: float, status: Optional[int]) -> None:

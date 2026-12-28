@@ -16,10 +16,22 @@ Wire methods (documented contract):
 - ``events/subscribe`` -> params ``{name, arguments, delivery: {mode, url,
   secret}, ttlMs?, cursor?}`` -> ``{id, refreshBefore, cursor, truncated,
   resultType}``. Deterministic subscription id from (principal, url, name,
-  arguments); idempotent creation/refresh; fresh single-use challenge
-  verification before acceptance; ``ttlMs`` omitted -> server default, explicit
-  null -> no expiry, positive -> requested grant; replacement secrets rotate
-  through a bounded dual-signature window.
+  arguments); idempotent creation/refresh. Transactional acceptance: the
+  record upsert/revive and any secret rotation commit ONLY after the fresh
+  single-use challenge verifies — a rejected challenge leaves the store
+  exactly as it was (no active record; the previous good grant/secret
+  intact), and a concurrent unsubscribe during verification stays revoked
+  (no unverified delivery). Owner+URL+scope is checked against the correct
+  principal (A and B can both hold a record; B stops B's own). ``ttlMs``
+  omitted -> server default, explicit null -> no expiry, positive -> the
+  requested grant (zero/negative/oversized -> INVALID_PARAMS). Replacement
+  secrets rotate through a bounded dual-signature window. ``cursor`` resumes
+  from a ``board:row`` position: the retained window strictly newer than the
+  cursor replays into the outbox (deduplicated), the returned ``cursor`` is
+  the current tail, and ``truncated`` explicitly flags a requested position
+  outside the retained window (evicted history, ahead of the tail — board-
+  reset aware — or another board); a malformed cursor is INVALID_PARAMS.
+  Nothing is silently lost.
 - ``events/unsubscribe`` -> params ``{name, arguments, delivery: {mode, url}}``
   -> ``{}``; idempotent and authorized against the connected account.
 
@@ -60,7 +72,7 @@ from hermes_kanban_mcp.events.catalog import (
     known_event_names,
 )
 from hermes_kanban_mcp.events.filters import SubscriptionScope
-from hermes_kanban_mcp.events.store import generate_secret, validate_secret
+from hermes_kanban_mcp.events.store import POLL_LOG_MAX, generate_secret, validate_secret
 from hermes_kanban_mcp.events.webhook import WebhookDestinationError, validate_callback_url
 
 #: OpenAI docs: JSON-RPC error class for callback endpoint failures.
@@ -135,6 +147,10 @@ class EventsUnsubscribeParams(RequestParams):
 class KanbanEventsExtension(Extension):
     identifier = "io.modelcontextprotocol/events"
 
+    #: Largest single ``ttlMs`` grant accepted (30 days); oversized, zero and
+    #: negative values are explicit INVALID_PARAMS, never a silent default.
+    MAX_TTL_MS = 30 * 24 * 3600 * 1000
+
     def __init__(self, hub: Any, *, credentials: Optional[dict[str, str]] = None,
                  default_ttl: Optional[float] = None, refresh_window: Optional[float] = None,
                  sender: Optional[Any] = None):
@@ -168,7 +184,9 @@ class KanbanEventsExtension(Extension):
 
     def _resolve_principal(self, ctx: Any, credential: Optional[str]) -> tuple[Optional[str], str]:
         """Returns (principal, reason). None principal = anonymous (fail closed
-        for webhook delivery)."""
+        for webhook delivery). Constant-time credential match over UTF-8 bytes:
+        a non-ASCII presentation is an unknown credential, never a
+        ``TypeError``."""
         principal = None
         try:
             principal = authenticated_principal(ctx)
@@ -177,8 +195,9 @@ class KanbanEventsExtension(Extension):
         if principal:
             return principal, "principal"
         if credential:
+            presented = credential.encode("utf-8")
             for name, token in self.credentials.items():
-                if _secrets.compare_digest(credential, token):
+                if _secrets.compare_digest(presented, token.encode("utf-8")):
                     return f"credential:{name}", "credential"
             return None, "credential_unknown"
         return None, "anonymous_denied"
@@ -305,16 +324,34 @@ class KanbanEventsExtension(Extension):
                              "(HERMES_KANBAN_EVENTS_CREDENTIALS)")
         scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,))
         ttl_seconds, no_expiry = self._ttl_grant(params)
-        was_existing = (self.hub.store.find(delivery="webhook", callback_url=delivery.url,
-                                            scope=scope) is not None)
-        record = self.hub.store.upsert(principal=principal, delivery="webhook",
-                                       callback_url=delivery.url, secret=delivery.secret,
-                                       scope=scope, ttl_seconds=ttl_seconds,
-                                       refresh_window=self.refresh_window, no_expiry=no_expiry)
-        ok, verify_reason, _status = await self._sender_impl().verify_endpoint(record)
+        # Validate the resume cursor before any state change: an explicit
+        # INVALID_PARAMS, never a silent fallback to the tail.
+        resume = self._parse_cursor(params.cursor, scope_boards)
+        store = self.hub.store
+        # Correct principal: this principal's own deterministic record — not
+        # the first record matching URL+scope (A and B can both hold one).
+        sid = store.subscriber_id(principal, "webhook", delivery.url, scope)
+        was_existing = store.get(sid) is not None
+        # Transactional: the upsert/revive and any secret rotation persist only
+        # after the challenge verifies. A rejected challenge rolls the store
+        # back to its pre-subscribe state (no active record; the previous good
+        # grant/secret intact); a concurrent unsubscribe landing during the
+        # await stays committed-revoked and receives nothing unverified.
+        store.begin_batch()
+        record = store.upsert(principal=principal, delivery="webhook",
+                              callback_url=delivery.url, secret=delivery.secret,
+                              scope=scope, ttl_seconds=ttl_seconds,
+                              refresh_window=self.refresh_window, no_expiry=no_expiry)
+        ok, verify_reason, _status = False, "challenge_failed", None
+        try:
+            ok, verify_reason, _status = await self._sender_impl().verify_endpoint(record)
+        finally:
+            store.end_batch(commit=ok)
         if not ok:
             raise self._fail(verify_reason, f"callback verification: {verify_reason}")
-        cursor, truncated = self._resume_position(scope_boards, params.cursor)
+        cursor, truncated = self._resume_position(scope_boards, resume)
+        if resume is not None:
+            self._replay_retained(record, resume)
         result: dict[str, Any] = {
             "id": record.id,
             "refreshBefore": _iso(record.refresh_before),
@@ -323,7 +360,7 @@ class KanbanEventsExtension(Extension):
             "resultType": "complete",
         }
         if was_existing:
-            result["deliveryStatus"] = self.hub.store.delivery_status(record.id)
+            result["deliveryStatus"] = store.delivery_status(record.id)
         return result
 
     async def _subscribe_legacy(self, ctx: Any, params: EventsSubscribeParams) -> dict[str, Any]:
@@ -378,16 +415,20 @@ class KanbanEventsExtension(Extension):
         arguments = params.arguments or {}
         scope_boards, task_id = self._scope_boards(arguments)
         scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,))
-        record = self.hub.store.find(delivery="webhook", callback_url=url, scope=scope)
-        if record is None:
-            return {}  # idempotent: nothing to stop
         principal, reason = self._resolve_principal(ctx, params.credential)
         if principal is None:
             raise self._fail(reason, "unsubscribe needs a verified principal or credential")
-        if record.principal != principal:
-            raise MCPError(FORBIDDEN_ERROR, "subscription belongs to another principal",
-                           data={"reason": "unauthorized"})
-        self.hub.store.revoke(record.id)
+        store = self.hub.store
+        # Correct principal first: A and B can both hold a record for the same
+        # URL+scope; B must be able to stop B's own record even when A's was
+        # created first (the old first-match-by-URL+scope lookup shadowed it).
+        record = store.get(store.subscriber_id(principal, "webhook", url, scope))
+        if record is None:
+            if store.find(delivery="webhook", callback_url=url, scope=scope) is not None:
+                raise MCPError(FORBIDDEN_ERROR, "subscription belongs to another principal",
+                               data={"reason": "unauthorized"})
+            return {}  # idempotent: nothing of ours to stop
+        store.revoke(record.id)
         return {}
 
     async def _unsubscribe_legacy(self, ctx: Any, params: EventsUnsubscribeParams) -> dict[str, Any]:
@@ -425,33 +466,70 @@ class KanbanEventsExtension(Extension):
 
     def _ttl_grant(self, params: EventsSubscribeParams) -> tuple[Optional[float], bool]:
         """(ttl_seconds, no_expiry): absent ttlMs -> server default; explicit
-        null -> no expiry; positive -> the requested grant (never more)."""
+        null -> no expiry; positive -> the requested grant (never more). Zero,
+        negative and oversized grants are an explicit INVALID_PARAMS — never a
+        silent default fallback."""
         if "ttl_ms" in params.model_fields_set:
             if params.ttl_ms is None:
                 return None, True
-            if params.ttl_ms > 0:
-                return params.ttl_ms / 1000.0, False
+            if not 0 < params.ttl_ms <= self.MAX_TTL_MS:
+                raise MCPError(INVALID_PARAMS,
+                               f"ttl_ms must be positive and at most {self.MAX_TTL_MS} (30 days)",
+                               data={"reason": "ttl_out_of_range"})
+            return params.ttl_ms / 1000.0, False
         return self.default_ttl, False
 
+    def _parse_cursor(self, requested: Optional[str],
+                      scope_boards: tuple[str, ...]) -> Optional[tuple[str, int]]:
+        """Parse a ``board:row`` resume cursor before any state change; a
+        malformed cursor is an explicit INVALID_PARAMS (no silent tail
+        fallback, no silent loss)."""
+        if not requested:
+            return None
+        board, sep, row = requested.partition(":")
+        try:
+            if not sep or not board:
+                raise ValueError
+            return board, int(row)
+        except ValueError:
+            raise MCPError(INVALID_PARAMS,
+                           f"invalid resume cursor {requested!r} (expected board:row)",
+                           data={"reason": "cursor_invalid"})
+
     def _resume_position(self, scope_boards: tuple[str, ...],
-                         requested_cursor: Optional[str]) -> tuple[Optional[str], bool]:
-        """(cursor, truncated): the current tail position is safe to persist;
-        a supplied cursor older than the retained window truncates."""
+                         resume: Optional[tuple[str, int]]) -> tuple[Optional[str], bool]:
+        """(cursor, truncated): the returned cursor is the current tail
+        position — the resume point for future events. ``truncated`` is an
+        explicit signal that a requested resume position fell outside the
+        retained window: older than evicted history, ahead of the board tail
+        (board-reset aware: a dead-generation cursor above the re-baselined
+        tail flags here, design §5.4), or on a board outside this scope.
+        Nothing retained is silently skipped; the retained window replays."""
+        store = self.hub.store
         board = scope_boards[0] if len(scope_boards) == 1 else None
-        if board is None:
-            return None, False
-        row_cursor = self.hub.store.board_cursor(board)
-        cursor = f"{board}:{row_cursor}" if row_cursor else None
+        row_cursor = store.board_cursor(board) if board is not None else None
+        cursor = f"{board}:{row_cursor}" if board is not None and row_cursor else None
         truncated = False
-        if requested_cursor:
-            try:
-                req_board, _, req_row = requested_cursor.partition(":")
-                row = int(req_row)
-                oldest = self.hub.store.oldest_cursor(req_board)
-                truncated = req_board == board and oldest is not None and row < oldest
-            except ValueError:
-                truncated = False
+        if resume is not None:
+            req_board, req_row = resume
+            if req_board not in scope_boards:
+                return cursor, True
+            oldest = store.oldest_cursor(req_board)
+            tail = store.board_cursor(req_board)
+            truncated = (oldest is not None and req_row < oldest) or req_row > tail
         return cursor, truncated
+
+    def _replay_retained(self, record: Any, resume: tuple[str, int]) -> None:
+        """Replay the retained window after a requested resume cursor (design
+        §5.4): matching events strictly newer than the cursor enter the
+        subscriber outbox (deduplicated against acknowledged deliveries, so a
+        refresh never double-delivers). Out-of-window positions are flagged
+        ``truncated`` by :meth:`_resume_position`."""
+        board, row = resume
+        page = self.hub.store.poll(board, since=row, scope=record.scope,
+                                   limit=POLL_LOG_MAX)
+        for envelope in page["events"]:
+            self.hub.store.enqueue(record.id, envelope)
 
 
 class EventsCapabilityMiddleware:
