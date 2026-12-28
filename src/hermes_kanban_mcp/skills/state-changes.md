@@ -8,7 +8,8 @@ outcome.
 | Tool | Accepts | Notes |
 | --- | --- | --- |
 | `kanban_unblock` | `blocked`, `scheduled` only | resumes where it left off: ready, todo (parent open) or review |
-| `kanban_block`, `kanban_schedule`, `kanban_request_review` | not `running` | refuse running tasks — an operator `kanban_reclaim`s first (it ends the run) |
+| `kanban_block`, `kanban_request_review` | `ready` | refuse running tasks; an authorized operator can reclaim a worker when necessary |
+| `kanban_schedule` | `todo`, `ready`, `blocked` | waits on time or an external event |
 | `kanban_move` | triage/todo/ready | refuses `running`, `review`, `done`, `archived` |
 | `kanban_reopen_review` | `review` only | the reviewer's "changes requested" verdict |
 | `kanban_reopen` | `done`/`archived` only | re-gates dependents and stops their workers |

@@ -26,6 +26,11 @@ unassigns.
 - `kanban_complete` on a parent releases its children; `kanban_reopen` on a done parent
   re-gates them and stops their running workers.
 
+For a discretionary hold, use a blocked, unassigned card. Record who decides
+when work may start and what must be true first. Use a dependency when completion
+of a specific prerequisite should make work eligible automatically. Verify the
+prerequisites and intended assignee before releasing a manual hold.
+
 ## Support cards
 
 A worker blocked on `t_parent` that files a support card must **not**

@@ -30,3 +30,7 @@ On a retry, read the prior runs before redoing work. Outcome values and what the
 (profile/config problem), `reclaimed`, `gave_up` (consecutive-failure circuit breaker),
 `protocol_violation` (worker exited without a board call). The run's error and summary
 tell you what failed — change the approach, do not repeat the same path.
+
+Make a bounded retry only when new evidence changes the approach. When access,
+approval or a dependency is missing, report the concrete blocker, last verified
+state and next decision. Avoid repeated writes to diagnose an unknown outcome.

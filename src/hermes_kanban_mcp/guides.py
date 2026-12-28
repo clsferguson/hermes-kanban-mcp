@@ -21,7 +21,7 @@ from importlib import resources
 from typing import Any, Callable
 
 
-GUIDES_VERSION = "1.0.0"
+GUIDES_VERSION = "1.1.0"
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,8 @@ TOPICS: tuple[GuideTopic, ...] = (
     GuideTopic(
         "task-creation", "Task creation",
         "Filing work: triage vs ready, assignees, parents, idempotency, verification.",
-        ("kanban_create", "kanban_create_task", "kanban_edit", "kanban_move", "kanban_specify"),
+        ("kanban_create", "kanban_create_task", "kanban_edit", "kanban_move", "kanban_specify",
+         "kanban_block", "kanban_show"),
     ),
     GuideTopic(
         "delegation", "Dependency-aware delegation",
@@ -66,7 +67,7 @@ TOPICS: tuple[GuideTopic, ...] = (
         "Home-channel and creation-time subscriptions, passive notify vs wake, the optional "
         "event subsystem (poll tools, events/subscribe, webhook delivery).",
         ("kanban_home_channels", "kanban_home_subscribe", "kanban_home_unsubscribe",
-         "kanban_events_list", "kanban_events_poll"),
+         "kanban_events_list", "kanban_events_poll", "kanban_show"),
     ),
 )
 
