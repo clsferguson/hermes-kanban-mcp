@@ -508,9 +508,11 @@ effectively forever) and a per-pass flush cap. The lane is its own hub task (spa
 slow or hung adapter cannot delay native webhook delivery across passes. Every outcome is
 audited (`bridge_pushed`, `bridge_rejected`, `bridge_timeout`, `bridge_dropped`) — adapters
 are explicitly best-effort in this first extension (no durable replay, no retry contract);
-the webhook outbox keeps the at-least-once semantics. A trusted in-process adapter runs on
-the server's event loop: its `push` must be genuinely awaitable — blocking synchronous code
-inside `push` stalls the whole server, lane or not. Embedded servers keep the existing
+the webhook outbox keeps the at-least-once semantics. Adapter `push`/`aclose` calls run on a
+per-hub daemon executor thread and are abandoned at their shared shutdown deadline, so even a
+cancellation-resistant adapter never holds shutdown or process exit open. A trusted in-process
+adapter: its `push` must be genuinely awaitable — blocking synchronous code inside `push`
+stalls the adapter thread, not the server. Embedded servers keep the existing
 `EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the
 same bounded path, so no migration is required. Contract tests:
 `tests/test_events_adapters.py`.

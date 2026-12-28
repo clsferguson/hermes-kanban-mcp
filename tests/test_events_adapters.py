@@ -5,13 +5,18 @@ no remote code), the reference fake adapter, operator-scoped filters, bounded
 per-target delivery (max_pending drop-oldest + audit), per-push timeout
 isolation from the native webhook drain (independent adapter lane), the
 practical timeout cap, the per-pass flush cap, raw-bridge backward
-compatibility, lane shutdown cancellation, EventsConfig parsing and main()
-wiring. No external services or provider credentials.
+compatibility, lane shutdown cancellation, cancellation-resistant cleanup
+abandonment (survives cancellation; shutdown/exit never held open),
+EventsConfig parsing and main() wiring. No external services or provider
+credentials.
 """
 
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
+import threading
 import time
 
 import pytest
@@ -488,6 +493,123 @@ async def test_stop_abandons_a_task_that_ignores_cancellation(tmp_path):
     release.set()  # let the abandoned task finish so the loop closes clean
     await asyncio.wait([lane], timeout=0.5)
     assert lane.done()
+
+
+#: Subprocess fixture for the process-exit boundary proof: adapter work in
+#: flight at shutdown, both ``push`` and ``aclose`` cancellation-resistant and
+#: never released — the real lifespan must complete and the process must exit.
+_RESISTANT_LIFESPAN_SCRIPT = """
+import anyio
+import asyncio
+import sys
+import time
+
+from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.server import _events_lifespan
+
+
+class ResistantAdapter:
+    name = "resistant"
+
+    async def push(self, envelope):
+        while True:  # swallows every cancellation; never returns
+            try:
+                await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                pass
+
+    async def aclose(self):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.Event().wait()  # resistant forever
+
+
+async def main(store_path):
+    hub = EventHub(SubscriberStore(store_path), boards=[],
+                   base_url="http://127.0.0.1:9",
+                   bridges=[ResistantAdapter()])
+    hub._queue_bridge(hub.bridges[0], {"eventId": "0"})
+    async with _events_lifespan(hub)(None):
+        await asyncio.sleep(0.05)  # adapter work is in flight at shutdown
+        started = time.monotonic()
+    print(f"lifespan returned after {time.monotonic() - started:.3f}s")
+
+
+anyio.run(main, sys.argv[1], backend="asyncio")
+print("runner exited")
+"""
+
+
+@pytest.mark.anyio
+async def test_cancellation_resistant_cleanup_survives_cancellation(tmp_path):
+    """Vera shutdown blocker, property 1: an ``aclose`` that catches
+    ``CancelledError`` and finishes post-cancel work must have that work
+    completed (cleanup survives cancellation) while ``stop()`` returns inside
+    its budget (shutdown is not held open by it)."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    cancelled = threading.Event()
+
+    class ResistantCloseBridge:
+        name = "resistant-close"
+
+        async def push(self, envelope):
+            return True
+
+        async def aclose(self):
+            try:
+                await asyncio.Event().wait()  # hangs until cancelled
+            except asyncio.CancelledError:
+                cancelled.set()  # post-cancel cleanup work survives
+
+    hub = _hub(store, bridges=[ResistantCloseBridge()], drain_interval=0.02)
+    await hub.start()
+    started = time.monotonic()
+    await hub.stop(timeout=0.05)
+    assert time.monotonic() - started < 0.5  # bounded, not held open
+    assert await asyncio.to_thread(cancelled.wait, 1.0)  # survived cancellation
+
+
+@pytest.mark.anyio
+async def test_stop_bounded_when_cleanup_never_returns_after_cancellation(tmp_path):
+    """Vera shutdown blocker, property 2: an ``aclose`` that ignores its
+    cancellation forever must not hold shutdown open — ``stop()`` abandons it
+    at the shared deadline and returns."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+
+    class NeverCloseBridge:
+        name = "never-close"
+
+        async def push(self, envelope):
+            return True
+
+        async def aclose(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.Event().wait()  # resistant forever
+
+    hub = _hub(store, bridges=[NeverCloseBridge()], drain_interval=0.02)
+    await hub.start()
+    started = time.monotonic()
+    await hub.stop(timeout=0.1)
+    assert time.monotonic() - started < 1.0
+    assert hub._tasks == []
+
+
+def test_subprocess_exits_with_resistant_push_and_cleanup(tmp_path):
+    """Vera's boundary proof at the process level: with adapter work in
+    flight and resistant fixtures never manually released, the real server
+    lifespan must complete AND the AnyIO runner's process must exit within
+    the watchdog — cleanup abandonment must not leave tracked tasks behind."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _RESISTANT_LIFESPAN_SCRIPT,
+         str(tmp_path / "s.json")],
+        capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "lifespan returned" in proc.stdout
+    assert "runner exited" in proc.stdout
 
 
 # --- config and main() wiring ---------------------------------------------------

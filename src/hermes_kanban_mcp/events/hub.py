@@ -10,6 +10,7 @@ invocation — events are notifications (design §6.4).
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from hermes_kanban_mcp.events.adapters import (
@@ -24,8 +25,95 @@ from hermes_kanban_mcp.events.tailer import EventTail
 #: Overall budget for :meth:`EventHub.stop`: cancelling the lane tasks, the
 #: optional adapter cleanup hooks and the sender's own close all share this
 #: one deadline, so a stubborn adapter can never hold process exit open
-#: (design §12.3).
+#: (design §12.3). Adapter calls run on the hub's executor thread and are
+#: abandoned at the deadline, so even a cancellation-resistant hook cannot
+#: keep the runner's exit gather waiting.
 STOP_TIMEOUT = 5.0
+
+
+class _ThreadWakingSelectorLoop(asyncio.SelectorEventLoop):
+    """Selector loop that wakes its selector for cross-thread ``call_soon``.
+
+    Adapter code may hold loop-bound primitives (``asyncio.Event``, queues)
+    created on this loop and set from the server loop's thread; the default
+    ``call_soon`` only appends to the ready queue, so a sleeping selector
+    would observe such a wake at its next timer (if ever). Routing
+    cross-thread ``call_soon`` through ``call_soon_threadsafe`` writes the
+    self pipe and makes those wakes deterministic.
+    """
+
+    def call_soon(self, callback, *args, context=None):
+        if threading.get_ident() != self._thread_id:
+            return super().call_soon_threadsafe(callback, *args, context=context)
+        return super().call_soon(callback, *args, context=context)
+
+
+class _AdapterExecutor:
+    """One lazily-started daemon thread running a dedicated event loop for
+    adapter I/O (``push`` calls and ``aclose`` cleanup hooks).
+
+    Adapter calls must not remain tracked tasks of the server loop at
+    shutdown: a coroutine that swallows ``CancelledError`` cannot be finished
+    by any amount of cancelling, and ``asyncio.run``'s exit gather waits for
+    every pending task — so a fully resistant adapter would hold process exit
+    open forever. Running adapter calls on this thread's loop keeps them out
+    of the server loop's task set: callers race each call against their
+    deadline, cancel it best-effort on expiry and abandon the result, so
+    neither :meth:`EventHub.stop` nor the runner/process exit is ever held
+    open by adapter resistance (design §12.3).
+    """
+
+    def __init__(self) -> None:
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock = threading.Lock()
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                self._loop = _ThreadWakingSelectorLoop()
+                self._thread = threading.Thread(
+                    target=self._run, name="kanban-events-adapter", daemon=True)
+                self._thread.start()
+            return self._loop
+
+    def _run(self) -> None:
+        loop = self._loop
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+
+    def submit(self, awaitable: Any) -> Any:
+        """Schedule ``awaitable`` on the executor loop; returns the
+        ``concurrent.futures.Future`` completed by the call's outcome."""
+        return asyncio.run_coroutine_threadsafe(awaitable, self.loop)
+
+
+async def _await_bounded(fut: Any, timeout: float):
+    """Await one executor future bounded by ``timeout`` seconds.
+
+    Returns ``(completed, value, error)``. ``completed=False`` means the
+    deadline expired first: the underlying call gets one best-effort cancel
+    and is abandoned — resistant work keeps running on the executor thread,
+    untracked by this loop, so exit is never held open by it. A caller
+    cancelled while waiting propagates ``CancelledError`` after the same
+    best-effort cancel.
+    """
+    bridge = asyncio.wrap_future(fut, loop=asyncio.get_running_loop())
+    try:
+        done, _pending = await asyncio.wait({bridge}, timeout=max(0.0, timeout))
+    except asyncio.CancelledError:
+        fut.cancel()
+        raise
+    if not done:
+        fut.cancel()
+        return False, None, None
+    try:
+        return True, bridge.result(), None
+    except BaseException as exc:  # the call's own exception or cancellation
+        return True, None, exc
 
 
 class EventHub:
@@ -67,6 +155,7 @@ class EventHub:
         self._tasks: list[asyncio.Task] = []
         self._adapter_task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
+        self._executor = _AdapterExecutor()
         self._pending_bridges: list[tuple[Any, dict[str, Any]]] = []
         #: ``id(envelope)`` of pushes currently in flight; they stay counted in
         #: ``_pending_bridges`` until settled, so the per-target ``max_pending``
@@ -214,7 +303,10 @@ class EventHub:
         hung adapter is audited as ``bridge_timeout``, never awaited forever)
         and each target flushes at most ``FLUSH_MAX_PER_TARGET`` envelopes per
         pass, so a transient adapter outage cannot block the native webhook
-        drain (design §12.3). Deferred and in-flight envelopes stay counted in
+        drain (design §12.3). Pushes run on the hub's executor thread and are
+        abandoned at their deadline, so a cancellation-resistant adapter
+        cannot hold shutdown or process exit open either. Deferred and
+        in-flight envelopes stay counted in
         the pending queue until settled, which is what keeps the per-target
         ``max_pending`` bound exact under concurrent ingress. Outcome/ack
         contract: ``push`` returns True on acceptance (``bridge_pushed``) or
@@ -232,12 +324,14 @@ class EventHub:
             flushed[id(target)] = flushed.get(id(target), 0) + 1
             self._bridge_inflight.add(id(envelope))
             try:
-                try:
-                    accepted = await asyncio.wait_for(target.bridge.push(envelope),  # type: ignore[arg-type]
-                                                      timeout=target.push_timeout)
-                except asyncio.TimeoutError:
+                completed, accepted, error = await _await_bounded(
+                    self._executor.submit(target.bridge.push(envelope)),
+                    target.push_timeout)
+                if not completed:
                     outcome = "bridge_timeout"
-                except Exception:
+                elif error is not None:
+                    if isinstance(error, asyncio.CancelledError):
+                        raise error  # cancelled mid-push: settles without an audit
                     outcome = "bridge_rejected"
                 else:
                     outcome = "bridge_pushed" if accepted else "bridge_rejected"
@@ -439,10 +533,12 @@ class EventHub:
         Cancels every task and waits at most ``timeout`` seconds for them to
         finish; a task that swallows its cancellation is abandoned rather than
         awaited forever. Optional async cleanup then runs inside the SAME
-        budget: every adapter's ``aclose`` (when it exposes one), then the
-        sender's own close. Every cleanup error or timeout is swallowed, so
-        shutdown always completes and process exit is never blocked by a slow
-        or hung adapter (design §12.3).
+        budget on the executor thread: every adapter's ``aclose`` (when it
+        exposes one), then the sender's own close. Each hook gets one
+        best-effort cancel at the deadline and is abandoned if it ignores it,
+        so every cleanup error or timeout is swallowed, shutdown always
+        completes, and process exit is never blocked by a slow, hung or
+        cancellation-resistant adapter (design §12.3).
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
@@ -453,14 +549,14 @@ class EventHub:
             task.cancel()
         if tasks:
             await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
-        for aclose in self._cleanup_hooks():
+        for hook in self._cleanup_hooks():
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break  # budget spent: cleanup never holds exit open
             try:
-                await asyncio.wait_for(aclose(), timeout=remaining)
+                await _await_bounded(self._executor.submit(hook()), remaining)
             except Exception:
-                pass
+                pass  # a raising hook is best-effort, like a slow one
 
     def _cleanup_hooks(self) -> list[Callable[[], Awaitable[Any]]]:
         """The optional async cleanup hooks: each adapter's ``aclose`` (only

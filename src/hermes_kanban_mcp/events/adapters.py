@@ -28,13 +28,17 @@ deferred by the flush cap and in-flight — so concurrent ingress arriving
 during a slow flush cannot exceed ``max_pending``; sheds are audited
 (``bridge_dropped``) exactly once. Shutdown is bounded too
 (``EventHub.stop``): cancelling the lane, any adapter ``aclose`` hook and the
-sender's close share one budget, so cleanup never holds process exit open.
-Adapters are pushed by an INDEPENDENT bounded lane task owned by the hub
-(``EventHub.start()`` spawns it, ``stop()`` cancels it); ``drain()`` never
-awaits the lane, so a cooperative slow or hung adapter cannot delay native
-webhook delivery across passes. A trusted in-process adapter runs on the
-server's event loop: its ``push`` must be genuinely awaitable — blocking
-synchronous code inside ``push`` stalls the whole server, lane or not.
+sender's close share one budget; every adapter call runs on the hub's
+dedicated executor thread and is abandoned at its deadline, so even a
+cancellation-resistant ``push``/``aclose`` never holds shutdown or process
+exit open. Adapters are pushed by an INDEPENDENT bounded lane task owned by
+the hub (``EventHub.start()`` spawns it, ``stop()`` cancels it); ``drain()``
+never awaits the lane, so a cooperative slow or hung adapter cannot delay
+native webhook delivery across passes. A trusted in-process adapter runs on
+the hub's executor-thread loop (one lazily-started daemon thread per hub):
+its ``push`` must be genuinely awaitable — blocking synchronous code inside
+``push`` stalls the adapter thread, not the server; loop-bound adapter
+resources must be created on the executor loop.
 Every outcome is audited in the store (``bridge_pushed``,
 ``bridge_rejected``, ``bridge_timeout``, ``bridge_dropped``) — nothing is
 silently pretended to be reliable, and adapters do not participate in the

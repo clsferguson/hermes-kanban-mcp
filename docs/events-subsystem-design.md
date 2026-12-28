@@ -621,9 +621,13 @@ outbox are untouched.
   task (`_adapter_loop`) that flushes the pending queues on the drain cadence;
   `drain()` never awaits it, so a cooperative slow or hung adapter cannot delay
   native webhook delivery across passes. `stop()` cancels the lane (shutdown
-  is not bounded by adapter latency). A trusted in-process adapter runs on the
-  server's event loop: its `push` must be genuinely awaitable — blocking
-  synchronous code inside `push` stalls the whole server, lane or not.
+  is not bounded by adapter latency). Adapter `push`/`aclose` calls run on a
+  per-hub lazily-started daemon executor thread loop and are abandoned at
+  their shared deadline, so even a cancellation-resistant adapter cannot hold
+  shutdown or process exit open. A trusted in-process adapter: its `push` must
+  be genuinely awaitable — blocking synchronous code inside `push` stalls the
+  adapter thread, not the server; loop-bound resources belong to the executor
+  loop.
 - Outcome/ack contract: `push` returns True on acceptance (`bridge_pushed`) or
   False on refusal (`bridge_rejected`); raising adapters count as refusals.
   There is no adapter retry and no durable replay — adapters are explicitly
