@@ -37,3 +37,12 @@ class RecordingBridge:
     async def push(self, envelope: dict) -> bool:
         self.received.append(envelope)
         return self.accept
+
+
+def build_recording_adapter(context) -> RecordingBridge:
+    """Reference adapter factory (contract v1): the shipped fake wired through
+    ``HERMES_KANBAN_EVENTS_ADAPTERS=demo=hermes_kanban_mcp.events.bridge:
+    build_recording_adapter``. Third-party harnesses copy this signature:
+    take an :class:`~hermes_kanban_mcp.events.adapters.AdapterContext`,
+    return a ``name`` + ``async push(envelope) -> bool`` object."""
+    return RecordingBridge(context.name)

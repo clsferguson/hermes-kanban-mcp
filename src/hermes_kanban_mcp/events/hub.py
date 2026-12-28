@@ -12,6 +12,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from hermes_kanban_mcp.events.adapters import (
+    FLUSH_MAX_PER_TARGET,
+    BridgeTarget,
+)
 from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.store import SubscriberStore
@@ -40,7 +44,11 @@ class EventHub:
         self.base_url = base_url
         self.token = token
         self.sender = sender
-        self.bridges = list(bridges)
+        # Raw bridges keep working (design §12 migration note): every entry is
+        # normalized to a BridgeTarget with default bounds and the hub's
+        # wake-default scope; configured adapters arrive pre-scoped.
+        self.bridges = [b if isinstance(b, BridgeTarget) else BridgeTarget(b)
+                        for b in bridges]
         self.ws_factory = ws_factory
         self.latest_event_fetcher = latest_event_fetcher
         self.default_ttl = default_ttl
@@ -111,21 +119,61 @@ class EventHub:
                 self.store.enqueue(subscriber.id, envelope)
                 self._bump("enqueued")
         # Bridges are pushed asynchronously by drain(); queueing keeps _route sync.
-        scope = SubscriptionScope(boards=self.boards)
-        for bridge in self.bridges:
+        for target in self.bridges:
+            scope = target.scope or SubscriptionScope(boards=self.boards)
             if matches(scope, envelope):
-                self._pending_bridges.append((bridge, envelope))
+                self._queue_bridge(target, envelope)
+
+    def _queue_bridge(self, target: BridgeTarget, envelope: dict[str, Any]) -> None:
+        """Enqueue one envelope for a target, enforcing its pending bound.
+
+        Best-effort adapters carry no durable outbox: when the target's queue
+        is full the OLDEST pending envelope is dropped and audited, so a slow
+        adapter cannot grow the queue without limit and nothing is silently
+        lost without an audit trail (design §12.3).
+        """
+        queued = [i for i, (t, _e) in enumerate(self._pending_bridges) if t is target]
+        if len(queued) >= target.max_pending:
+            drop_at = queued[0]
+            _t, dropped = self._pending_bridges.pop(drop_at)
+            self.store.audit("-", dropped["eventId"], "bridge_dropped", None, 0,
+                             target.name)
+            self._bump("bridge_dropped")
+        self._pending_bridges.append((target, envelope))
 
     async def _flush_bridges(self) -> None:
+        """Push queued envelopes with bounded cost per drain pass.
+
+        Each push honours the target's timeout (a hung adapter is audited as
+        ``bridge_timeout``, never awaited forever) and each target flushes at
+        most ``FLUSH_MAX_PER_TARGET`` envelopes per pass, so a transient
+        adapter outage cannot block the native webhook drain below (design
+        §12.3). Outcome/ack contract: ``push`` returns True on acceptance
+        (``bridge_pushed``) or False on refusal (``bridge_rejected``); raising
+        adapters are treated as refusals. There is no adapter retry — adapters
+        are documented best-effort; the webhook outbox keeps the durable
+        at-least-once semantics.
+        """
         queued, self._pending_bridges = self._pending_bridges, []
-        for bridge, envelope in queued:
+        flushed: dict[int, int] = {}
+        for target, envelope in queued:
+            if flushed.get(id(target), 0) >= FLUSH_MAX_PER_TARGET:
+                self._pending_bridges.append((target, envelope))  # next pass
+                continue
+            flushed[id(target)] = flushed.get(id(target), 0) + 1
             try:
-                accepted = await bridge.push(envelope)  # type: ignore[attr-defined]
+                accepted = await asyncio.wait_for(target.bridge.push(envelope),  # type: ignore[arg-type]
+                                                  timeout=target.push_timeout)
+            except asyncio.TimeoutError:
+                self.store.audit("-", envelope["eventId"], "bridge_timeout", None, 0,
+                                 target.name)
+                self._bump("bridge_timeout")
+                continue
             except Exception:
                 accepted = False
             self.store.audit("-", envelope["eventId"],
                              "bridge_pushed" if accepted else "bridge_rejected",
-                             None, 0, getattr(bridge, "name", "?"))
+                             None, 0, target.name)
             self._bump("bridge_pushed" if accepted else "bridge_rejected")
 
     # --- webhook draining ---------------------------------------------------

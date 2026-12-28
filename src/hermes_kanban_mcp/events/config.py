@@ -34,6 +34,7 @@ class EventsConfig:
     refresh_window: float = DEFAULT_REFRESH_WINDOW
     drain_interval: float = DEFAULT_DRAIN_INTERVAL
     recipient_credentials: dict[str, str] = field(default_factory=dict)
+    adapter_specs: tuple = ()  # events.adapters.AdapterSpec tuple (design §12)
 
     @classmethod
     def from_env(cls, env: Optional[dict[str, str]] = None,
@@ -53,10 +54,14 @@ class EventsConfig:
         except ValueError as exc:
             raise ValueError(f"HERMES_KANBAN_EVENTS_TTL_SECONDS/REFRESH_WINDOW/DRAIN_INTERVAL: {exc}")
         credentials = _parse_credentials(env.get("HERMES_KANBAN_EVENTS_CREDENTIALS"))
+        from hermes_kanban_mcp.events.adapters import parse_adapter_specs
+
+        adapter_specs = parse_adapter_specs(env.get("HERMES_KANBAN_EVENTS_ADAPTERS"))
         return cls(enabled=enabled,
                    state_dir=env.get("HERMES_KANBAN_EVENTS_STATE_DIR") or _default_state_dir(),
                    boards=tuple(boards_raw), ttl_seconds=ttl, refresh_window=refresh,
-                   drain_interval=drain, recipient_credentials=credentials)
+                   drain_interval=drain, recipient_credentials=credentials,
+                   adapter_specs=adapter_specs)
 
     def match_credential(self, presented: str) -> Optional[str]:
         """Constant-time lookup of an operator-owned recipient credential."""

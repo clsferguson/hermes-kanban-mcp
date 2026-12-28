@@ -7,6 +7,11 @@
     "poll": "implemented; tested (kanban_events_poll tool)",
     "stream": "not advertised: no client proven to support events/stream yet (SEP-3415 push)"
   },
+  "adapters": {
+    "contract": "events/adapters.py contract v1: opt-in named factories loaded only from HERMES_KANBAN_EVENTS_ADAPTERS ([name=]module.path:callable with optional scoped filters/bounds); fail closed; no discovery, no remote code; bounded best-effort delivery (max_pending queue, per-push timeout, per-pass flush cap) audited as bridge_pushed/bridge_rejected/bridge_timeout/bridge_dropped",
+    "status": "implemented; fake/reference adapter contract-tested (tests/test_events_adapters.py); no third-party harness proven live",
+    "live_supported": []
+  },
   "clients": {
     "chatgpt": {
       "inbound_events": "webhook only (poll/stream/gap/terminated explicitly unsupported)",
@@ -14,7 +19,7 @@
         "webhook"
       ],
       "wire": "capabilities.events advertised in initialize + server/discover; events/list definitions (name/description/delivery/inputSchema/payloadSchema); events/subscribe {name, arguments, delivery:{mode,url,secret}, ttlMs?} -> {id, refreshBefore, cursor, truncated}; events/unsubscribe {name, arguments, delivery:{mode,url}} -> {}; Standard Webhooks signatures; msg_verification challenge; X-MCP-Subscription-Id correlation; TTL refreshBefore; legacy route: callback_url/subscription_id/view=state",
-      "verified": "vendor docs re-fetched 2026-12-25 (https://developers.openai.com/plugins/build/mcp-events) + ext-events beta schema; wire contract implemented and smoke-tested (tests/test_events_wire.py, CI events smoke); live same-chat test awaits operator approval",
+      "verified": "vendor docs re-fetched 2026-12-25 (https://developers.openai.com/plugins/build/mcp-events) + ext-events beta schema; wire contract implemented and smoke-tested (tests/test_events_wire.py, CI events smoke); live same-chat webhook wake verified 2026-12-27 by the operator (redacted: no domains, card ids or tokens recorded)",
       "source": "https://developers.openai.com/plugins/build/mcp-events"
     },
     "mcp_inspector": {

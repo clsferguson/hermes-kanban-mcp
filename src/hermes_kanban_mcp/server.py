@@ -1565,11 +1565,23 @@ def main(argv: Optional[list[str]] = None) -> None:
         from hermes_kanban_mcp.events.store import SubscriberStore
         from hermes_kanban_mcp.events.webhook import WebhookSender
 
+        # Opt-in third-party delivery adapters (design §12): only explicitly
+        # configured targets load; an unknown/unresolvable adapter fails
+        # startup closed (p.error), never silently drops events.
+        adapter_bridges: list = []
+        if config.adapter_specs:
+            from hermes_kanban_mcp.events.adapters import AdapterLoadError, load_adapters
+
+            try:
+                adapter_bridges = load_adapters(config.adapter_specs)
+            except AdapterLoadError as exc:
+                p.error(f"events adapters: {exc}")
         store = SubscriberStore(os.path.join(config.state_dir, "events-store.json"))
         events = EventHub(store, boards=config.boards, base_url=args.hermes_url,
                           token=client.token, sender=WebhookSender(store=store),
                           default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
-                          drain_interval=config.drain_interval)
+                          drain_interval=config.drain_interval,
+                          bridges=adapter_bridges)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),
@@ -1589,6 +1601,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     if events is not None:
         print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}",
               file=sys.stderr)
+        if adapter_bridges:
+            print("events adapters: " + ", ".join(t.name for t in adapter_bridges)
+                  + " (best-effort, bounded)", file=sys.stderr)
     if mcp_auth.enabled:
         if args.transport == "stdio":
             print("mcp auth: token set; stdio transport is unauthenticated "
