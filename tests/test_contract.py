@@ -3,6 +3,16 @@
 Opt-in. Needs hermes-agent importable (install it into a SEPARATE venv, see README) and
 HERMES_AGENT_SRC pointing at the checkout. Mirrors the upstream fixture in
 ``tests/plugins/test_kanban_dashboard_plugin.py``: bare FastAPI app + router + temp HERMES_HOME.
+
+Isolation contract (incident: an inherited worker pin made contract runs create and
+leak production fixture cards; their deletion was separate, authorized cleanup). Every Hermes storage/config/board/workspace/log pin a dispatched worker
+inherits is overridden BEFORE the first hermes_cli import, the shared Kanban root is pinned
+into a unique per-test sandbox, and ``_require_sandboxed`` proves every resolved write target
+lives inside that sandbox and is not delegation-fenced BEFORE ``init_db`` runs. HERMES_HOME
+alone does not suffice: the ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` /
+``HERMES_KANBAN_WORKSPACES_ROOT`` / ``HERMES_KANBAN_ATTACHMENTS_ROOT`` pins and the
+``HERMES_DELEGATED_CHILD_CONTEXT`` marker all outrank it in ``hermes_cli.kanban_db``
+resolution, and resolution reads the environment on every call (nothing is cached at import).
 """
 
 from __future__ import annotations
@@ -18,16 +28,78 @@ SRC = os.environ.get("HERMES_AGENT_SRC")
 pytestmark = [pytest.mark.anyio,
               pytest.mark.skipif(not SRC, reason="HERMES_AGENT_SRC not set (contract test is opt-in)")]
 
+# Worker/delegation identity keys (agent.delegation_context KANBAN_ENV_KEYS + the fence
+# marker). Removing them lifts the write fence for the sandbox; the storage pins are
+# overridden separately in _set_isolated_env.
+_IDENTITY_ENV_KEYS = (
+    "HERMES_DELEGATED_CHILD_CONTEXT",
+    "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
+    "HERMES_KANBAN_GOAL_MODE", "HERMES_KANBAN_GOAL_MAX_TURNS",
+)
 
-@pytest.fixture
-def real_app(tmp_path, monkeypatch):
-    kb = pytest.importorskip("hermes_cli.kanban_db")
-    fastapi = pytest.importorskip("fastapi")
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
+
+class SandboxEscape(RuntimeError):
+    """A resolved write target left the unique temporary test sandbox (fail-closed)."""
+
+
+def _set_isolated_env(monkeypatch, tmp_path: Path, *, board: str = "contract") -> Path:
+    """Override EVERY inherited Hermes storage/config/board/workspace/log pin and return
+    the unique sandbox root. Must run BEFORE any hermes_cli import/initialization."""
+    sandbox = tmp_path / "sandbox"
+    home = sandbox / "hermes-home"
+    root = sandbox / "kanban-root"
+    home.mkdir(parents=True)
+    root.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))                     # profile home
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))              # shared Kanban root
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(root / "kanban.db"))  # inherited live DB pin
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", board)                 # inherited board pin
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(root / "kanban" / "workspaces"))
+    monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT", str(root / "kanban" / "attachments"))
+    for key in _IDENTITY_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    kb.init_db()
+    return sandbox
+
+
+def _require_sandboxed(kb, sandbox: Path) -> dict[str, Path]:
+    """Fail-closed gate: resolve every write target, prove each lives inside the unique
+    sandbox and is unfenced, and return the resolved map. Call BEFORE first init/write."""
+    targets = {
+        "db": kb.kanban_db_path(),
+        "home": kb.kanban_home(),
+        "boards_root": kb.boards_root(),
+        "current_board": kb.current_board_path(),
+        "workspaces": kb.workspaces_root(),
+        "attachments": kb.attachments_root(),
+    }
+    root = Path(sandbox).resolve()
+    resolved: dict[str, Path] = {}
+    for name, raw in targets.items():
+        path = Path(raw).expanduser().resolve()
+        if not path.is_relative_to(root):
+            raise SandboxEscape(
+                f"contract write target {name!r} escaped sandbox: {path} not under {root}")
+        resolved[name] = path
+    from agent.delegation_context import kanban_path_is_fenced
+    for name in ("db", "home", "workspaces", "attachments"):
+        if kanban_path_is_fenced(resolved[name]):
+            raise SandboxEscape(
+                f"contract write target {name!r} is still delegation-fenced: {resolved[name]}")
+    return resolved
+
+
+def _build_contract_app(tmp_path: Path, monkeypatch, *, board: str = "contract"):
+    """Isolated bare FastAPI app + Kanban router over a fresh sandbox board."""
+    sandbox = _set_isolated_env(monkeypatch, tmp_path, board=board)
+    kb = pytest.importorskip("hermes_cli.kanban_db")  # import AFTER the env is isolated
+    fastapi = pytest.importorskip("fastapi")
+    resolved = _require_sandboxed(kb, sandbox)
+    used = Path(kb.init_db()).expanduser().resolve()
+    if used != resolved["db"]:
+        raise SandboxEscape(f"init_db used {used}, sandbox gate verified {resolved['db']}")
+    if not used.exists():
+        raise SandboxEscape(f"init_db did not create the sandbox DB at {used}")
     plugin_file = Path(SRC) / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location("hermes_kanban_mcp_contract_kanban_plugin", plugin_file)
     mod = importlib.util.module_from_spec(spec)
@@ -36,6 +108,11 @@ def real_app(tmp_path, monkeypatch):
     app = fastapi.FastAPI()
     app.include_router(mod.router, prefix="/api/plugins/kanban")
     return app
+
+
+@pytest.fixture
+def real_app(tmp_path, monkeypatch):
+    return _build_contract_app(tmp_path, monkeypatch)
 
 
 @pytest.fixture
