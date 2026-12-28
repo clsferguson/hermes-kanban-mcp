@@ -72,11 +72,16 @@ class FakeHermes:
                         delivery_mode: Optional[str] = None, chat_type: Optional[str] = None,
                         user_id: Optional[str] = None, delivery_metadata: Optional[dict[str, Any]] = None,
                         created_at: int = 1) -> None:
+        metadata = dict(delivery_metadata or {})
+        if chat_type:
+            # The real add_notify_sub mirrors a supplied chat_type into the
+            # metadata copy; the redacted view treats that copy as evidence.
+            metadata["chat_type"] = chat_type
         self.notify_subs.setdefault(task_id, []).append({
             "task_id": task_id, "platform": platform, "chat_id": chat_id, "thread_id": thread_id,
             "notifier_profile": notifier_profile, "delivery_mode": delivery_mode,
             "chat_type": chat_type, "user_id": user_id,
-            "delivery_metadata": delivery_metadata, "created_at": created_at})
+            "delivery_metadata": metadata, "created_at": created_at})
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -234,8 +239,11 @@ class FakeHermes:
         rows = []
         for s in subs[:50]:
             profile = s.get("notifier_profile") or None
-            chat_type = s.get("chat_type") or None
             metadata = s.get("delivery_metadata") or {}
+            evidenced = metadata.get("chat_type")
+            # Mirrors the corrected core: chat_type is evidence-based (the
+            # writer's metadata copy), never the stored 'dm' column default.
+            chat_type = evidenced if isinstance(evidenced, str) and evidenced.strip() else None
             rows.append({
                 "platform": str(s.get("platform") or ""),
                 "delivery_mode": s.get("delivery_mode") or None,

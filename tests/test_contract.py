@@ -4,8 +4,8 @@ Opt-in. Needs hermes-agent importable (install it into a SEPARATE venv, see READ
 HERMES_AGENT_SRC pointing at the checkout. Mirrors the upstream fixture in
 ``tests/plugins/test_kanban_dashboard_plugin.py``: bare FastAPI app + router + temp HERMES_HOME.
 
-Isolation contract (incident: an inherited worker pin made contract runs delete production
-fixture cards). Every Hermes storage/config/board/workspace/log pin a dispatched worker
+Isolation contract (incident: an inherited worker pin made contract runs create and leak
+production fixture cards). Every Hermes storage/config/board/workspace/log pin a dispatched worker
 inherits is overridden BEFORE the first hermes_cli import, the shared Kanban root is pinned
 into a unique per-test sandbox, and ``_require_sandboxed`` proves every resolved write target
 lives inside that sandbox and is not delegation-fenced BEFORE ``init_db`` runs. HERMES_HOME

@@ -430,8 +430,9 @@ async def test_notify_subs_redacted_full_payload(mcp_client, hermes):
     assert home_row["notifier_profile"] == "dev" and home_row["created_at"] == 11
     assert extra_row["matches_home"] is False and extra_row["has_thread"] is True
     assert extra_row["has_user_id"] is True
-    # "scope_id" is allowlisted (key crosses); "anchor" is not (name+value never cross).
-    assert home_row["metadata_keys"] == ["scope_id"] and home_row["metadata_other_count"] == 1
+    # The writer mirrors a supplied chat_type into metadata: allowlisted keys
+    # cross ("chat_type", "scope_id"); "anchor" reduces to the bounded count.
+    assert home_row["metadata_keys"] == ["chat_type", "scope_id"] and home_row["metadata_other_count"] == 1
     wire = json.dumps(out)
     for secret in ("HOMEC1", "SECRETCHAT", "SECRETTHREAD", "SECRETUSER", "SECRETVALUE",
                    "anchor", "S1"):
@@ -439,6 +440,26 @@ async def test_notify_subs_redacted_full_payload(mcp_client, hermes):
     assert set(home_row) == {"platform", "delivery_mode", "chat_type", "notifier_profile",
                              "matches_home", "has_thread", "has_user_id", "metadata_keys",
                              "metadata_other_count", "created_at", "partial"}
+
+
+async def test_notify_subs_implicit_default_is_not_evidence(mcp_client, hermes):
+    """FakeHermes mirrors the corrected core contract: an owner-stamped row with
+    no caller chat type reports null chat_type + partial (the stored 'dm' column
+    default is not evidence); an explicitly supplied type is verified."""
+    tid = hermes.add("t", id="T")
+    hermes.seed_notify_sub(tid, platform="telegram", chat_id="C-IMP", notifier_profile="dev",
+                           created_at=21)
+    hermes.seed_notify_sub(tid, platform="telegram", chat_id="C-EXP", notifier_profile="dev",
+                           chat_type="dm", created_at=22)
+    err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": tid})
+    assert not err, out
+    by_created = {r["created_at"]: r for r in out["subscriptions"]}
+    imp, exp = by_created[21], by_created[22]
+    assert imp["chat_type"] is None and imp["partial"] is True
+    assert imp["metadata_keys"] == []
+    assert exp["chat_type"] == "dm" and exp["partial"] is False
+    assert exp["metadata_keys"] == ["chat_type"]
+    assert out["info_partial"] is True
 
 
 async def test_notify_subs_metadata_allowlist_collapses_unknown_keys(mcp_client, hermes):
@@ -451,7 +472,8 @@ async def test_notify_subs_metadata_allowlist_collapses_unknown_keys(mcp_client,
     err, out = await call(mcp_client, "kanban_notify_subs", {"task_id": tid})
     assert not err, out
     row = out["subscriptions"][0]
-    assert row["metadata_keys"] == ["scope_id"] and row["metadata_other_count"] == 2
+    # The mirrored chat_type evidence key is allowlisted alongside scope_id.
+    assert row["metadata_keys"] == ["chat_type", "scope_id"] and row["metadata_other_count"] == 2
     wire = json.dumps(out)
     assert "anchor" not in wire and "legacy_blob" not in wire and "SECRETVALUE" not in wire
 
