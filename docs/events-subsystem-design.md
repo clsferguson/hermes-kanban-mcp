@@ -312,9 +312,10 @@ MVP (implementation card, one PR series, disabled by default):
    unsubscribe; `delivery:["webhook"]`), challenge verification, HMAC signing, SSRF-safe
    transport, retries/quota/audit, fail-closed identity (§6.1).
 6. Acceptance tests (§9) with a fake Hermes event stream and a fake authenticated receiver;
-   no live ChatGPT call until Cory approves the end-to-end test.
+   no live ChatGPT call until the operator approves the end-to-end test.
 
-Later (separate opt-in adapters, independently installable, honest capability manifest):
+Later (separate opt-in adapters, independently installable, honest capability manifest;
+the portable adapter interface itself is now specified in §12):
 - Claude Code channels bridge (TypeScript channel plugin: local stdio server pushing
   `notifications/claude/channel`; research-preview flags; no-ack drain queue).
 - Codex app-server bridge (push into a thread via `turn/start` on wake).
@@ -492,7 +493,7 @@ manufactured and Cloudflare is unchanged by this fix. Anonymous registration
 stays rejected end-to-end (verified on the wire in CI and in
 `tests/test_events_wire.py`).
 
-### 11.5 Optional MCP-level bearer auth (implemented; design input t_e6f25521 #233)
+### 11.5 Optional MCP-level bearer auth (implemented; design input from an earlier review card)
 
 The selected route is the proven NPM origin-injection pattern plus an app-side
 static verifier: a reverse proxy overwrites `Authorization` with the app bearer
@@ -533,4 +534,61 @@ required nor proven.
   initialize; valid bearer `200` + events surface; principal != `credential:*`;
   ownership isolation; legacy fail-closed; auth-disabled regression
   byte-identical; token never in stderr. Proxy-side injection probes belong to
-  the staging card (t_3124cffc), not this change.
+  the deployment staging work, not this change.
+
+## 12. Portable opt-in delivery adapters (contract v1)
+
+Implementation: `src/hermes_kanban_mcp/events/adapters.py`; contract tests:
+`tests/test_events_adapters.py`. The native webhook/poll behaviour of §4–§6 is
+unchanged; adapters are an additive, operator-opt-in fan-out for harnesses the
+ChatGPT wire does not cover (Claude Code channels, Codex app-server, Grok or any
+compatible harness, local orchestrators — none claimed live-tested).
+
+### 12.1 Configuration and loading (fail closed)
+
+- `HERMES_KANBAN_EVENTS_ADAPTERS` — comma-separated entries
+  `[name=]module.path:callable` with an optional query string
+  `?boards=a|b&task_id=t&events=glob|glob&categories=c&max_pending=N&timeout=S`.
+  Only explicitly listed adapters load: no entry-point discovery, no scanning,
+  no remote code (stdlib `importlib` import from the server's own environment).
+  Any defect — unknown module, missing/non-callable factory, bad syntax, empty
+  name, duplicate name, unknown option, non-positive bound — fails startup
+  closed with a categorized `AdapterLoadError` reason (`spec`, `import`,
+  `factory`, `build`, `contract`).
+- The factory receives `AdapterContext(name, scope, contract_version)` and must
+  return an object exposing `name: str` and `async push(envelope) -> bool`.
+  `ADAPTER_CONTRACT_VERSION` pins the interface (v1); breaking changes bump it.
+- Operator scope maps onto the existing `SubscriptionScope`/`matches`
+  narrow-filter contract (§5.3): no filters → the hub's wake-default scope
+  across configured boards (the historical bridge behaviour); any filter →
+  delivered only on match.
+
+### 12.2 Backward compatibility and migration
+
+`EventHub(bridges=[...])` raw injection is unchanged: every entry is normalized
+to a `BridgeTarget` with default bounds and the wake-default scope, sharing one
+bounded delivery path with configured adapters. No migration is required for
+existing embedders; the `events/*` wire contract, the poll tools and the webhook
+outbox are untouched.
+
+### 12.3 Delivery semantics (best-effort, bounded, audited)
+
+- Per-target in-memory pending queue, `max_pending` bound (default 64): on
+  overflow the oldest queued envelope is dropped and audited `bridge_dropped`.
+- Per-push `asyncio.wait_for` timeout (default 5 s): a hung adapter is audited
+  `bridge_timeout` and skipped; the push coroutine is cancelled.
+- Per-pass flush cap (`FLUSH_MAX_PER_TARGET` = 8 per target per drain pass):
+  the remainder stays queued for the next pass, so a transient adapter outage
+  cannot block the native webhook drain below in `drain()`.
+- Outcome/ack contract: `push` returns True on acceptance (`bridge_pushed`) or
+  False on refusal (`bridge_rejected`); raising adapters count as refusals.
+  There is no adapter retry and no durable replay — adapters are explicitly
+  best-effort in this first extension (safer than duplicating the outbox
+  protocol); the webhook outbox (§6.3) keeps at-least-once semantics. All
+  outcomes append to the store's redacted audit trail (§6.5).
+
+### 12.4 Reference fake
+
+`hermes_kanban_mcp.events.bridge:build_recording_adapter` is the shipped
+contract proof: it records accepted envelopes and `RecordingBridge` satisfies
+the `Bridge` protocol. Third-party adapters copy the same factory signature.

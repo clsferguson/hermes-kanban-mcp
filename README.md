@@ -3,9 +3,10 @@
 An MCP server for a self-hosted [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 Kanban board, through the dashboard's HTTP API (`/api/plugins/kanban/*`).
 
-It wraps every **agent-facing** route of Hermes' Kanban plugin API in 47 tools, enough for
-creating, working and debugging tickets. `tests/test_coverage.py` checks this against Hermes
-v0.23.6. A few routes are left out on purpose:
+It wraps every **agent-facing** route of Hermes' Kanban plugin API in 49 tools (47 route
+tools plus two bundled workflow-guide tools), enough for creating, working and debugging
+tickets. `tests/test_coverage.py` checks this against Hermes v0.23.6. A few routes are left
+out on purpose:
 
 - **Admin writes:** creating, updating, deleting, switching, exporting and importing boards;
   editing or auto-generating profile descriptions; changing orchestration settings. These are
@@ -326,8 +327,12 @@ matrix: `src/hermes_kanban_mcp/events/manifest.json`.
 
 **Disabled mode is the default and stays that way:** no WebSocket sockets, no outbound requests,
 no state writes, no new runtime dependencies, and the tool surface is byte-identical to the base
-set (the 47-tool v0.2.0 set plus the two bundled guide tools). `HERMES_KANBAN_TOOLS` /
-`HERMES_KANBAN_EXCLUDE_TOOLS` govern the two event tools exactly like the rest.
+set (the 47-tool v0.2.0 set plus the two bundled guide tools; 51 tools when events are
+enabled). `HERMES_KANBAN_TOOLS` / `HERMES_KANBAN_EXCLUDE_TOOLS` govern the two event tools
+exactly like the rest.
+
+Verified 2026-12-27 (operator-run live test, redacted): a ChatGPT conversation that created a
+Kanban card through this server received that card's webhook wake in the same conversation.
 
 ### Enabling
 
@@ -412,14 +417,97 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   auth values).
 - **Poll (universal fallback):** `kanban_events_poll` for tool-only clients (Claude
   connectors, Qwen Code, generic MCP clients), with the same envelopes and cursor semantics.
-- Bridges for Claude Code channels, Codex app-server and OpenCode are separate opt-in
-  adapters (see the manifest); none is claimed as tested live compatibility yet.
+- Bridges for Claude Code channels, Codex app-server, Grok/other compatible harnesses and
+  local orchestrators are opt-in delivery adapters (next section; see the manifest); none
+  is claimed as tested live compatibility yet.
 
 Event payloads carry no secrets, no full comment/log bodies and no prompt instructions —
 only a redacted <=200-char summary plus board/task/run/kind/category/cursor fields.
 `heartbeat` and run-management events are suppressed by default; `commented` is off by
 default (self-trigger loop risk). The server never acts on its own events: no auto-claim,
-no auto-approve — a wake is a notification the harness decides on.
+no auto-approve — a wake is a notification the harness decides on. When woken, fetch the
+canonical card with `kanban_show` (the payload is a minimal wake notification, never the
+source of truth).
+
+### Which credential is which (three distinct values)
+
+- `HERMES_TOKEN` — the plain Hermes dashboard session token (this server → Hermes API;
+  `HERMES_DASHBOARD_SESSION_TOKEN` on the gateway side).
+- `HERMES_KANBAN_MCP_ACCESS_TOKEN` — the optional MCP bearer gate (clients → this server;
+  >=32 chars, see "Optional MCP-level bearer auth" above).
+- `HERMES_KANBAN_EVENTS_CREDENTIALS` — legacy `name:token` recipient credentials presented
+  at `events/subscribe` for fail-closed webhook identity (design §6.1). Unrelated to the
+  two above; none of them is used for the other's hop.
+
+### Reliability semantics
+
+- **At-least-once with `eventId` dedup**: webhook delivery persists an outbox, retries with
+  bounded exponential backoff + jitter and drops-and-audits past the retry bound — duplicates
+  are possible, losses are not silent.
+- **TTL**: `ttlMs` absent → server default grant; explicit `null` → no expiry; positive → the
+  requested grant (never more). `refreshBefore` marks when to re-subscribe; expiry and
+  `events/unsubscribe` stop delivery at the next delivery-time check.
+- **Board reset**: delete+recreate restarts event ids; the tailer detects it, re-baselines the
+  cursor and emits one `kanban.board.resynced` notice — the only reconciliation available
+  through supported APIs (no upstream gap/reset control event exists).
+- **Poll cursors** persist across restarts; a cursor older than the retained window returns
+  `truncated: true`.
+
+### Portable delivery adapters (opt-in, contract v1)
+
+Third-party harness authors can plug their own callback connector into the event fan-out
+through one small versioned interface (`events/adapters.py`, design §12). The operator
+lists adapters explicitly — no plugin discovery, no automatic activation, no remote code:
+each target is a dotted `module.path:callable` imported from the server's own environment,
+and an unknown or unresolvable adapter fails startup closed:
+
+```sh
+# reference fake (records accepted envelopes; contract proof for tests)
+export HERMES_KANBAN_EVENTS_ADAPTERS=demo=hermes_kanban_mcp.events.bridge:build_recording_adapter
+# scoped example: entries are comma-separated; filters/bounds are a query string
+# (?boards=a|b&task_id=t&events=glob|glob&categories=c&max_pending=N&timeout=S)
+export HERMES_KANBAN_EVENTS_ADAPTERS=mypkg.adapter:build_adapter?task_id=t_x&events=kanban.task.completed
+```
+
+A factory receives an `AdapterContext` (name + operator scope) and returns an object with
+`name: str` and `async push(envelope) -> bool` (True = accepted; False or raising =
+refused, audited, not retried):
+
+```python
+from hermes_kanban_mcp.events.adapters import AdapterContext  # contract v1
+
+def build_adapter(context: AdapterContext):
+    class MyConnector:
+        name = context.name
+
+        async def push(self, envelope: dict) -> bool:
+            ...  # deliver to your harness; return True on acceptance
+    return MyConnector()
+```
+
+Delivery is independently bounded per adapter: a pending queue (`max_pending`, default 64;
+oldest dropped + audited on overflow), a per-push `timeout` (default 5 s) and a per-pass
+flush cap, so a transient adapter outage cannot block the native webhook drain. Every
+outcome is audited (`bridge_pushed`, `bridge_rejected`, `bridge_timeout`,
+`bridge_dropped`) — adapters are explicitly best-effort in this first extension (no durable
+replay, no retry contract); the webhook outbox keeps the at-least-once semantics. Embedded
+servers keep the existing `EventHub(bridges=[...])` injection API unchanged — raw bridges
+are normalized onto the same bounded path, so no migration is required. Contract tests:
+`tests/test_events_adapters.py`.
+
+### Limitations and troubleshooting
+
+- One JSON store under the state dir: no HA, no multi-process writers; treat it as a single
+  volume (mode 0600, atomic writes, corrupt-store-safe).
+- Webhook delivery requires a public HTTPS callback (SSRF-validated, no redirects);
+  ChatGPT supports no poll/stream control events, so webhook is its only inbound mode.
+- Events are notifications only — the server never claims, approves or runs tools on them.
+- If the events cursor stays 0 with `HERMES_KANBAN_EVENTS=1`: the optional `[events]` extra
+  (`pip install "hermes-kanban-mcp[events]"`, pulls `websockets`) is missing, or the state
+  dir is unwritable. A `401`/`-32015` on subscribe means no verified principal and no
+  recipient credential was presented. Per-subscription health: `kanban_events_list` stats
+  and `events/list` with `view: "diagnostics"` (redacted). Full design, wire reconciliation
+  and error taxonomy: `docs/events-subsystem-design.md`.
 
 ### Containers and observability
 
