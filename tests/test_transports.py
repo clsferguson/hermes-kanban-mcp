@@ -20,6 +20,7 @@ import pytest
 from mcp import Client, StdioServerParameters
 
 from hermes_kanban_mcp.client import HermesClient
+from hermes_kanban_mcp.guides import TOPICS
 from hermes_kanban_mcp.server import build_server
 
 from tests.conftest import call
@@ -269,7 +270,9 @@ async def test_streamable_http_guide_resources_and_fallback(live_fake):
         async with Client(f"http://127.0.0.1:{port}/mcp") as client:
             uris = {r.uri for r in (await client.list_resources()).resources}
             assert "kanban://guides/index" in uris
-            assert len(uris) == 6
+            # index + one resource per guide topic (version-aware: the migrated
+            # notification guide is registered alongside the five workflow guides)
+            assert len(uris) == len(TOPICS) + 1
             err, out = await call(client, "kanban_guide_list")
             assert not err and out["topics"]
     finally:
