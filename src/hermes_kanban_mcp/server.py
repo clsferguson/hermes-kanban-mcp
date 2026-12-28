@@ -133,9 +133,6 @@ _BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
     "reasoning_effort": ("kanban_edit",),
     "clear_model_override": ("kanban_edit",),
     "clear_reasoning_effort": ("kanban_edit",),
-    "result": ("kanban_complete",),
-    "summary": ("kanban_complete",),
-    "metadata": ("kanban_complete",),
 }
 
 
