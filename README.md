@@ -518,8 +518,14 @@ interpreter-exit join table — the daemon policy is local to the pool, so unrel
 keep their own daemon state — and cooperative shutdown retires the executor inside the same
 budget. A v1 adapter awaiting a future owned by the hub loop is delivered exactly once on
 that loop: ownership is decided by a depth-bounded scan of the adapter's reachable state
-before user code runs, and an abandoned resistant task is force-finished at its await point
-so it never holds the runner's exit gather open. A trusted
+before user code runs — the supported v1 ownership contract is that host-loop futures stay
+reachable through instance attributes (`__dict__` and `__slots__`) or the `push` closure's
+nonlocals, one container level deep. An invocation that already ran is never retried: ANY
+error is a refusal, so no pre-await side effect is ever repeated. Owner-first thread I/O
+runs on the hub's daemon pool (never the host default executor, which `asyncio.run` joins
+at exit), and an abandoned resistant task is force-finished at its await point by moving
+its own done-callbacks onto a fresh terminal future — borrowed awaitables keep their
+ordinary results for other consumers — so it never holds the runner's exit gather open. A trusted
 in-process adapter: its `push` must be genuinely awaitable — blocking synchronous code
 inside `push` stalls the adapter thread, not the server. Embedded servers keep the existing
 `EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the

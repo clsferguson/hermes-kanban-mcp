@@ -6,7 +6,8 @@ per-target delivery (max_pending drop-oldest + audit; abandoned pushes stay
 counted until real completion), per-push timeout isolation from the native
 webhook drain (independent adapter lane), the practical timeout cap, the
 per-pass flush cap, raw-bridge backward compatibility, owner-loop v1
-affinity repair, lane shutdown cancellation, cancellation-resistant cleanup
+ownership contract (pre-call scan, no retry replay), lane shutdown
+cancellation, cancellation-resistant cleanup
 abandonment (survives cancellation; shutdown/exit never held open),
 unrelated-thread daemon-state locality, cooperative executor retirement,
 sender close on its owning loop, EventsConfig parsing and main() wiring. No
@@ -1137,3 +1138,238 @@ def test_main_fails_closed_on_unknown_adapter(monkeypatch, capsys, tmp_path):
     with pytest.raises(SystemExit):
         srv.main([])
     assert "events adapters" in capsys.readouterr().err
+
+# --- Vera t_8e57adf7 regressions: runtime compatibility, the explicit v1
+# --- ownership contract, the compositional exit boundary and shared-waiter
+# --- hygiene (F1-F4). ---------------------------------------------------------
+
+def test_daemon_pool_completes_real_jobs():
+    """Vera F1 (t_8e57adf7): the pool-local daemon worker must complete a
+    REAL submitted job on every supported runtime. CPython 3.11-3.13 use a
+    different stdlib ``_worker`` signature and lack ``_create_worker_context``
+    (the Dockerfile target is 3.12), so the mirror must not depend on either.
+    Pinned here on the running interpreter; the full suite additionally runs
+    under CPython 3.12 itself."""
+    from hermes_kanban_mcp.events.hub import _DaemonThreadPoolExecutor
+    with _DaemonThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(lambda: (threading.current_thread().daemon, 42))
+        assert fut.result(timeout=5) == (True, 42)
+
+
+@pytest.mark.anyio
+async def test_owner_affine_slotted_adapter_is_delivered_once(tmp_path):
+    """Vera F2 (t_8e57adf7): a slotted v1 adapter — its pending owner future
+    lives in ``__slots__``, invisible to a ``__dict__``-only scan — is still
+    decided owner-first BEFORE user code: exactly one entry on the owner
+    loop, audited ``bridge_pushed``, no pre-await side effect repeated."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+
+    class SlottedOwnerBridge:
+        name = "slotted-owner"
+        __slots__ = ("ready", "calls")
+
+        def __init__(self):
+            self.calls: list = []
+            self.ready = loop.create_future()
+
+        async def push(self, envelope):
+            self.calls.append(asyncio.get_running_loop() is loop)
+            if not self.ready.done():
+                loop.call_soon(self.ready.set_result, True)
+            return await self.ready
+
+    bridge = SlottedOwnerBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub._queue_bridge(hub.bridges[0], {"eventId": "slots"})
+    await hub.start()
+    for _ in range(200):
+        if not hub._pending_bridges:
+            break
+        await asyncio.sleep(0.01)
+    outcomes = [a["outcome"] for a in store._audit]
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert bridge.calls == [True], f"owner entries: {bridge.calls}"
+    assert outcomes == ["bridge_pushed"], outcomes
+
+
+@pytest.mark.anyio
+async def test_application_runtime_error_is_not_retried_as_affinity(tmp_path):
+    """Vera F2 (t_8e57adf7): an ordinary application ``RuntimeError`` whose
+    TEXT merely mentions a different loop is a refusal, not an asyncio
+    affinity error: ownership is decided before user code, the push runs
+    once, and NO retry replays its pre-error side effects."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+
+    class SpoofBridge:
+        name = "spoof"
+        __slots__ = ("ready", "calls")
+
+        def __init__(self):
+            self.calls: list = []
+            self.ready = loop.create_future()
+
+        async def push(self, envelope):
+            self.calls.append(asyncio.get_running_loop() is loop)
+            raise RuntimeError("business validator refused: different loop selection")
+
+    bridge = SpoofBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub._queue_bridge(hub.bridges[0], {"eventId": "spoof"})
+    await hub.start()
+    for _ in range(200):
+        if not hub._pending_bridges:
+            break
+        await asyncio.sleep(0.01)
+    outcomes = [a["outcome"] for a in store._audit]
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert bridge.calls == [True], f"push ran {len(bridge.calls)} times: {bridge.calls}"
+    assert outcomes == ["bridge_rejected"], outcomes
+
+
+@pytest.mark.anyio
+async def test_abandoned_owner_push_does_not_poison_a_shared_future(tmp_path):
+    """Vera F4 (t_8e57adf7): force-finishing an abandoned owner push must
+    not complete a borrowed host future with the abandonment exception —
+    an unrelated consumer awaiting the SAME future keeps its ordinary
+    result (the future stays pending until the consumer's own loop sets
+    it)."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    shared = loop.create_future()
+    entered = asyncio.Event()
+
+    class SharedWaitBridge:
+        name = "shared-wait"
+
+        def __init__(self):
+            self.ready = loop.create_future()
+
+        async def push(self, envelope):
+            await self.ready
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return await shared
+
+    async def ordinary_consumer():
+        try:
+            return await shared
+        except BaseException as exc:
+            return type(exc).__name__
+
+    bridge = SharedWaitBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 0.4
+    hub._queue_bridge(hub.bridges[0], {"eventId": "shared"})
+    consumer = asyncio.ensure_future(ordinary_consumer())
+    await hub.start()
+    bridge.ready.set_result(None)
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await asyncio.sleep(0.05)  # the push is now suspended on the shared future
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert not shared.done(), "abandonment completed the borrowed future"
+    shared.set_result("independent-result")
+    assert await asyncio.wait_for(consumer, 2) == "independent-result"
+
+
+#: Vera F3 (t_8e57adf7) compositional exit probes, run as real subprocesses
+#: so the assertion is ACTUAL process exit, not just lifespan return. Both
+#: shapes are owner-affine (pending host future in the adapter's attributes):
+#: ``thread`` blocks in ``asyncio.to_thread`` on a never-released worker;
+#: ``child`` awaits a cancellation-resistant asyncio.Task.
+_COMPOSITIONAL_EXIT_SCRIPT = """
+import anyio
+import asyncio
+import sys
+import threading
+
+from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.server import _events_lifespan
+
+mode = sys.argv[2]
+entered = asyncio.Event()
+worker_entered = threading.Event()
+never = threading.Event()
+calls = []
+
+
+def io():
+    worker_entered.set()
+    never.wait()  # never released: fully resistant
+
+
+async def child():
+    entered.set()
+    while True:
+        try:
+            await asyncio.sleep(.012)
+        except asyncio.CancelledError:
+            pass
+
+
+class Affine:
+    name = "affine"
+    owner = None
+    ready = None
+
+    async def push(self, envelope):
+        calls.append(asyncio.get_running_loop() is Affine.owner)
+        await Affine.ready
+        if mode == "thread":
+            return await asyncio.to_thread(io)
+        if mode == "child":
+            return await asyncio.create_task(child())
+        return True
+
+
+async def main():
+    owner = asyncio.get_running_loop()
+    ready = owner.create_future()
+    Affine.owner = owner
+    Affine.ready = ready
+    adapter = Affine()
+    adapter.affinity_marker = ready
+    hub = EventHub(SubscriberStore(sys.argv[1]), boards=[],
+                   base_url="http://127.0.0.1:9",
+                   bridges=[adapter], drain_interval=.01)
+    hub.bridges[0].push_timeout = .4
+    hub._queue_bridge(hub.bridges[0], {"eventId": "boundary"})
+    async with _events_lifespan(hub)(None):
+        for _ in range(200):
+            if calls:
+                break
+            await asyncio.sleep(.003)
+        assert calls, "owner-affine push never entered"
+        ready.set_result(None)
+        gate = worker_entered if mode == "thread" else entered
+        for _ in range(200):
+            if gate.is_set():
+                break
+            await asyncio.sleep(.003)
+        await asyncio.sleep(.02)
+    print("lifespan returned", "calls=", calls)
+
+
+anyio.run(main, backend="asyncio")
+print("runner exited")
+"""
+
+
+@pytest.mark.parametrize("mode", ["thread", "child"])
+def test_owner_affine_compositional_push_exits_process(tmp_path, mode):
+    """Vera F3 (t_8e57adf7): a supported owner-affine push that blocks in
+    ``asyncio.to_thread`` or awaits a resistant child TASK must not hold
+    process exit open: its thread I/O runs on the hub's daemon pool (never
+    the host default executor), and the resistant chain is force-finished
+    at its await point without mutating borrowed awaitables."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _COMPOSITIONAL_EXIT_SCRIPT,
+         str(tmp_path / "s.json"), mode],
+        capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "lifespan returned" in proc.stdout
+    assert "runner exited" in proc.stdout
