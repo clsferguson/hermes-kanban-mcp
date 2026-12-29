@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import concurrent.futures.thread
+import contextlib
 import inspect
 import threading
 import weakref
@@ -219,8 +220,14 @@ class _AdapterExecutor:
         default executor: ``asyncio.run`` shuts the default executor down
         with ``wait=True`` at interpreter exit, so a blocked worker there
         would hold process exit open even after the hub force-finished the
-        waiting task (Vera F3, t_8e57adf7). This pool is daemon and stays out
-        of the interpreter-exit join table, so it never holds exit open."""
+        waiting task (Vera F3, t_8e57adf7). The routing is TASK-SCOPED (see
+        :func:`_push_window`): the host default executor is never
+        replaced, so unrelated host thread work keeps the configured host
+        pool and is joined at exit (Vera P1, t_bb5dc8dd finding 5). This pool
+        is daemon and stays out of the interpreter-exit join table, so it
+        never holds exit open, and :meth:`retire` shuts it down inside the
+        stop lifecycle even when no adapter loop was ever started (Vera P2,
+        t_bb5dc8dd finding 5)."""
         with self._lock:
             if self._pool is None:
                 self._pool = _DaemonThreadPoolExecutor()
@@ -254,13 +261,19 @@ class _AdapterExecutor:
         """
         with self._lock:
             loop, pool, thread = self._loop, self._pool, self._thread
-            if loop is None:
-                return True
             self._loop = None
             self._pool = None
             self._thread = None
         if pool is not None:
+            # A pool created WITHOUT an adapter loop (owner-first thread I/O
+            # only) still retires here: every stopped hub retires its idle
+            # workers inside the stop lifecycle (Vera P2, t_bb5dc8dd finding
+            # 5). Idle workers exit on the shutdown sentinel; a worker blocked
+            # in adapter I/O is daemonized and out of the join table, so exit
+            # is never held open.
             pool.shutdown(wait=False)
+        if loop is None:
+            return True
         try:
             # One extra loop round: the best-effort cancel in _await_bounded
             # queues its cancellation wakeup during this round, and a task's
@@ -312,30 +325,95 @@ async def _await_bounded(fut: Any, timeout: float):
         return True, None, exc
 
 
-async def _await_bounded_task(coro: Any, timeout: float):
-    """Await one host-loop coroutine bounded by ``timeout`` seconds.
+async def _await_bounded_task(aw: Any, timeout: float,
+                              owned_provider: Optional[Callable[[], set]] = None):
+    """Await one host-loop awaitable bounded by ``timeout`` seconds.
 
     Returns ``(completed, value, error, task)``. ``completed=False`` means the
     deadline expired: the task is force-finished (see
-    :func:`_force_finish_owner_task`) and abandoned, so the caller is never
-    held past its budget AND the abandoned task never holds the runner's exit
-    gather open (Vera P1, t_6d6e0583 finding 1). A caller cancelled while
-    waiting force-finishes the task the same way before propagating
-    ``CancelledError``.
-    """
-    task = asyncio.ensure_future(coro)
+    :func:`_force_finish_owner_task`) together with its owned push children
+    (``owned_provider()``) and abandoned, so the caller is never held past its
+    budget AND neither the task nor its children hold the runner's exit gather
+    open (Vera P1, t_6d6e0583 finding 1; Vera P1, t_bb5dc8dd finding 3). A
+    caller cancelled while waiting force-finishes the same way before
+    propagating ``CancelledError``. ``owned_provider`` computes the set of
+    tasks created inside the push window at abandonment time; ``None`` keeps
+    the legacy contract (any task edge is detached recursively)."""
+    task = aw if isinstance(aw, asyncio.Task) else asyncio.ensure_future(aw)
+
+    def _owned() -> Optional[set]:
+        return owned_provider() if owned_provider is not None else None
+
     try:
         done, _pending = await asyncio.wait({task}, timeout=max(0.0, timeout))
     except asyncio.CancelledError:
-        await _force_finish_owner_task(task)
+        await _force_finish_owner_task(task, _owned())
         raise
     if not done:
-        await _force_finish_owner_task(task)
+        await _force_finish_owner_task(task, _owned())
         return False, None, None, task
     try:
         return True, task.result(), None, task
     except BaseException as exc:
         return True, None, exc, task
+
+
+@contextlib.contextmanager
+def _push_window(loop: asyncio.AbstractEventLoop, task: asyncio.Task,
+                 pool: "_DaemonThreadPoolExecutor"):
+    """Scope one owner-first push window (Vera P1, t_bb5dc8dd findings 3
+    and 5).
+
+    ``task``'s OWN default-executor thread I/O (``asyncio.to_thread`` /
+    ``run_in_executor(None, ...)``) is routed to the hub's daemon pool
+    without replacing the host default for other tasks — unrelated host
+    thread work keeps the configured host executor, which ``asyncio.run``
+    joins at exit. Tasks created during the window record their creator, so
+    the abandonment boundary can tell the push's OWNED children (creator
+    chain rooted at ``task``) from borrowed awaitables and from concurrent
+    hub machinery (e.g. ``wait_for`` internals of the drain loop): an await
+    edge or mere co-occurrence in time does not establish ownership.
+
+    Yields the creator map. A loop whose ``run_in_executor``/``create_task``
+    are not settable instance attributes (uvloop) falls back to the bounded
+    default-executor swap with an empty creator map (creation-window
+    ownership only; documented residual)."""
+    creators: dict = {}
+    saved_run = loop.run_in_executor
+    saved_create = loop.create_task
+
+    def _scoped(executor, func, *args,
+                _saved=saved_run, _pool=pool, _task=task):
+        if executor is None and asyncio.current_task() is _task:
+            executor = _pool
+        return _saved(executor, func, *args)
+
+    def _tracked_create(coro, *args, _saved=saved_create, **kwargs):
+        created = _saved(coro, *args, **kwargs)
+        creator = asyncio.current_task()
+        if creator is not None:
+            creators[created] = creator
+        return created
+
+    try:
+        loop.run_in_executor = _scoped
+        loop.create_task = _tracked_create
+    except (AttributeError, TypeError):
+        saved_executor = getattr(loop, "_default_executor", None)
+        loop.set_default_executor(pool)
+        try:
+            yield creators
+        finally:
+            loop.set_default_executor(
+                saved_executor if saved_executor is not None
+                else concurrent.futures.ThreadPoolExecutor(
+                    thread_name_prefix="asyncio"))
+        return
+    try:
+        yield creators
+    finally:
+        loop.run_in_executor = saved_run
+        loop.create_task = saved_create
 
 
 class _ExitAbandonment(BaseException):
@@ -351,81 +429,116 @@ class _ExitAbandonment(BaseException):
     in adapter code must not swallow it either."""
 
 
-def _detach_await_chain(task: asyncio.Task, touched: list,
-                        seen: Optional[set] = None) -> None:
-    """Complete ``task`` at its CURRENT await point WITHOUT mutating anything
-    it awaits (Vera F3/F4, t_8e57adf7).
+def _move_task_callbacks(task: asyncio.Task, edge: Any) -> bool:
+    """Move ``task``'s OWN done-callbacks registered on ``edge`` onto a fresh
+    terminal future woken with :class:`_ExitAbandonment`.
 
-    ``Task.set_exception`` is unsupported on CPython Tasks, and completing a
-    borrowed future would hand the abandonment exception to ANOTHER consumer
-    of that same future (F4). Instead the task's OWN done-callbacks are moved
-    onto a fresh terminal future: the borrowed awaitable stays untouched and
-    pending for everyone else, while the task wakes with
-    :class:`_ExitAbandonment` exactly as if its await had failed. A Task
-    waiter (an adapter's resistant child task) is detached recursively; its
-    completion wakes the parent through the callback the parent had registered
-    on it. Detached children are appended to ``touched`` so the caller can
-    retrieve their exceptions."""
-    if seen is None:
-        seen = set()
-    while True:
-        fut = getattr(task, "_fut_waiter", None)
-        if fut is None or fut.done() or fut is task or id(fut) in seen:
-            return
-        seen.add(id(fut))
-        if isinstance(fut, asyncio.Task):
-            if fut not in touched:
-                touched.append(fut)
-            task = fut
-            continue
-        # Plain borrowed future: move THIS task's own done-callbacks onto a
-        # fresh terminal future. CPython C futures rebuild their callback
-        # tuples per access and remove only by the bare callback (raising
-        # TypeError once the list empties), so match on ``__self__`` and
-        # remove by function, tolerating that TypeError.
-        entries = []
-        for entry in getattr(fut, "_callbacks", None) or ():
-            callback, context = entry if isinstance(entry, tuple) else (entry, None)
-            if getattr(callback, "__self__", None) is task:
-                entries.append((callback, context))
-        if not entries:
-            return  # nothing of ours registered: last resort, abandon as-is
-        fresh = asyncio.get_running_loop().create_future()
-        for callback, context in entries:
+    The edge itself is never completed: a borrowed awaitable keeps its
+    ordinary result for other consumers (Vera F4, t_8e57adf7). CPython C
+    futures rebuild their callback tuples per access and remove only by the
+    bare callback (raising ``TypeError`` once the list empties), so match on
+    ``__self__`` and remove by function, tolerating that ``TypeError``.
+    Returns ``False`` when nothing of ours is registered (last resort: the
+    caller abandons the task as-is)."""
+    entries = []
+    for entry in getattr(edge, "_callbacks", None) or ():
+        callback, context = entry if isinstance(entry, tuple) else (entry, None)
+        if getattr(callback, "__self__", None) is task:
+            entries.append((callback, context))
+    if not entries:
+        return False
+    fresh = asyncio.get_running_loop().create_future()
+    for callback, context in entries:
+        try:
+            edge.remove_done_callback(callback)
+        except TypeError:
+            pass  # CPython raises only after emptying the callback list
+        if context is None:
+            fresh.add_done_callback(callback)
+        else:
+            fresh.add_done_callback(callback, context=context)
+
+    def _retrieve(fut: Any) -> None:
+        # Retrieval-only guard: an edge we detached may still complete with
+        # an exception nobody else observes (e.g. a shield outer woken by its
+        # owned child's abandonment) — retrieve it quietly so GC never logs
+        # ``Future exception was never retrieved`` (Vera P1, t_bb5dc8dd).
+        if not fut.cancelled():
             try:
-                fut.remove_done_callback(callback)
-            except TypeError:
-                pass  # CPython raises only after emptying the callback list
-            if context is None:
-                fresh.add_done_callback(callback)
-            else:
-                fresh.add_done_callback(callback, context=context)
-        fresh.set_exception(_ExitAbandonment())
+                fut.exception()
+            except Exception:
+                pass
+
+    edge.add_done_callback(_retrieve)
+    fresh.set_exception(_ExitAbandonment())
+    return True
+
+
+def _detach_await_chain(task: asyncio.Task, touched: list,
+                        owned: Optional[set] = None) -> None:
+    """Complete ``task`` at its CURRENT await point WITHOUT mutating anything
+    it awaits (Vera F3/F4, t_8e57adf7; Vera P1, t_bb5dc8dd finding 2).
+
+    An await edge does NOT establish ownership: only tasks created inside the
+    push window (``owned``) are the push's children and are detached
+    recursively here — their completion wakes the parent through the callback
+    the parent had registered on them. Every other pending edge is BORROWED:
+    a borrowed Task or a shared plain future stays untouched and pending for
+    its own consumers, while THIS task's own done-callbacks are moved onto a
+    fresh terminal future so it wakes with :class:`_ExitAbandonment` exactly
+    as if its await had failed. ``owned=None`` keeps the legacy contract (any
+    task edge is detached recursively). Detached children are appended to
+    ``touched`` so the caller can retrieve their exceptions."""
+    seen: set = set()
+    while True:
+        edge = getattr(task, "_fut_waiter", None)
+        if edge is None or edge.done() or edge is task or id(edge) in seen:
+            return
+        seen.add(id(edge))
+        if isinstance(edge, asyncio.Task) and (owned is None or edge in owned):
+            if edge not in touched:
+                touched.append(edge)
+            task = edge
+            continue
+        _move_task_callbacks(task, edge)
         return
 
 
 async def _force_finish_owner_task(task: asyncio.Task,
+                                   owned: Optional[set] = None,
                                    rounds: int = 32) -> bool:
     """Complete one abandoned owner-loop task so exit never waits on it.
 
-    Best-effort cancel first (cooperative cleanup runs), then detach the
-    task's await chain on each bounded round (see :func:`_detach_await_chain`),
-    yielding between rounds so a swallowing adapter re-awaits and receives
-    the next detachment. Completed tasks have their exceptions retrieved, so
-    abandonment never logs ``Task exception was never retrieved``. Returns
-    whether the task completed; a task that catches the terminal exception
-    too is abandoned as-is (last resort, documented in
-    :meth:`EventHub.stop`)."""
+    Cooperative cancel first — UNLESS the task is suspended on a BORROWED
+    (unowned) pending awaitable, which the cancel must never reach:
+    ``Task.cancel()`` cancels the future the task awaits, and a borrowed
+    shared future would hand ``CancelledError`` to its other consumers (Vera
+    P1, t_bb5dc8dd finding 2: an await edge does not establish ownership).
+    Then detach the task's await chain AND every owned push child at their
+    await points (see :func:`_detach_await_chain`), yielding between rounds so
+    a swallowing adapter re-awaits and receives the next detachment. Completed
+    tasks have their exceptions retrieved, so abandonment never logs ``Task
+    exception was never retrieved``. Returns whether the task completed; a
+    task that catches the terminal exception too is abandoned as-is (last
+    resort, documented in :meth:`EventHub.stop`)."""
     if task.done():
         return True
-    task.cancel()
+    edge = getattr(task, "_fut_waiter", None)
+    borrowed_edge = (edge is not None and not edge.done() and edge is not task
+                     and owned is not None and edge not in owned)
+    if not borrowed_edge:
+        task.cancel()
     touched: list = []
+    children = list(owned) if owned else []
     for _ in range(rounds):
         if task.done() and all(child.done() for child in touched):
             break
-        _detach_await_chain(task, touched)
+        _detach_await_chain(task, touched, owned)
+        for child in children:
+            if not child.done():
+                _detach_await_chain(child, touched, owned)
         await asyncio.sleep(0)
-    for candidate in [task, *touched]:
+    for candidate in [task, *touched, *children]:
         if candidate.done() and not candidate.cancelled():
             try:
                 candidate.exception()  # mark retrieved: no GC warning
@@ -438,18 +551,32 @@ def _bridge_state_values(bridge: Any) -> list:
     """Every value the bridge's reachable state can hold: instance
     ``__dict__`` values, ``__slots__`` values across the whole MRO (Vera F2,
     t_8e57adf7: a slotted adapter's future is invisible to a dict-only scan)
-    and ``push``'s closure nonlocals."""
+    and ``push``'s closure nonlocals.
+
+    ``__slots__`` declarations are normalized (Vera P2, t_bb5dc8dd finding
+    4): a single-string declaration (``__slots__ = "ready"``) would otherwise
+    be iterated character by character, and private slot names are stored
+    mangled (``_ClassName__pending``), so both the declared name and its
+    per-class mangled form are probed."""
     values: list = []
     try:
         values.extend(getattr(bridge, "__dict__", {}).values())
     except Exception:
         pass
     for klass in type(bridge).__mro__:
-        for slot in getattr(klass, "__slots__", ()) or ():
-            try:
-                values.append(getattr(bridge, slot))
-            except AttributeError:
-                pass
+        slots = getattr(klass, "__slots__", ()) or ()
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            names = [slot]
+            if (isinstance(slot, str) and slot.startswith("__")
+                    and not slot.endswith("__")):
+                names.append("_" + klass.__name__ + slot)
+            for name in names:
+                try:
+                    values.append(getattr(bridge, name))
+                except AttributeError:
+                    pass
     push = getattr(bridge, "push", None)
     if callable(push):
         try:
@@ -489,7 +616,14 @@ def _holds_pending_owner_future(bridge: Any,
     host-loop-owned futures must keep them reachable through instance state
     or ``push``'s closure. Ownership is decided BEFORE invoking user code, so
     an owner-affine push is delivered exactly once on its owning loop and no
-    pre-await side effect is ever repeated."""
+    pre-await side effect is ever repeated. Supported slot declarations are
+    normalized and mangled per class (Vera P2, t_bb5dc8dd finding 4).
+
+    Tasks created INSIDE the push window are the push's owned children: an
+    abandonment force-finishes them too so they never hold the runner's exit
+    gather open (Vera P1, t_bb5dc8dd finding 3). Awaitables created BEFORE
+    the window are borrowed: the cancellation boundary preserves them — an
+    await edge does not establish ownership (Vera P1, t_bb5dc8dd finding 2)."""
     return _scan_for_owner_future(_bridge_state_values(bridge), loop, 1)
 
 
@@ -771,9 +905,17 @@ class EventHub:
         t_8e57adf7). An invocation that already ran is never retried: ANY
         error is a refusal, so no pre-await side effect is ever repeated.
         Abandoned resistant owner tasks are detached at their await points
-        without mutating borrowed awaitables, so they never hold the runner's
-        exit gather open (Vera F3/F4, t_8e57adf7); owner-first thread I/O
-        lands on the hub's daemon pool, never on the host default executor.
+        and their push-owned children (tasks created inside the window) are
+        force-finished likewise, while borrowed awaitables created before the
+        window are preserved at the cancellation boundary without mutation, so
+        neither they nor the children hold the runner's exit gather open
+        (Vera F3/F4, t_8e57adf7; Vera P1, t_bb5dc8dd findings 2-3).
+        Owner-first thread I/O is routed to the hub's daemon pool through a
+        task-scoped ``run_in_executor`` interception — the host default
+        executor is never replaced, so unrelated host thread work keeps the
+        configured host pool and is joined at exit (Vera P1, t_bb5dc8dd
+        finding 5). A push-originated ``CancelledError`` settles as an audited
+        refusal and the lane survives (Vera P2, t_bb5dc8dd finding 6).
         Outcome/ack
         contract: ``push`` returns True on acceptance (``bridge_pushed``) or
         False on refusal (``bridge_rejected``); raising adapters are treated as
@@ -801,30 +943,57 @@ class EventHub:
                 # on this loop inside its bounded budget, so the cross-loop
                 # rejection never happens and no pre-await side effect is
                 # repeated (Vera P1, t_6d6e0583 finding 2; Vera F2,
-                # t_8e57adf7). Thread I/O the push delegates runs on the hub's
-                # daemon pool, never the host default executor: asyncio.run
-                # shuts the default executor down with wait=True at exit, so
-                # a blocked worker there would hold process exit open even
-                # after the force-finish (Vera F3, t_8e57adf7). An abandoned
-                # resistant task is detached at its await point, so it never
-                # holds the runner's exit gather open either.
-                saved_executor = getattr(loop, "_default_executor", None)
-                loop.set_default_executor(self._executor.pool)
-                try:
-                    completed, accepted, error, _handle = await _await_bounded_task(
-                        self._tracked_push(target.bridge, envelope, tracker),
-                        target.push_timeout)
-                except asyncio.CancelledError:
-                    # cancelled mid-push: settle NOW — the abandoned work
-                    # belongs to this lifecycle and must not be replayed by a
-                    # restart (Vera P2, t_6d6e0583 finding 3).
-                    self._retire_push(target, envelope)
-                    raise
-                finally:
-                    loop.set_default_executor(
-                        saved_executor if saved_executor is not None
-                        else concurrent.futures.ThreadPoolExecutor(
-                            thread_name_prefix="asyncio"))
+                # t_8e57adf7).
+                #
+                # Thread I/O the push itself delegates runs on the hub's
+                # daemon pool through a TASK-SCOPED ``run_in_executor``
+                # interception: the host default executor is never replaced,
+                # so unrelated ``asyncio.to_thread`` work stays on the
+                # configured host pool and is joined at exit (Vera P1,
+                # t_bb5dc8dd finding 5).
+                #
+                # Tasks created inside the push window are the push's OWNED
+                # children: an abandonment force-finishes them at their await
+                # points too, so neither they nor the resistant parent hold
+                # the runner's exit gather open (Vera P1, t_bb5dc8dd finding
+                # 3). Borrowed awaitables created before the window are
+                # preserved at the cancellation boundary — an await edge does
+                # not establish ownership (Vera P1, t_bb5dc8dd finding 2).
+                before = asyncio.all_tasks()
+                push_task = asyncio.ensure_future(
+                    self._tracked_push(target.bridge, envelope, tracker))
+
+                with _push_window(loop, push_task,
+                                  self._executor.pool) as creators:
+
+                    def _owned_children(_before=before, _task=push_task,
+                                        _creators=creators):
+                        candidates = {t for t in asyncio.all_tasks()
+                                      if t not in _before and t is not _task}
+                        if not _creators:
+                            return candidates
+                        owned: set = set()
+                        frontier = [_task]
+                        while frontier:
+                            parent = frontier.pop()
+                            for t in candidates:
+                                if t in owned:
+                                    continue
+                                if _creators.get(t) is parent:
+                                    owned.add(t)
+                                    frontier.append(t)
+                        return owned
+
+                    try:
+                        completed, accepted, error, _handle = await _await_bounded_task(
+                            push_task, target.push_timeout,
+                            owned_provider=_owned_children)
+                    except asyncio.CancelledError:
+                        # cancelled mid-push: settle NOW — the abandoned work
+                        # belongs to this lifecycle and must not be replayed by a
+                        # restart (Vera P2, t_6d6e0583 finding 3).
+                        self._retire_push(target, envelope)
+                        raise
                 if not completed:
                     outcome = "bridge_timeout"
                     outstanding = tracker
@@ -832,8 +1001,13 @@ class EventHub:
                     outcome = "bridge_pushed" if accepted else "bridge_rejected"
                     self._retire_push(target, envelope)
                 elif isinstance(error, asyncio.CancelledError):
+                    # Push-originated cancellation settles as an audited
+                    # refusal and the lane SURVIVES (Vera P2, t_bb5dc8dd
+                    # finding 6): only ``stop()`` cancelling the lane itself
+                    # ends the lane; a cancelled push must not strand the next
+                    # healthy envelope without an audit.
+                    outcome = "bridge_rejected"
                     self._retire_push(target, envelope)
-                    raise error
                 else:
                     outcome = "bridge_rejected"
                     self._retire_push(target, envelope)
@@ -853,8 +1027,10 @@ class EventHub:
                     outcome = "bridge_pushed" if accepted else "bridge_rejected"
                     self._retire_push(target, envelope)
                 elif completed and isinstance(error, asyncio.CancelledError):
+                    # Push-originated cancellation: audited refusal, the lane
+                    # survives (Vera P2, t_bb5dc8dd finding 6).
+                    outcome = "bridge_rejected"
                     self._retire_push(target, envelope)
-                    raise error
                 elif completed:
                     # ANY error after invocation is a refusal (Vera F2,
                     # t_8e57adf7): error text is not permission to retry — a

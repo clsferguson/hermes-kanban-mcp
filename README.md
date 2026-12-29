@@ -515,17 +515,25 @@ calls run on a per-hub daemon executor thread and are abandoned at their shared 
 deadline, so even a cancellation-resistant adapter never holds shutdown or process exit
 open. Adapter thread I/O (`asyncio.to_thread`) runs on daemon pool workers kept out of the
 interpreter-exit join table — the daemon policy is local to the pool, so unrelated threads
-keep their own daemon state — and cooperative shutdown retires the executor inside the same
-budget. A v1 adapter awaiting a future owned by the hub loop is delivered exactly once on
+keep their own daemon state — and cooperative shutdown retires the executor (including a
+pool created without an adapter loop) inside the same budget. A v1 adapter awaiting a
+future owned by the hub loop is delivered exactly once on
 that loop: ownership is decided by a depth-bounded scan of the adapter's reachable state
 before user code runs — the supported v1 ownership contract is that host-loop futures stay
-reachable through instance attributes (`__dict__` and `__slots__`) or the `push` closure's
+reachable through instance attributes (`__dict__` and `__slots__`, single-string
+declarations normalized and private names mangled per class) or the `push` closure's
 nonlocals, one container level deep. An invocation that already ran is never retried: ANY
 error is a refusal, so no pre-await side effect is ever repeated. Owner-first thread I/O
-runs on the hub's daemon pool (never the host default executor, which `asyncio.run` joins
-at exit), and an abandoned resistant task is force-finished at its await point by moving
-its own done-callbacks onto a fresh terminal future — borrowed awaitables keep their
-ordinary results for other consumers — so it never holds the runner's exit gather open. A trusted
+is routed to the hub's daemon pool through a task-scoped `run_in_executor` interception:
+the host default executor is never replaced, so unrelated host thread work keeps the
+configured host pool and is joined by `asyncio.run` at exit. Tasks created inside the push
+window are the push's owned children: an abandoned resistant owner task and its children
+are force-finished at their await points by moving their own done-callbacks onto a fresh
+terminal future, while borrowed awaitables created before the window are preserved at the
+cancellation boundary (an await edge does not establish ownership) and keep their ordinary
+results for other consumers. A push-originated `CancelledError` settles as an audited
+`bridge_rejected` refusal and the shared lane survives; only `stop()` cancels the lane
+itself. A trusted
 in-process adapter: its `push` must be genuinely awaitable — blocking synchronous code
 inside `push` stalls the adapter thread, not the server. Embedded servers keep the existing
 `EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the

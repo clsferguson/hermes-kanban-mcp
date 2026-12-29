@@ -17,6 +17,7 @@ external services or provider credentials.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import subprocess
 import sys
 import threading
@@ -1323,6 +1324,8 @@ class Affine:
             return await asyncio.to_thread(io)
         if mode == "child":
             return await asyncio.create_task(child())
+        if mode == "shielded":
+            return await asyncio.shield(asyncio.create_task(child()))
         return True
 
 
@@ -1359,13 +1362,15 @@ print("runner exited")
 """
 
 
-@pytest.mark.parametrize("mode", ["thread", "child"])
+@pytest.mark.parametrize("mode", ["thread", "child", "shielded"])
 def test_owner_affine_compositional_push_exits_process(tmp_path, mode):
     """Vera F3 (t_8e57adf7): a supported owner-affine push that blocks in
-    ``asyncio.to_thread`` or awaits a resistant child TASK must not hold
-    process exit open: its thread I/O runs on the hub's daemon pool (never
-    the host default executor), and the resistant chain is force-finished
-    at its await point without mutating borrowed awaitables."""
+    ``asyncio.to_thread`` or awaits/shields a resistant child TASK must not
+    hold process exit open: its thread I/O runs on the hub's daemon pool
+    (never the host default executor), and the resistant chain is
+    force-finished at its await point without mutating borrowed awaitables
+    (Vera P1, t_bb5dc8dd finding 3: the shielded child is a push-owned
+    child, completed at the abandonment boundary)."""
     proc = subprocess.run(
         [sys.executable, "-c", _COMPOSITIONAL_EXIT_SCRIPT,
          str(tmp_path / "s.json"), mode],
@@ -1373,3 +1378,346 @@ def test_owner_affine_compositional_push_exits_process(tmp_path, mode):
     assert proc.returncode == 0, proc.stderr
     assert "lifespan returned" in proc.stdout
     assert "runner exited" in proc.stdout
+
+
+# --- Vera t_bb5dc8dd regressions: host-thread scoping, borrowed-outcome
+# --- preservation, shielded-child exit, supported slot owner-selection,
+# --- owner-only pool retirement and push-cancellation lane survival. --------
+
+@pytest.mark.anyio
+async def test_unrelated_host_thread_work_is_not_intercepted(tmp_path):
+    """Vera P1 (t_bb5dc8dd finding 1): the owner-first push window must NOT
+    replace the host default executor. Unrelated ``asyncio.to_thread`` work
+    submitted while the affine push awaits runs on the configured host pool
+    (which ``asyncio.run`` joins at exit), while the adapter's OWN thread I/O
+    stays on the hub's daemon pool."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    host = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="native-fixture")
+    loop.set_default_executor(host)
+    entered = asyncio.Event()
+    worker_names: dict = {}
+    release = threading.Event()
+
+    def native_work():
+        worker_names["native"] = threading.current_thread().name
+        release.wait(5)
+        return True
+
+    class AffineBridge:
+        name = "affine"
+
+        def __init__(self):
+            self.ready = loop.create_future()
+            self.hold = loop.create_future()
+
+        async def push(self, envelope):
+            entered.set()
+            await self.ready
+            await asyncio.to_thread(
+                lambda: worker_names.setdefault("adapter",
+                                                threading.current_thread().name))
+            await self.hold  # keep the window open for the unrelated work
+            return True
+
+    bridge = AffineBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 3
+    hub._queue_bridge(hub.bridges[0], {"eventId": "x"})
+    await hub.start()
+    try:
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set(), "owner-affine push never entered"
+        bridge.ready.set_result(None)
+        for _ in range(200):
+            if "adapter" in worker_names:
+                break
+            await asyncio.sleep(0.01)
+        assert worker_names.get("adapter", "").startswith("kanban-events-io"), (
+            f"adapter thread I/O left the hub pool: {worker_names}")
+        unrelated = asyncio.create_task(asyncio.to_thread(native_work))
+        for _ in range(200):
+            if "native" in worker_names:
+                break
+            await asyncio.sleep(0.01)
+        assert "native" in worker_names, "unrelated worker never started"
+        assert loop._default_executor is host, (
+            "the push window replaced the host default executor")
+        assert worker_names["native"].startswith("native-fixture"), (
+            f"unrelated host thread work was intercepted: {worker_names}")
+        release.set()
+        assert await asyncio.wait_for(unrelated, 2)
+        bridge.hold.set_result(None)
+        for _ in range(200):
+            if store._audit:
+                break
+            await asyncio.sleep(0.01)
+        assert [a["outcome"] for a in store._audit] == ["bridge_pushed"]
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+        assert loop._default_executor is host
+    finally:
+        if not bridge.hold.done():
+            bridge.hold.set_result(None)
+        host.shutdown(wait=True)
+
+
+@pytest.mark.anyio
+async def test_borrowed_task_outcome_is_preserved(tmp_path):
+    """Vera P1 (t_bb5dc8dd finding 2, borrowed_task): abandoning an
+    owner-affine push that awaits an independently created
+    cancellation-resistant Task must NOT force-finish the borrowed task with
+    the abandonment exception — its own observer receives its ordinary
+    result. An await edge does not establish ownership."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    release = asyncio.Event()
+
+    async def independent():
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+        return "independent-result"
+
+    borrowed = asyncio.create_task(independent())  # created BEFORE the window
+
+    class AffineBridge:
+        name = "affine"
+
+        def __init__(self):
+            self.ready = loop.create_future()
+            self.calls = 0
+
+        async def push(self, envelope):
+            self.calls += 1
+            await self.ready
+            return await borrowed
+
+    bridge = AffineBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 0.05
+    hub._queue_bridge(hub.bridges[0], {"eventId": "x"})
+    await hub.start()
+    try:
+        for _ in range(200):
+            if bridge.calls:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge.calls == 1, f"push entries: {bridge.calls}"
+        bridge.ready.set_result(None)
+        for _ in range(200):
+            if store._audit:
+                break
+            await asyncio.sleep(0.01)
+        assert [a["outcome"] for a in store._audit] == ["bridge_timeout"]
+        assert not borrowed.done(), "the borrowed task was force-finished"
+        release.set()
+        assert await asyncio.wait_for(borrowed, 2) == "independent-result"
+    finally:
+        if not borrowed.done():
+            release.set()
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+
+
+@pytest.mark.anyio
+async def test_borrowed_future_is_not_cancelled_by_stop(tmp_path):
+    """Vera P1 (t_bb5dc8dd finding 2, borrowed_future): a shared pending
+    future the push awaits directly must survive the owner task's
+    cancellation at stop — the first ``task.cancel()`` must not cancel an
+    awaited borrowed future; its other consumer receives the ordinary
+    result."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    shared = loop.create_future()
+
+    async def other_consumer():
+        return await shared
+
+    other = asyncio.create_task(other_consumer())
+    await asyncio.sleep(0)  # the consumer is now awaiting the shared future
+
+    class AffineBridge:
+        name = "affine"
+
+        def __init__(self):
+            self.ready = loop.create_future()
+            self.calls = 0
+
+        async def push(self, envelope):
+            self.calls += 1
+            await self.ready
+            return await shared
+
+    bridge = AffineBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 2
+    hub._queue_bridge(hub.bridges[0], {"eventId": "x"})
+    await hub.start()
+    try:
+        for _ in range(200):
+            if bridge.calls:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge.calls == 1, f"push entries: {bridge.calls}"
+        bridge.ready.set_result(None)
+        await asyncio.sleep(0.05)  # the push is suspended on the shared future
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+        assert not shared.cancelled(), "stop cancelled the borrowed future"
+        assert not other.done()
+        shared.set_result("independent-result")
+        assert await asyncio.wait_for(other, 2) == "independent-result"
+    finally:
+        if not shared.done():
+            shared.set_result("independent-result")
+
+
+@pytest.mark.parametrize("slots,attr", [
+    ("ready", "ready"),                      # single-string public slot
+    (("__pending",), "__pending"),           # tuple private (mangled) slot
+    ("__pending", "__pending"),              # single-string private slot
+    ("__pending__", "__pending__"),          # dunder slot: never mangled
+])
+@pytest.mark.anyio
+async def test_supported_slot_forms_are_owner_selected(tmp_path, slots, attr):
+    """Vera P2 (t_bb5dc8dd finding 4): ordinary supported slot declarations —
+    single-string ``__slots__`` and private (mangled) slot names — are
+    selected owner-first exactly like tuple-public slots: one entry on the
+    owner loop, audited ``bridge_pushed``, no pre-await side effect repeated.
+    The dunder case pins that mangling is never applied to ``__x__`` names."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    marker = loop.create_future()
+    calls: list = []
+    name = ("_SlotAffine" + attr
+            if attr.startswith("__") and not attr.endswith("__") else attr)
+
+    async def push(self, envelope):
+        calls.append(asyncio.get_running_loop() is loop)
+        await getattr(self, name)
+        return True
+
+    cls = type("SlotAffine", (), {"name": "slot-affine", "__slots__": slots,
+                                  "push": push})
+    adapter = cls()
+    setattr(adapter, name, marker)
+    hub = _hub(store, bridges=[adapter], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 2
+    hub._queue_bridge(hub.bridges[0], {"eventId": "slots"})
+    await hub.start()
+    try:
+        for _ in range(200):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        marker.set_result(None)
+        for _ in range(200):
+            if store._audit:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == [True], f"owner entries: {calls}"
+        assert [a["outcome"] for a in store._audit] == ["bridge_pushed"]
+    finally:
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+
+
+@pytest.mark.anyio
+async def test_owner_only_pool_retires_with_the_hub(tmp_path):
+    """Vera P2 (t_bb5dc8dd finding 5): a hub whose owner-first push created
+    its daemon pool WITHOUT an adapter loop must retire those workers inside
+    ``stop()`` — repeated cleanly stopped hubs leave no idle
+    ``kanban-events-io`` threads behind."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    names = ("kanban-events-adapter", "kanban-events-io")
+    before = {t.ident for t in threading.enumerate() if t.name.startswith(names)}
+
+    class ThreadIoBridge:
+        name = "thread-io"
+
+        def __init__(self):
+            self.ready = loop.create_future()
+            self.calls = 0
+
+        async def push(self, envelope):
+            self.calls += 1
+            await self.ready
+            await asyncio.to_thread(lambda: None)
+            return True
+
+    for i in range(4):
+        bridge = ThreadIoBridge()
+        hub = _hub(SubscriberStore(str(tmp_path / f"s{i}.json")),
+                   bridges=[bridge], drain_interval=0.01)
+        hub.bridges[0].push_timeout = 2
+        hub._queue_bridge(hub.bridges[0], {"eventId": f"r{i}"})
+        await hub.start()
+        for _ in range(200):
+            if bridge.calls:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge.calls == 1, f"push entries: {bridge.calls}"
+        bridge.ready.set_result(None)
+        for _ in range(200):
+            if any(a["event_id"] == f"r{i}" for a in hub.store._audit):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    await asyncio.sleep(0.2)
+    leaked = [t.name for t in threading.enumerate()
+              if t.name.startswith(names) and t.ident not in before]
+    assert not leaked, f"stopped owner-only hubs leaked idle pool workers: {leaked}"
+
+
+@pytest.mark.anyio
+async def test_push_cancellation_keeps_the_lane_alive(tmp_path):
+    """Vera P2 (t_bb5dc8dd finding 6): an adapter raising ``CancelledError``
+    for one envelope settles it as an audited refusal and the shared lane
+    keeps serving the next envelope — push cancellation is defined separately
+    from a lane stop; only ``stop()`` cancels the lane itself."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+
+    class FlakyBridge:
+        name = "flaky"
+
+        def __init__(self):
+            self.ready = loop.create_future()
+            self.calls = []
+
+        async def push(self, envelope):
+            self.calls.append(envelope["eventId"])
+            await self.ready
+            if envelope["eventId"] == "first":
+                raise asyncio.CancelledError
+            return True
+
+    bridge = FlakyBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 2
+    target = hub.bridges[0]
+    hub._queue_bridge(target, {"eventId": "first"})
+    hub._queue_bridge(target, {"eventId": "second"})
+    await hub.start()
+    try:
+        for _ in range(200):
+            if bridge.calls:
+                break
+            await asyncio.sleep(0.01)
+        assert bridge.calls == ["first"], f"push entries: {bridge.calls}"
+        bridge.ready.set_result(None)
+        for _ in range(200):
+            if any(a["event_id"] == "second" for a in store._audit):
+                break
+            await asyncio.sleep(0.01)
+        outcomes = {a["event_id"]: a["outcome"] for a in store._audit}
+        assert outcomes.get("first") == "bridge_rejected", outcomes
+        assert outcomes.get("second") == "bridge_pushed", outcomes
+        assert not hub._adapter_task.cancelled(), (
+            "the push cancellation killed the shared lane")
+        assert hub._pending_bridges == []
+    finally:
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
