@@ -37,9 +37,11 @@ pool workers kept out of the interpreter-exit join table — the daemon policy
 is local to the pool, so unrelated threads keep their own daemon state — and
 a blocked operation never holds process exit open either. Cooperative
 retirement closes the executor thread and its idle workers inside the same
-budget. A v1 adapter awaiting a future owned by its host loop keeps its loop
-affinity: the hub repairs such a push on the host loop within the same
-per-push budget. Adapters are pushed by an INDEPENDENT
+budget. A v1 adapter awaiting a future owned by the hub loop is delivered
+exactly once on that loop: ownership is decided by a depth-bounded scan of
+the adapter's reachable state before user code runs, and an abandoned
+resistant task is force-finished at its await point so it never holds the
+runner's exit gather open. Adapters are pushed by an INDEPENDENT
 bounded lane task owned by the hub (``EventHub.start()`` spawns it,
 ``stop()`` cancels it); ``drain()``
 never awaits the lane, so a cooperative slow or hung adapter cannot delay

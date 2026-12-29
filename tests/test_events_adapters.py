@@ -631,16 +631,19 @@ def test_subprocess_exits_with_resistant_push_and_cleanup(tmp_path):
 
 
 def test_unrelated_thread_keeps_explicit_daemon_state(monkeypatch):
-    """Vera P1 negative control (t_5fe1c433): the adapter pool's worker
-    daemonization stays local to the pool. The worker start window is held
-    open deterministically; an unrelated thread constructed inside it with
-    explicit ``daemon=False`` keeps ``daemon=False``, while the pool's own
-    workers are daemonized and kept out of the interpreter-exit join table."""
+    """Vera P2 (t_6d6e0583 finding 4): the adapter pool's worker daemonization
+    stays pool-local. The worker start window is held open deterministically;
+    an unrelated thread constructed inside it through the MODULE LOOKUP keeps
+    its exact original type and explicit ``daemon=False``, and the main
+    thread's ``isinstance(threading.current_thread(), threading.Thread)``
+    contract survives the window. A process-wide constructor patch would
+    fail the identity assertions here (pre-captured comparison, not the
+    patched attribute)."""
     import concurrent.futures.thread as _ft
     from hermes_kanban_mcp.events.hub import _DaemonThreadPoolExecutor
 
-    real_thread = threading.Thread
-    real_start = real_thread.start
+    original = threading.Thread
+    real_start = original.start
     spawning = threading.Event()
     resume = threading.Event()
 
@@ -650,29 +653,32 @@ def test_unrelated_thread_keeps_explicit_daemon_state(monkeypatch):
             assert resume.wait(5), "worker start window fixture did not release"
         return real_start(self)
 
-    monkeypatch.setattr(real_thread, "start", gated_start)
+    monkeypatch.setattr(original, "start", gated_start)
     pool = _DaemonThreadPoolExecutor(max_workers=1)
     results: list = []
 
     def submitter():
         # A NON-daemon caller: inheritance alone cannot daemonize the
-        # workers, so the assertions below pin the local patch itself.
+        # workers, so the assertions below pin the pool-local creation.
         results.append(pool.submit(lambda: 42).result(timeout=5))
 
     worker = threading.Thread(target=submitter, daemon=False)
     worker.start()
     assert spawning.wait(5)
     try:
-        ordinary = real_thread(target=lambda: None, daemon=False)
+        ordinary = threading.Thread(target=lambda: None, daemon=False)
         ordinary.start()
         ordinary.join(timeout=5)
         assert ordinary.daemon is False, (
             "pool startup daemonized an unrelated explicit daemon=False")
+        assert type(ordinary) is original, (
+            "pool startup replaced the process-wide thread constructor")
+        assert isinstance(threading.current_thread(), original)
     finally:
         resume.set()
     worker.join(timeout=5)
     assert results == [42]
-    assert threading.Thread is real_thread  # the process-wide constructor is restored
+    assert threading.Thread is original  # the process-wide constructor is restored
     workers = list(pool._threads)
     assert workers and all(w.daemon for w in workers)
     assert all(w not in _ft._threads_queues for w in workers)
@@ -765,6 +771,188 @@ async def test_owner_loop_v1_adapter_keeps_loop_affinity(tmp_path):
     outcomes = [a["outcome"] for a in store._audit]
     await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
     assert outcomes == ["bridge_pushed"]
+
+
+@pytest.mark.anyio
+async def test_owner_affine_push_is_delivered_once_on_its_owner_loop(tmp_path):
+    """Vera P1 (t_6d6e0583 finding 2): an adapter whose pending host-loop
+    future lives in its own attributes is delivered exactly once on the
+    owner loop. Ownership is decided BEFORE user code runs (the hub scans
+    the bridge's reachable state for owner-bound futures), so the push is
+    never run twice and no pre-await side effect is repeated."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+
+    class OwnerLoopBridge:
+        name = "owner-once"
+
+        def __init__(self):
+            self.pending = loop.create_future()
+            self.calls: list = []
+
+        async def push(self, envelope):
+            self.calls.append(envelope["eventId"])
+            if not self.pending.done():
+                loop.call_soon(self.pending.set_result, True)
+            return await self.pending
+
+    bridge = OwnerLoopBridge()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub._queue_bridge(hub.bridges[0], {"eventId": "once"})
+    await hub.start()
+    for _ in range(200):
+        if not hub._pending_bridges:
+            break
+        await asyncio.sleep(0.01)
+    outcomes = [a["outcome"] for a in store._audit]
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert bridge.calls == ["once"], f"push ran {len(bridge.calls)} times"
+    assert outcomes == ["bridge_pushed"]
+
+
+@pytest.mark.anyio
+async def test_owner_affine_closure_future_is_delivered_once(tmp_path):
+    """Vera P1 (t_6d6e0583 finding 2): the same exactly-once guarantee for a
+    host-loop future held in the adapter's CLOSURE rather than its
+    attributes: the pre-call state scan still finds it, so the push runs on
+    the owner loop once instead of being rejected off-loop."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    pending = loop.create_future()
+    calls: list = []
+
+    class OwnerLoopBridge:
+        name = "owner-closure"
+
+        async def push(self, envelope):
+            calls.append(envelope["eventId"])
+            if not pending.done():
+                loop.call_soon(pending.set_result, True)
+            return await pending
+
+    hub = _hub(store, bridges=[OwnerLoopBridge()], drain_interval=0.01)
+    hub._queue_bridge(hub.bridges[0], {"eventId": "once"})
+    await hub.start()
+    for _ in range(200):
+        if not hub._pending_bridges:
+            break
+        await asyncio.sleep(0.01)
+    outcomes = [a["outcome"] for a in store._audit]
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert calls == ["once"], f"push ran {len(calls)} times"
+    assert outcomes == ["bridge_pushed"]
+
+
+@pytest.mark.anyio
+async def test_cooperative_cancel_then_restart_does_not_replay(tmp_path):
+    """Vera P2 (t_6d6e0583 finding 3): an envelope whose push a cooperative
+    stop abandons is settled at cancellation, not replayed by the restart:
+    the same hub delivers the new envelope once and never re-pushes the
+    cancelled one."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+    accepted = asyncio.Event()
+    calls: list = []
+
+    class RestartableBridge:
+        name = "restartable"
+
+        async def push(self, envelope):
+            calls.append(envelope["eventId"])
+            if len(calls) == 1:
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            if envelope["eventId"] == "new":
+                accepted.set()
+            return True
+
+    hub = _hub(store, bridges=[RestartableBridge()], drain_interval=0.01)
+    target = hub.bridges[0]
+    target.push_timeout = 2
+    hub._queue_bridge(target, {"eventId": "old"})
+    await hub.start()
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await hub.stop(timeout=0.5)
+    await asyncio.wait_for(cancelled.wait(), timeout=2)
+    queued = [row["eventId"] for _, row in hub._pending_bridges]
+    await hub.start()
+    hub._queue_bridge(target, {"eventId": "new"})
+    await asyncio.wait_for(accepted.wait(), timeout=2)
+    await hub.stop(timeout=0.5)
+    assert queued == [], f"cancelled envelope was never settled: {queued}"
+    assert calls == ["old", "new"], f"restart replayed work: {calls}"
+
+
+@pytest.mark.anyio
+async def test_owner_affine_resistant_push_does_not_hold_process_exit(tmp_path):
+    """Vera P1 (t_6d6e0583 finding 1): the process-exit guarantee holds on
+    the owner-affinity path. An owner-affine push that swallows every
+    cancellation in a loop is force-finished at its await point when the
+    lane is cancelled, so the runner's exit gather never waits on it and
+    the subprocess exits within the watchdog."""
+    script = """
+import anyio
+import asyncio
+import sys
+import threading
+import time
+
+from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.server import _events_lifespan
+
+entered = threading.Event()
+
+
+class ResistantOwnerAffineAdapter:
+    name = "resistant-owner-affine"
+
+    def __init__(self, ready):
+        self.ready = ready
+
+    async def push(self, envelope):
+        entered.set()
+        await self.ready
+        while True:  # swallows every cancellation; never returns
+            try:
+                await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                pass
+
+
+async def main(store_path):
+    loop = asyncio.get_running_loop()
+    adapter = ResistantOwnerAffineAdapter(loop.create_future())
+    hub = EventHub(SubscriberStore(store_path), boards=[],
+                   base_url="http://127.0.0.1:9",
+                   bridges=[adapter])
+    hub.bridges[0].push_timeout = 0.4
+    hub._queue_bridge(hub.bridges[0], {"eventId": "0"})
+    async with _events_lifespan(hub)(None):
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set(), "owner-affine push never entered"
+        loop.call_soon(adapter.ready.set_result, None)
+        await asyncio.sleep(0.05)  # the push is now in its resistance loop
+        started = time.monotonic()
+    print(f"lifespan returned after {time.monotonic() - started:.3f}s")
+
+
+anyio.run(main, sys.argv[1], backend="asyncio")
+print("runner exited")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "s.json")],
+        capture_output=True, text=True, timeout=15, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "lifespan returned" in proc.stdout
+    assert "runner exited" in proc.stdout
 
 
 @pytest.mark.anyio

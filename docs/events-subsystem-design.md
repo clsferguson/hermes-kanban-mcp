@@ -631,8 +631,11 @@ outbox are untouched.
   budget. The `max_pending` bound counts genuinely outstanding work: a push
   abandoned at its deadline stays counted until it actually completes, so
   resistant pushes accumulate against the bound. A v1 adapter awaiting a
-  future owned by its host loop keeps its loop affinity: the hub repairs such
-  a push on the host loop within the same per-push budget. A trusted
+  future owned by the hub loop is delivered exactly once on that loop:
+  ownership is decided by a depth-bounded scan of the adapter's reachable
+  state before user code runs, and an abandoned resistant owner task is
+  force-finished at its await point so it never holds the runner's exit
+  gather open. A trusted
   in-process adapter: its `push` must be genuinely awaitable — blocking
   synchronous code inside `push` stalls the adapter thread, not the server;
   loop-bound resources belong to the executor loop.

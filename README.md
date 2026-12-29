@@ -516,8 +516,10 @@ deadline, so even a cancellation-resistant adapter never holds shutdown or proce
 open. Adapter thread I/O (`asyncio.to_thread`) runs on daemon pool workers kept out of the
 interpreter-exit join table — the daemon policy is local to the pool, so unrelated threads
 keep their own daemon state — and cooperative shutdown retires the executor inside the same
-budget. A v1 adapter awaiting a future owned by its host loop keeps its loop affinity: the
-hub repairs such a push on the host loop within the same per-push budget. A trusted
+budget. A v1 adapter awaiting a future owned by the hub loop is delivered exactly once on
+that loop: ownership is decided by a depth-bounded scan of the adapter's reachable state
+before user code runs, and an abandoned resistant task is force-finished at its await point
+so it never holds the runner's exit gather open. A trusted
 in-process adapter: its `push` must be genuinely awaitable — blocking synchronous code
 inside `push` stalls the adapter thread, not the server. Embedded servers keep the existing
 `EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the

@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import concurrent.futures.thread
+import inspect
 import threading
+import weakref
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from hermes_kanban_mcp.events.adapters import (
@@ -27,9 +29,10 @@ from hermes_kanban_mcp.events.tailer import EventTail
 #: Overall budget for :meth:`EventHub.stop`: cancelling the lane tasks, the
 #: optional adapter cleanup hooks and the sender's own close all share this
 #: one deadline, so a stubborn adapter can never hold process exit open
-#: (design §12.3). Adapter calls run on the hub's executor thread and are
-#: abandoned at the deadline, so even a cancellation-resistant hook cannot
-#: keep the runner's exit gather waiting.
+#: (design §12.3). Executor-loop adapter calls are abandoned at the deadline;
+#: owner-loop adapter calls (affinity-delivered pushes and the sender close)
+#: are force-finished at their await point inside the same budget, so neither
+#: shape can keep the runner's exit gather waiting.
 STOP_TIMEOUT = 5.0
 
 
@@ -61,55 +64,59 @@ class _DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
     joins the whole join table even for daemonized workers, and the threading
     module joins the non-daemon ones — so a never-returning blocked operation
     holds process exit open even after the hub abandons the waiting coroutine
-    at its deadline. Daemonizing the workers AND removing them from the join
+    at its deadline. Daemonizing the workers AND keeping them out of the join
     table closes that last exit boundary: saturated or resistant thread I/O
-    is never joined at exit. The daemon policy stays LOCAL to this pool: the
-    temporary ``threading.Thread`` subclass daemonizes only constructions
-    shaped like this pool's own workers (the executor's module-level
-    ``_worker`` target with no explicit ``daemon`` argument), so an unrelated
-    thread constructed during the start window keeps its original daemon
-    state, explicit ``daemon=False`` included (Vera P1, t_5fe1c433). Every
+    is never joined at exit. The daemon policy stays LOCAL to this pool:
+    workers are constructed directly here (no process-wide
+    ``threading.Thread`` patch), so an unrelated thread constructed during
+    the start window keeps its exact original type and daemon state, explicit
+    ``daemon=False`` included (Vera P2, t_6d6e0583 finding 4). Every
     other ``ThreadPoolExecutor`` semantic (bounded workers, work queue,
     cancel-before-start, shutdown) is inherited unchanged (design §12.3).
     """
 
-    #: Serializes the global ``threading.Thread`` patch below: two hubs'
-    #: executor threads spawning workers at once must never interleave
-    #: patch/restore, or one would spawn a non-daemon worker.
-    _patch_lock = threading.Lock()
+    #: Serializes the interpreter-exit join-table edits below: two hubs'
+    #: executor threads registering/unregistering workers at once must never
+    #: interleave into a lost entry.
+    _join_lock = threading.Lock()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         kwargs.setdefault("thread_name_prefix", "kanban-events-io")
         super().__init__(*args, **kwargs)
 
     def _adjust_thread_count(self) -> None:
-        # Daemonize ONLY this pool's worker-shaped constructions: the
-        # executor builds its workers with the module-level ``_worker``
-        # target and no ``daemon`` argument, so the temporary subclass
-        # defaults daemon=True for exactly that shape and leaves every
-        # other construction — an unrelated explicit ``daemon=False``
-        # included — with its original daemon state (Vera P1, t_5fe1c433).
-        with type(self)._patch_lock:
-            real_thread = threading.Thread
-            worker_target = concurrent.futures.thread._worker
+        # Pool-local worker creation: mirrors CPython's
+        # ``ThreadPoolExecutor._adjust_thread_count`` (idle semaphore, weakref
+        # wakeup, thread name and worker arguments) with ``daemon=True`` and
+        # WITHOUT registering in the interpreter-exit join table. No
+        # process-wide ``threading.Thread`` patch: an unrelated thread
+        # constructed during this window keeps its exact original type and
+        # daemon state, explicit ``daemon=False`` included (Vera P2,
+        # t_6d6e0583 finding 4).
+        if self._idle_semaphore.acquire(timeout=0):
+            return
 
-            class _PoolThread(real_thread):
-                def __init__(self, *t_args: Any, **t_kwargs: Any) -> None:
-                    if (t_kwargs.get("daemon") is None
-                            and t_kwargs.get("target") is worker_target):
-                        t_kwargs["daemon"] = True
-                    super().__init__(*t_args, **t_kwargs)
+        def weakref_cb(_, q=self._work_queue):
+            q.put(None)
 
-            threading.Thread = _PoolThread
-            try:
-                super()._adjust_thread_count()
-            finally:
-                threading.Thread = real_thread
-        # Unregister from the interpreter-exit join table: _python_exit()
-        # joins every registered worker regardless of its daemon flag.
-        join_table = concurrent.futures.thread._threads_queues
-        for worker in list(self._threads):
-            join_table.pop(worker, None)
+        num_threads = len(self._threads)
+        if num_threads < self._max_workers:
+            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
+            t = threading.Thread(
+                name=thread_name,
+                target=concurrent.futures.thread._worker,
+                args=(weakref.ref(self, weakref_cb),
+                      self._create_worker_context(),
+                      self._work_queue),
+                daemon=True,
+            )
+            t.start()
+            with type(self)._join_lock:
+                self._threads.add(t)
+                # Deliberately NOT added to ``_threads_queues``: _python_exit()
+                # joins every registered worker regardless of its daemon flag,
+                # so a never-returning blocked adapter operation would hold
+                # interpreter exit open (Vera P1, t_1b2d9068).
 
 
 class _AdapterExecutor:
@@ -224,24 +231,61 @@ async def _await_bounded_task(coro: Any, timeout: float):
     """Await one host-loop coroutine bounded by ``timeout`` seconds.
 
     Returns ``(completed, value, error, task)``. ``completed=False`` means the
-    deadline expired: the task gets one best-effort cancel and is abandoned, so
-    the caller is never held past its budget. A cancellation-RESISTANT abandoned
-    task can still be joined by the runner's exit gather; the native sender
-    close (the only host-loop user) is cooperative by contract.
+    deadline expired: the task is force-finished (see
+    :func:`_force_finish_owner_task`) and abandoned, so the caller is never
+    held past its budget AND the abandoned task never holds the runner's exit
+    gather open (Vera P1, t_6d6e0583 finding 1). A caller cancelled while
+    waiting force-finishes the task the same way before propagating
+    ``CancelledError``.
     """
     task = asyncio.ensure_future(coro)
     try:
         done, _pending = await asyncio.wait({task}, timeout=max(0.0, timeout))
     except asyncio.CancelledError:
-        task.cancel()
+        await _force_finish_owner_task(task)
         raise
     if not done:
-        task.cancel()
+        await _force_finish_owner_task(task)
         return False, None, None, task
     try:
         return True, task.result(), None, task
     except BaseException as exc:
         return True, None, exc, task
+
+
+class _ExitAbandonment(BaseException):
+    """Terminal exception injected into a resistant owner-loop task.
+
+    An adapter that swallows ``CancelledError`` and re-awaits can never be
+    finished by cancelling alone, and the runner's exit cleanup gathers EVERY
+    pending task of the loop, so the abandoned task would hold process exit
+    open (Vera P1, t_6d6e0583 finding 1). Injected at the task's current await
+    point it propagates through a cancellation-only ``except`` clause and lets
+    the task COMPLETE, which removes it from the exit gather.
+    """
+
+
+async def _force_finish_owner_task(task: asyncio.Task,
+                                   rounds: int = 32) -> bool:
+    """Complete one abandoned owner-loop task so exit never waits on it.
+
+    Best-effort cancel first (cooperative cleanup runs), then inject
+    ``_ExitAbandonment`` at the task's current await point on each bounded
+    round, yielding between rounds so a swallowing adapter re-awaits and
+    receives the next injection. Returns whether the task completed; a task
+    that catches the terminal exception too is abandoned as-is (last resort,
+    documented in :meth:`EventHub.stop`)."""
+    if task.done():
+        return True
+    task.cancel()
+    for _ in range(rounds):
+        if task.done():
+            return True
+        fut = getattr(task, "_fut_waiter", None)
+        if fut is not None and not fut.done():
+            fut.set_exception(_ExitAbandonment())
+        await asyncio.sleep(0)
+    return task.done()
 
 
 def _is_loop_affinity_error(error: BaseException) -> bool:
@@ -250,6 +294,51 @@ def _is_loop_affinity_error(error: BaseException) -> bool:
     owned by its host loop while executing on the hub's executor loop.
     """
     return isinstance(error, RuntimeError) and "different loop" in str(error)
+
+
+def _scan_for_owner_future(values: Any, loop: asyncio.AbstractEventLoop,
+                           depth: int) -> bool:
+    """Depth-bounded scan of ``values`` for a PENDING future owned by ``loop``."""
+    for value in values:
+        if isinstance(value, asyncio.Future):
+            if not value.done() and value.get_loop() is loop:
+                return True
+        elif depth > 0:
+            if isinstance(value, dict):
+                items: Any = list(value.values())
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                items = list(value)
+            else:
+                items = ()
+            if _scan_for_owner_future(items, loop, depth - 1):
+                return True
+    return False
+
+
+def _holds_pending_owner_future(bridge: Any,
+                                loop: asyncio.AbstractEventLoop) -> bool:
+    """True when the bridge's reachable state holds a PENDING future owned by
+    ``loop``: instance attributes plus closure-captured containers, one level
+    deep (Vera P1, t_6d6e0583 finding 2).
+
+    Ownership is decided BEFORE invoking user code, so an owner-affine push is
+    delivered exactly once on its owning loop instead of being run on the
+    executor loop, rejected there, and re-run — the retry repeating every
+    pre-await side effect. Containers are scanned one level deep; a future
+    nested deeper is not detected and falls back to the executor repair path.
+    """
+    sources: list = []
+    try:
+        sources.extend(getattr(bridge, "__dict__", {}).values())
+    except Exception:
+        pass
+    push = getattr(bridge, "push", None)
+    if callable(push):
+        try:
+            sources.extend(inspect.getclosurevars(push).nonlocals.values())
+        except Exception:
+            pass
+    return _scan_for_owner_future(sources, loop, 1)
 
 
 def _reset_host_future_state(bridge: Any, host_loop: asyncio.AbstractEventLoop) -> None:
@@ -522,9 +611,13 @@ class EventHub:
         work: an envelope abandoned at its deadline stays counted until its
         push actually completes, so a resistant adapter's abandoned pushes
         accumulate against the bound instead of behind an empty queue (Vera
-        P1, t_1b2d9068). A v1 adapter awaiting a future owned by its host loop
-        keeps its loop affinity: the hub repairs such a push on the host loop
-        within the same per-push budget (Vera P1, t_1b2d9068). Outcome/ack
+        P1, t_1b2d9068). A v1 adapter awaiting a future owned by this loop is
+        delivered exactly once on this loop: ownership is decided by a
+        depth-bounded scan of the bridge's reachable state BEFORE user code
+        runs (Vera P1, t_6d6e0583 finding 2); a future nested deeper than the
+        scan falls back to the in-budget host-loop repair. An abandoned
+        resistant owner task is force-finished at its await point, so it never
+        holds the runner's exit gather open (finding 1). Outcome/ack
         contract: ``push`` returns True on acceptance (``bridge_pushed``) or
         False on refusal (``bridge_rejected``); raising adapters are treated as
         refusals. There is no delivery retry — the affinity repair repairs
@@ -546,48 +639,94 @@ class EventHub:
             loop = asyncio.get_running_loop()
             started = loop.time()
             tracker = _PushTracker()
-            future = self._executor.submit(
-                self._tracked_push(target.bridge, envelope, tracker))
-            completed, accepted, error = await _await_bounded(
-                future, target.push_timeout)
             outstanding: Optional[Any] = None
-            if completed and error is None:
-                outcome = "bridge_pushed" if accepted else "bridge_rejected"
-                self._retire_push(target, envelope)
-            elif completed and isinstance(error, asyncio.CancelledError):
-                # cancelled mid-push: settles without an audit once the push
-                # actually completes (append BEFORE the raise: the trailing
-                # outstanding append is unreachable past it).
-                self._outstanding_pushes.append((target, envelope, tracker))
-                raise error
-            elif completed and _is_loop_affinity_error(error):
-                _reset_host_future_state(target.bridge, loop)
-                remaining = max(0.0, target.push_timeout - (loop.time() - started))
-                repaired, accepted, error, handle = await _await_bounded_task(
-                    target.bridge.push(envelope), remaining)
-                if not repaired:
+            outcome: Optional[str] = None
+            if _holds_pending_owner_future(target.bridge, loop):
+                # Owner-affinity decided BEFORE user code: the push runs once
+                # on this loop inside its bounded budget, so the cross-loop
+                # rejection never happens and no pre-await side effect is
+                # repeated (Vera P1, t_6d6e0583 finding 2). An abandoned
+                # resistant task is force-finished, so it never holds the
+                # runner's exit gather open either (finding 1).
+                try:
+                    completed, accepted, error, _handle = await _await_bounded_task(
+                        self._tracked_push(target.bridge, envelope, tracker),
+                        target.push_timeout)
+                except asyncio.CancelledError:
+                    # cancelled mid-push: settle NOW — the abandoned work
+                    # belongs to this lifecycle and must not be replayed by a
+                    # restart (Vera P2, t_6d6e0583 finding 3).
+                    self._retire_push(target, envelope)
+                    raise
+                if not completed:
                     outcome = "bridge_timeout"
-                    outstanding = handle
+                    outstanding = tracker
                 elif error is None:
                     outcome = "bridge_pushed" if accepted else "bridge_rejected"
                     self._retire_push(target, envelope)
                 elif isinstance(error, asyncio.CancelledError):
-                    self._outstanding_pushes.append((target, envelope, handle))
+                    self._retire_push(target, envelope)
                     raise error
                 else:
                     outcome = "bridge_rejected"
                     self._retire_push(target, envelope)
-            elif completed:
-                outcome = "bridge_rejected"  # a raising adapter: refusal
-                self._retire_push(target, envelope)
             else:
-                outcome = "bridge_timeout"  # deadline expired: work outstanding
-                outstanding = tracker
+                future = self._executor.submit(
+                    self._tracked_push(target.bridge, envelope, tracker))
+                try:
+                    completed, accepted, error = await _await_bounded(
+                        future, target.push_timeout)
+                except asyncio.CancelledError:
+                    # cancelled mid-push: settle NOW — the abandoned work
+                    # belongs to this lifecycle and must not be replayed by a
+                    # restart (Vera P2, t_6d6e0583 finding 3).
+                    self._retire_push(target, envelope)
+                    raise
+                if completed and error is None:
+                    outcome = "bridge_pushed" if accepted else "bridge_rejected"
+                    self._retire_push(target, envelope)
+                elif completed and isinstance(error, asyncio.CancelledError):
+                    self._retire_push(target, envelope)
+                    raise error
+                elif completed and _is_loop_affinity_error(error):
+                    # Undetected owner-affinity last resort (a future nested
+                    # deeper than the scan): repair on this loop inside the
+                    # remaining budget. The retry repeats the pre-await side
+                    # effects, which is why the supported path decides
+                    # ownership before user code instead.
+                    _reset_host_future_state(target.bridge, loop)
+                    remaining = max(0.0, target.push_timeout
+                                    - (loop.time() - started))
+                    try:
+                        repaired, accepted, error, handle = await _await_bounded_task(
+                            target.bridge.push(envelope), remaining)
+                    except asyncio.CancelledError:
+                        self._retire_push(target, envelope)
+                        raise
+                    if not repaired:
+                        outcome = "bridge_timeout"
+                        outstanding = handle
+                    elif error is None:
+                        outcome = "bridge_pushed" if accepted else "bridge_rejected"
+                        self._retire_push(target, envelope)
+                    elif isinstance(error, asyncio.CancelledError):
+                        self._retire_push(target, envelope)
+                        raise error
+                    else:
+                        outcome = "bridge_rejected"
+                        self._retire_push(target, envelope)
+                elif completed:
+                    outcome = "bridge_rejected"  # a raising adapter: refusal
+                    self._retire_push(target, envelope)
+                else:
+                    outcome = "bridge_timeout"  # deadline expired: work outstanding
+                    outstanding = tracker
             if outstanding is not None:
                 self._outstanding_pushes.append((target, envelope, outstanding))
-            self.store.audit("-", envelope["eventId"], outcome, None, 0,
-                             target.name)
-            self._bump(outcome)
+            if outcome is not None:
+                self.store.audit("-", envelope["eventId"], outcome, None, 0,
+                                 target.name)
+                self._bump(outcome)
 
     # --- webhook draining ---------------------------------------------------
 
@@ -748,8 +887,11 @@ class EventHub:
 
     async def start(self) -> None:
         self._stop.clear()
-        self._bridge_inflight.clear()  # stale ids from an abandoned push
-        self._outstanding_pushes.clear()  # stale handles from an abandoned push
+        # Settle, never wipe: an abandoned push whose work actually completed
+        # retires its envelope here; a genuinely resistant one stays counted
+        # and in flight, so a restart cannot replay it as fresh delivery while
+        # the old work still runs (Vera P2, t_6d6e0583 finding 3).
+        self._settle_outstanding_pushes()
         for board in self.boards:
             tail = self._tail_for(board)
             self._tasks.append(asyncio.create_task(self._run_tail(tail, board)))
@@ -786,10 +928,13 @@ class EventHub:
         and is abandoned if it ignores it. The native sender's own close runs
         on its OWNING loop (v1 loop affinity, Vera P2, t_1b2d9068) inside the
         same shared budget — an injected sender bound to the server loop is
-        never silently skipped off-loop. Cooperative retirement then closes
-        the executor inside the SAME budget: idle pool workers exit, the loop
-        stops and its thread is joined when the remaining budget allows; a
-        resistant remainder is abandoned (daemon, unjoined). So every cleanup
+        never silently skipped off-loop. Abandoned owner-loop work (owner-first
+        pushes and the affinity repair) is force-finished at its await point
+        inside the same budget, so the runner's exit gather never waits on it
+        (Vera P1, t_6d6e0583 finding 1). Cooperative retirement then closes the
+        executor inside the SAME budget: idle pool workers exit, the loop stops
+        and its thread is joined when the remaining budget allows; a resistant
+        remainder is abandoned (daemon, unjoined). So every cleanup
         error or timeout is swallowed, shutdown always completes, and process
         exit is never blocked by a slow, hung or cancellation-resistant
         adapter (design §12.3).
