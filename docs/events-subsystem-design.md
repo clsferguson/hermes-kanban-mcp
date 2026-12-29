@@ -637,21 +637,35 @@ outbox are untouched.
   state before user code runs — the supported v1 ownership contract is that
   host-loop futures stay reachable through instance attributes (`__dict__`
   and `__slots__`, single-string declarations normalized and private names
-  mangled per class) or the `push` closure's nonlocals, one container level
+  mangled per class exactly as CPython does — leading underscores stripped
+  from the class name, so `_Priv.__slots__ = "__ready"` stores
+  `_Priv__ready`; both raw and stripped forms are probed) or the `push`
+  closure's nonlocals, one container level
   deep. An invocation that already ran is never retried: ANY error is a
   refusal, so no pre-await side effect is ever repeated. Owner-first thread
   I/O is routed to the hub's daemon pool through a TASK-SCOPED
   `run_in_executor` interception: the host default executor is never
   replaced, so unrelated host thread work keeps the configured host pool and
-  is joined by `asyncio.run` at exit. Tasks created
-  inside the push window are the push's OWNED children: an abandoned
-  resistant owner task and its children are force-finished at their await
-  points by moving their own done-callbacks onto a
-  fresh terminal future, while borrowed awaitables created before the window
-  are preserved at the cancellation boundary (an await edge does not
-  establish ownership) and keep their ordinary results for
-  other consumers — so neither holds the runner's exit
-  gather open. A push-originated `CancelledError` settles as an audited
+  is joined by `asyncio.run` at exit. The window is opened BEFORE the push
+  task is created, so owned work is scoped from its FIRST submission —
+  including a stdlib eager-task-factory synchronous start — and covers owned
+  DESCENDANTS: a task whose creation ancestry (a context-local stack pushed
+  at `create_task` time) roots at the push is identified as owned without
+  any abandonment-time bookkeeping. Tasks created inside the push window are
+  the push's OWNED children — ownership evidence is the creator chain ONLY;
+  window co-occurrence claims nothing, so an independent host callback's
+  task stays borrowed. An abandoned resistant owner task and every owned
+  descendant (including ones created in the abandoned task's `finally` during
+  terminal cleanup — re-scanned every force-finish round) are force-finished
+  at their await points by moving their own done-callbacks onto a fresh
+  terminal future; a suspended owner task is never `cancel()`led, so the
+  cancel travels no owned-child-to-borrowed-leaf path, while borrowed
+  awaitables keep their ordinary results for other consumers — so neither
+  holds the runner's exit gather open. Push windows on a SHARED loop restore
+  their `create_task`/`run_in_executor` methods order-independently through a
+  per-loop stack: the last window to close (FIFO or LIFO) restores the exact
+  originals, so no stale wrapper survives and `asyncio.run` teardown keeps
+  standard method semantics. A push-originated `CancelledError` settles as an audited
   `bridge_rejected` refusal and the shared lane survives; only `stop()`
   cancels the lane itself. A trusted
   in-process adapter: its `push` must be genuinely awaitable — blocking

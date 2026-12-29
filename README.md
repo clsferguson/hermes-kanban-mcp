@@ -526,12 +526,19 @@ nonlocals, one container level deep. An invocation that already ran is never ret
 error is a refusal, so no pre-await side effect is ever repeated. Owner-first thread I/O
 is routed to the hub's daemon pool through a task-scoped `run_in_executor` interception:
 the host default executor is never replaced, so unrelated host thread work keeps the
-configured host pool and is joined by `asyncio.run` at exit. Tasks created inside the push
-window are the push's owned children: an abandoned resistant owner task and its children
-are force-finished at their await points by moving their own done-callbacks onto a fresh
-terminal future, while borrowed awaitables created before the window are preserved at the
-cancellation boundary (an await edge does not establish ownership) and keep their ordinary
-results for other consumers. A push-originated `CancelledError` settles as an audited
+configured host pool and is joined by `asyncio.run` at exit. The window is opened before
+the push task is created, so owned work is scoped from its first submission — including
+an eager-task-factory synchronous start — and covers owned descendants: ownership evidence
+is the task creator chain only (window co-occurrence claims nothing, so an independent
+host callback's task stays borrowed). An abandoned resistant owner task and every owned
+descendant — including ones created in its `finally` during terminal cleanup, re-scanned
+every force-finish round — are force-finished at their await points by moving their own
+done-callbacks onto a fresh terminal future; a suspended owner task is never cancelled, so
+the cancel travels no borrowed leaf, and borrowed awaitables keep their ordinary results
+for other consumers. Push windows on a shared loop restore their loop methods
+order-independently (per-loop stack; the last closer restores the exact originals), so
+`asyncio.run` teardown keeps standard method semantics. Private slot names are mangled
+exactly as CPython does (leading underscores stripped from the class name). A push-originated `CancelledError` settles as an audited
 `bridge_rejected` refusal and the shared lane survives; only `stop()` cancels the lane
 itself. A trusted
 in-process adapter: its `push` must be genuinely awaitable — blocking synchronous code

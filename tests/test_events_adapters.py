@@ -1721,3 +1721,305 @@ async def test_push_cancellation_keeps_the_lane_alive(tmp_path):
         assert hub._pending_bridges == []
     finally:
         await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+
+
+# --- Vera t_562ce646 regressions: FIFO window restoration, owned-descendant
+# --- thread I/O exit, transitive/host-callback borrowed preservation,
+# --- cleanup-created descendants, leading-underscore private slots. ---------
+
+_VERA_FIFO_SCRIPT = '''
+import asyncio, sys, tempfile
+from pathlib import Path
+from hermes_kanban_mcp.events import hub
+from hermes_kanban_mcp.events.store import SubscriberStore
+
+
+async def main():
+    root = Path(tempfile.mkdtemp())
+    loop = asyncio.get_running_loop()
+    original = (loop.create_task, loop.run_in_executor)
+    items = []
+    for n in range(2):
+        gate = loop.create_future()
+        entered = asyncio.Event()
+
+        class B:
+            name = "owner"
+
+            async def push(self, env):
+                entered.set()
+                await gate
+                return True
+
+        b = B()
+        h = hub.EventHub(SubscriberStore(str(root / (str(n) + ".json"))),
+                         boards=[], base_url="http://127.0.0.1:9",
+                         bridges=[b], drain_interval=.005)
+        h.bridges[0].push_timeout = 2
+        h._queue_bridge(h.bridges[0], {"eventId": str(n)})
+        await h.start()
+        await asyncio.wait_for(entered.wait(), .75)
+        items.append((h, b, gate))
+    for h, b, gate in items:  # FIFO: the OLDEST window closes first
+        gate.set_result(None)
+        for _ in range(750):
+            if h.store._audit:
+                break
+            await asyncio.sleep(.001)
+        await h.stop(timeout=.1)
+    print("methods restored",
+          (loop.create_task, loop.run_in_executor) == original)
+
+
+asyncio.run(main())
+print("runner exited")
+'''
+
+_VERA_NESTED_SCRIPT = '''
+import asyncio, sys, tempfile, threading
+from pathlib import Path
+from hermes_kanban_mcp.events import hub
+from hermes_kanban_mcp.events.store import SubscriberStore
+
+mode = sys.argv[2]
+
+
+async def until(pred):
+    async with asyncio.timeout(1):
+        while not pred():
+            await asyncio.sleep(.001)
+
+
+async def main():
+    root = Path(tempfile.mkdtemp())
+    loop = asyncio.get_running_loop()
+    shared = loop.create_future()
+    entered = asyncio.Event()
+    started = threading.Event()
+    thread_release = threading.Event()
+    workers = []
+
+    async def observe():
+        try:
+            return await shared
+        except asyncio.CancelledError:
+            return "CANCELLED"
+
+    observer = asyncio.create_task(observe())
+
+    def io():
+        workers.append((threading.current_thread().name,
+                        threading.current_thread().daemon))
+        started.set()
+        thread_release.wait(15)
+
+    async def child():
+        if mode == "transitive":
+            entered.set()
+            return await shared
+        if mode in {"child_io", "direct_io", "eager_io"}:
+            return await asyncio.to_thread(io)
+        while True:
+            try:
+                await asyncio.sleep(.01)
+            except asyncio.CancelledError:
+                pass
+
+    class B:
+        name = "owner"
+
+        def __init__(self):
+            self.affinity = loop.create_future()
+
+        async def push(self, env):
+            if mode == "eager_io":
+                await child()
+                return await self.affinity
+            await self.affinity
+            if mode == "direct_borrow":
+                entered.set()
+                await shared
+            elif mode == "late_child":
+                try:
+                    entered.set()
+                    await shared
+                finally:
+                    asyncio.create_task(child())
+            elif mode == "transitive":
+                await asyncio.create_task(child())
+            elif mode == "child_io":
+                await asyncio.shield(asyncio.create_task(child()))
+            elif mode == "direct_io":
+                await child()
+            return True
+
+    if mode == "eager_io":
+        loop.set_task_factory(asyncio.eager_task_factory)
+    b = B()
+    h = hub.EventHub(SubscriberStore(str(root / "s.json")), boards=[],
+                     base_url="http://127.0.0.1:9", bridges=[b],
+                     drain_interval=.005)
+    h.bridges[0].push_timeout = .20
+    h._queue_bridge(h.bridges[0], {"eventId": mode})
+    await h.start()
+    if mode != "eager_io":
+        await asyncio.sleep(.025)
+        b.affinity.set_result(True)
+    if mode.endswith("_io"):
+        await until(started.is_set)
+    else:
+        await asyncio.wait_for(entered.wait(), .75)
+    await until(lambda: h.store._audit)
+    print("audit", h.store._audit[-1]["outcome"])
+    await h.stop(timeout=.2)
+    print("stop returned; shared cancelled", shared.cancelled(),
+          "workers", workers)
+    if not shared.done():
+        shared.set_result("SHARED_RESULT")
+    try:
+        print("observer", await observer)
+    except BaseException as exc:
+        print("observer raised", type(exc).__name__)
+
+
+asyncio.run(main())
+print("runner exited")
+'''
+
+
+def _run_vera_script(tmp_path, script, mode, timeout=8):
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path / "s.json"), mode],
+            capture_output=True, text=True, timeout=timeout, check=False,
+            cwd=str(tmp_path))
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"process exit watchdog held by {mode}")
+    assert proc.returncode == 0, f"{mode}: rc={proc.returncode}\n{proc.stderr}"
+    assert "runner exited" in proc.stdout, proc.stdout
+    return proc
+
+
+@pytest.mark.anyio
+async def test_fifo_overlapping_windows_restore_loop_methods(tmp_path):
+    """Vera N1 (t_562ce646): two owner-first push windows on a SHARED host
+    loop closing out of LIFO order (FIFO) must still restore the loop's
+    ``create_task``/``run_in_executor`` to their exact originals — no stale
+    wrapper may survive, and ``asyncio.run`` teardown must exit rc=0."""
+    proc = _run_vera_script(tmp_path, _VERA_FIFO_SCRIPT, "fifo")
+    assert "methods restored True" in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["child_io", "direct_io", "late_child",
+                                  "transitive"])
+async def test_vera_nested_shapes_exit_process(tmp_path, mode):
+    """Vera N2/F3-open/F4-open (t_562ce646): owned-descendant thread I/O,
+    cleanup-created resistant descendants and transitive borrowed futures
+    must all let the runner exit rc=0 with borrowed outcomes preserved."""
+    proc = _run_vera_script(tmp_path, _VERA_NESTED_SCRIPT, mode)
+    assert "audit bridge_timeout" in proc.stdout, proc.stdout
+    assert "observer SHARED_RESULT" in proc.stdout, proc.stdout
+    assert "shared cancelled False" in proc.stdout, proc.stdout
+    if mode in {"child_io", "direct_io"}:
+        assert "('kanban-events-io_0', True)" in proc.stdout, proc.stdout
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12),
+                    reason="asyncio.eager_task_factory is 3.12+")
+@pytest.mark.anyio
+async def test_eager_io_runs_on_the_daemon_pool_and_exits(tmp_path):
+    """Vera N2 (t_562ce646): the stdlib eager task factory runs root I/O
+    synchronously BEFORE any instrumentation could start; owned work must
+    still be scoped from its first submission, land on the daemon pool and
+    exit rc=0."""
+    proc = _run_vera_script(tmp_path, _VERA_NESTED_SCRIPT, "eager_io")
+    assert "audit bridge_timeout" in proc.stdout, proc.stdout
+    assert "('kanban-events-io_0', True)" in proc.stdout, proc.stdout
+    assert "observer SHARED_RESULT" in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+async def test_host_callback_task_is_not_owned_by_empty_window_map(tmp_path):
+    """Vera F4-open (t_562ce646, callback_borrow): an independent host
+    callback creating a task during an otherwise unrecorded window must NOT
+    be claimed as an owned child by window co-occurrence — the borrowed task
+    and its shared future survive the abandonment untouched."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    shared = loop.create_future()
+    published = loop.create_future()
+    gate = loop.create_future()
+
+    async def unrelated():
+        return await shared
+
+    def from_host_callback():
+        assert asyncio.current_task() is None
+        published.set_result(loop.create_task(unrelated()))
+
+    class HostCallbackBridge:
+        name = "owner"
+
+        def __init__(self):
+            self.gate = gate
+
+        async def push(self, env):
+            await self.gate
+            return await (await published)
+
+    hub = _hub(store, bridges=[HostCallbackBridge()], drain_interval=0.005)
+    hub.bridges[0].push_timeout = 0.05
+    hub._queue_bridge(hub.bridges[0], {"eventId": "cb"})
+    flush = asyncio.create_task(hub._flush_bridges())
+    await asyncio.sleep(0)  # the lane has installed its window
+    loop.call_soon(from_host_callback)
+    borrowed = await published
+    gate.set_result(True)
+    await flush
+    assert [a["outcome"] for a in store._audit] == ["bridge_timeout"]
+    assert not borrowed.cancelled(), "the host callback's task was cancelled"
+    assert not shared.cancelled(), "the shared future was cancelled"
+    shared.set_result("SHARED_RESULT")
+    assert await asyncio.wait_for(borrowed, 2) == "SHARED_RESULT"
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+
+
+@pytest.mark.anyio
+async def test_underscore_private_slot_is_owner_selected(tmp_path):
+    """Vera F2-open (t_562ce646): a private slot on a class whose name
+    starts with ``_`` mangles to ``_Priv__ready`` (CPython strips the
+    class name's leading underscores), not ``__Priv__ready`` — the scan
+    must find it and deliver exactly once on the owner loop."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    marker = loop.create_future()
+    calls: list = []
+
+    async def push(self, envelope):
+        calls.append(asyncio.get_running_loop() is loop)
+        await self._Priv__ready
+        return True
+
+    cls = type("_Priv", (), {"name": "underslot", "__slots__": "__ready",
+                             "push": push})
+    adapter = cls()
+    adapter._Priv__ready = marker
+    hub = _hub(store, bridges=[adapter], drain_interval=0.01)
+    hub.bridges[0].push_timeout = 2
+    hub._queue_bridge(hub.bridges[0], {"eventId": "slots"})
+    await hub.start()
+    try:
+        for _ in range(200):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        marker.set_result(None)
+        for _ in range(200):
+            if store._audit:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == [True], f"owner entries: {calls}"
+        assert [a["outcome"] for a in store._audit] == ["bridge_pushed"]
+    finally:
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
