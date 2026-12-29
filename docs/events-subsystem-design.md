@@ -661,11 +661,20 @@ outbox are untouched.
   terminal future; a suspended owner task is never `cancel()`led, so the
   cancel travels no owned-child-to-borrowed-leaf path, while borrowed
   awaitables keep their ordinary results for other consumers — so neither
-  holds the runner's exit gather open. Push windows on a SHARED loop restore
-  their `create_task`/`run_in_executor` methods order-independently through a
-  per-loop stack: the last window to close (FIFO or LIFO) restores the exact
-  originals, so no stale wrapper survives and `asyncio.run` teardown keeps
-  standard method semantics. A push-originated `CancelledError` settles as an audited
+  holds the runner's exit gather open. Push windows on a SHARED loop install
+  ONE wrapper pair per loop while any window is open (per-loop registry):
+  closing a window removes it from the open stack and prunes its creator
+  entries, so a closed window immediately stops participating in dispatch and
+  creator tracking; the last window to close (FIFO or LIFO) restores the exact
+  originals, so no stale wrapper survives, surviving work of a closed window
+  takes the deterministic host-default disposition, and `asyncio.run` teardown
+  keeps standard method semantics. Routing consults only OPEN windows through
+  three creator-chain evidences — holder membership, the creation-ancestry
+  stack (eager synchronous starts) and the central creator map — so an
+  explicit `context=` task is routed from its first submission too.
+  Force-finish rounds are cancellation-resistant: a concurrent `stop()`
+  cancelling the lane mid-force-finish does not abandon cleanup ownership, and
+  owned descendants are never left pending at exit. A push-originated `CancelledError` settles as an audited
   `bridge_rejected` refusal and the shared lane survives; only `stop()`
   cancels the lane itself. A trusted
   in-process adapter: its `push` must be genuinely awaitable — blocking

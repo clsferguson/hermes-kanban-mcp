@@ -368,119 +368,204 @@ async def _await_bounded_task(aw: Any, timeout: float,
 #: t_562ce646): each ``create_task`` interception prepends its creator, and
 #: a Task copies the ambient context at creation — so a descendant started
 #: synchronously by the eager task factory carries its ancestry in its OWN
-#: context from its FIRST submission, before any abandonment-time creator
-#: map could record it. Never read outside a push window's thread.
+#: context from its FIRST submission, before any creator map could record
+#: it. Never read outside a push window's thread.
 _PUSH_CREATION_STACK: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
     "_push_creation_stack", default=())
+
+
+def _current_task() -> Optional[asyncio.Task]:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None  # no running loop: a teardown path, never ours
+
+
+class _OpenPushWindow:
+    """One OPEN owner-first push window on a shared host loop."""
+
+    __slots__ = ("holder", "pool")
+
+    def __init__(self, holder: list,
+                 pool: "_DaemonThreadPoolExecutor") -> None:
+        self.holder = holder
+        self.pool = pool
+
+    def owns(self, task: Optional[asyncio.Task]) -> bool:
+        return (task is not None and bool(self.holder)
+                and self.holder[0] is task)
+
+
+class _LoopPushRegistry:
+    """Per-loop instrumentation state for push windows (Vera t_d7e36739
+    shared-loop ownership/cleanup contract reassessment).
+
+    ONE wrapper pair is installed per loop while ANY window is open — never
+    one per window in a nesting chain — so a closed window cannot linger as
+    the saved ``_saved`` of a live window and dispatch surviving work into
+    its retired pool (N1a). Routing consults only OPEN windows and creator
+    tracking is pruned at window close: a closed window immediately stops
+    participating in BOTH.
+    """
+
+    __slots__ = ("windows", "originals", "creators")
+
+    def __init__(self, originals: tuple) -> None:
+        self.windows: list = []
+        self.originals = originals
+        self.creators: dict = {}
+
+    def route(self, current: Optional[asyncio.Task]
+              ) -> Optional["_DaemonThreadPoolExecutor"]:
+        """The pool of the innermost OPEN window owning ``current``'s
+        creation ancestry, or None for host-default routing. Three
+        ownership evidences, innermost window first: direct holder
+        membership; the creation-ancestry stack inherited at create_task
+        time (eager synchronous starts); and the creator CHAIN through the
+        central map — an explicit ``context=`` Task does not inherit the
+        ambient stack, but its intercepted creation still ties it to its
+        actual creator (Vera N2 explicit-context routing, t_d7e36739).
+        """
+        if current is None:
+            return None
+        windows = self.windows
+        for window in reversed(windows):
+            if window.owns(current):
+                return window.pool
+        stack = _PUSH_CREATION_STACK.get(())
+        for window in reversed(windows):
+            if window.holder and window.holder[0] in stack:
+                return window.pool
+        task = current
+        seen: set = set()
+        while task is not None and id(task) not in seen:
+            seen.add(id(task))
+            task = self.creators.get(task)
+            for window in reversed(windows):
+                if window.owns(task):
+                    return window.pool
+        return None
+
+    def prune(self) -> None:
+        """Drop every creator entry that does not reach a STILL-OPEN window's
+        push task: the closed window's own entries plus orphans recorded
+        during its lifetime (an entry whose chain roots outside every window).
+        Closed windows therefore stop participating in creator tracking, and
+        surviving work takes the deterministic host-default disposition.
+        Called AFTER the closed window was removed from ``self.windows``."""
+        remaining = [w.holder[0] for w in self.windows if w.holder]
+        for task in list(self.creators):
+            chain = task
+            seen: set = set()
+            keeps = False
+            while chain is not None and id(chain) not in seen:
+                seen.add(id(chain))
+                if any(chain is root for root in remaining):
+                    keeps = True
+                    break
+                chain = self.creators.get(chain)
+            if not keeps:
+                del self.creators[task]
 
 
 @contextlib.contextmanager
 def _push_window(loop: asyncio.AbstractEventLoop, task_holder: list,
                  pool: "_DaemonThreadPoolExecutor"):
     """Scope one owner-first push window (Vera P1, t_bb5dc8dd findings 3
-    and 5; Vera N1/N2, t_562ce646).
+    and 5; Vera N1/N2, t_562ce646; Vera t_d7e36739 contract reassessment).
 
     ``task_holder`` is a one-element list holding the push task (set by
     :meth:`EventHub._tracked_push` at its first step, BEFORE any await, so
     even an eager-factory synchronous start is scoped from its first
     submission). Every default-executor thread I/O submission
     (``asyncio.to_thread`` / ``run_in_executor(None, ...)``) from the push
-    task OR from any owned descendant — a task whose creation-ancestry stack
-    (a context-local copy inherited at ``create_task`` time, hence available
-    even inside eager synchronous steps) roots at the push — is routed to
-    the hub's daemon pool. The host default executor is never replaced:
-    unrelated host thread work keeps the configured host pool and is joined
-    at exit (Vera P1, t_bb5dc8dd finding 5).
+    task OR from any owned descendant — by holder membership, the
+    creation-ancestry stack, or the central creator chain (explicit
+    ``context=`` Tasks included) — is routed to the hub's daemon pool. The
+    host default executor is never replaced: unrelated host thread work
+    keeps the configured host pool and is joined at exit (Vera P1,
+    t_bb5dc8dd finding 5).
 
-    Tasks created during the window record their creator, so the
-    abandonment boundary can tell the push's OWNED children (creator chain
-    rooted at ``task_holder[0]``) from borrowed awaitables and from
-    concurrent hub machinery (e.g. ``wait_for`` internals of the drain
-    loop): an await edge or mere co-occurrence in time does NOT establish
-    ownership (Vera F4-open, t_562ce646).
+    Tasks created during any open window record their creator in the
+    per-loop registry, so the abandonment boundary can tell the push's
+    OWNED children (creator chain rooted at ``task_holder[0]``) from
+    borrowed awaitables and from concurrent hub machinery (e.g.
+    ``wait_for`` internals of the drain loop): an await edge or mere
+    co-occurrence in time does NOT establish ownership (Vera F4-open,
+    t_562ce646).
 
-    Yields ``(creators, tracked)``. Windows on a SHARED loop restore their
-    methods order-independently through a per-loop stack (Vera N1,
-    t_562ce646): closing any window reinstalls the next-innermost open
-    window's wrappers, and the LAST window to close restores the exact
-    originals captured when the first window opened — no stale wrapper can
-    survive an out-of-order (FIFO) close. A loop whose ``run_in_executor`` /
-    ``create_task`` are not settable instance attributes (uvloop) falls back
-    to the bounded default-executor swap with an empty creator map and
-    ``tracked=False`` (creation-window ownership only; documented
-    residual)."""
-    creators: dict = {}
-    saved_run = loop.run_in_executor
-    saved_create = loop.create_task
+    Yields ``(creators, tracked)``. The FIRST window to open on a loop
+    installs the single wrapper pair; closing a window removes it from the
+    open stack, prunes its creator entries and leaves the wrappers for the
+    still-open windows; the LAST window to close restores the exact
+    originals — order-independent, with no stale wrapper surviving an
+    out-of-order (FIFO) close (Vera N1/N1a, t_562ce646/t_d7e36739). A loop
+    whose ``run_in_executor`` / ``create_task`` are not settable instance
+    attributes (uvloop) falls back to the bounded default-executor swap
+    with an empty creator map and ``tracked=False`` (creation-window
+    ownership only; documented residual)."""
+    registry = getattr(loop, "_kanban_push_registry", None)
+    if registry is None:
+        saved_run = loop.run_in_executor
+        saved_create = loop.create_task
+        registry = _LoopPushRegistry((saved_run, saved_create))
 
-    def _current_task() -> Optional[asyncio.Task]:
-        try:
-            return asyncio.current_task()
-        except RuntimeError:
-            return None  # no running loop: a teardown path, never ours
+        def _scoped(executor, func, *args,
+                    _registry=registry, _saved=saved_run):
+            if executor is None:
+                routed = _registry.route(_current_task())
+                if routed is not None:
+                    executor = routed
+            return _saved(executor, func, *args)
 
-    def _scoped(executor, func, *args,
-                _saved=saved_run, _pool=pool, _holder=task_holder):
-        if executor is None:
-            current = _current_task()
-            root = _holder[0] if _holder else None
-            if current is not None and (
-                    current in _holder
-                    or (root is not None
-                        and root in _PUSH_CREATION_STACK.get(()))):
-                executor = _pool
-        return _saved(executor, func, *args)
-
-    def _tracked_create(coro, *args, _saved=saved_create, **kwargs):
-        creator = _current_task()
-        stack = _PUSH_CREATION_STACK.get(())
-        token = _PUSH_CREATION_STACK.set(
-            ((creator,) + stack) if creator is not None else stack)
-        try:
-            created = _saved(coro, *args, **kwargs)
-        finally:
-            _PUSH_CREATION_STACK.reset(token)
+        def _tracked_create(coro, *args, _registry=registry,
+                            _saved=saved_create, **kwargs):
+            creator = _current_task()
+            stack = _PUSH_CREATION_STACK.get(())
+            token = _PUSH_CREATION_STACK.set(
+                ((creator,) + stack) if creator is not None else stack)
+            try:
+                created = _saved(coro, *args, **kwargs)
+            finally:
+                _PUSH_CREATION_STACK.reset(token)
             if creator is not None:
-                creators[created] = creator
-        return created
+                # Recorded ONLY on success: a raising task factory must not
+                # record an uncreated task, and its original exception must
+                # not be masked by an unbound local (Vera factory-masking,
+                # t_d7e36739).
+                _registry.creators[created] = creator
+            return created
 
-    try:
-        loop.run_in_executor = _scoped
-        loop.create_task = _tracked_create
-    except (AttributeError, TypeError):
-        saved_executor = getattr(loop, "_default_executor", None)
-        loop.set_default_executor(pool)
         try:
-            yield creators, False
-        finally:
-            loop.set_default_executor(
-                saved_executor if saved_executor is not None
-                else concurrent.futures.ThreadPoolExecutor(
-                    thread_name_prefix="asyncio"))
-        return
-    entry = (id(_scoped), _scoped, _tracked_create)
-    stack = getattr(loop, "_kanban_push_windows", None)
-    if stack is None:
-        stack = []
-        loop._kanban_push_windows = stack
-        loop._kanban_push_originals = (saved_run, saved_create)
-    stack.append(entry)
+            loop.run_in_executor = _scoped
+            loop.create_task = _tracked_create
+        except (AttributeError, TypeError):
+            saved_executor = getattr(loop, "_default_executor", None)
+            loop.set_default_executor(pool)
+            try:
+                yield {}, False
+            finally:
+                loop.set_default_executor(
+                    saved_executor if saved_executor is not None
+                    else concurrent.futures.ThreadPoolExecutor(
+                        thread_name_prefix="asyncio"))
+            return
+        loop._kanban_push_registry = registry
+    window = _OpenPushWindow(task_holder, pool)
+    registry.windows.append(window)
     try:
-        yield creators, True
+        yield registry.creators, True
     finally:
         try:
-            stack.remove(entry)
+            registry.windows.remove(window)
         except ValueError:
             pass
-        if stack:
-            # An inner window is still open: reinstall ITS wrappers so the
-            # loop's standard method semantics hold for it (Vera N1).
-            top = stack[-1]
-            loop.run_in_executor = top[1]
-            loop.create_task = top[2]
-        else:
-            loop.run_in_executor, loop.create_task = \
-                loop._kanban_push_originals
+        registry.prune()
+        if not registry.windows:
+            # The LAST window to close restores the exact originals captured
+            # when the first installed (Vera N1: order-independent).
+            loop.run_in_executor, loop.create_task = registry.originals
+            del loop._kanban_push_registry
 
 
 class _ExitAbandonment(BaseException):
@@ -606,24 +691,40 @@ async def _force_finish_owner_task(task: asyncio.Task,
     touched: list = []
     children = list(owned) if owned else []
     seen = {id(child) for child in children}
-    for _ in range(rounds):
+
+    def _rescan() -> None:
         # Re-scan BEFORE the completion check: a descendant created during
         # terminal cleanup (the abandoned task's ``finally``) appears only
         # after the previous round's detachment woke it (Vera F3-open,
         # t_562ce646) and must not be missed by an early break.
-        if children_provider is not None:
-            for child in children_provider():
-                if id(child) not in seen:
-                    seen.add(id(child))
-                    if not child.done():
-                        children.append(child)
+        if children_provider is None:
+            return
+        for child in children_provider():
+            if id(child) not in seen:
+                seen.add(id(child))
+                if not child.done():
+                    children.append(child)
+
+    # Two rounds past ``rounds``: a descendant created during the LAST
+    # round's detachment would otherwise be left pending at exit.
+    for _ in range(rounds + 2):
+        _rescan()
         if task.done() and all(child.done() for child in touched + children):
             break
         _detach_await_chain(task, touched, owned)
         for child in children:
             if not child.done():
                 _detach_await_chain(child, touched, owned)
-        await asyncio.sleep(0)
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            # A concurrent stop() cancelling this lifecycle must NOT abandon
+            # cleanup ownership mid-flight (Vera F3 race, t_d7e36739): the
+            # rounds are sleep(0)-bounded (microseconds), so completing them
+            # never exceeds the shutdown deadline, detached descendants
+            # complete with :class:`_ExitAbandonment` instead of staying
+            # pending, and the caller re-raises its own CancelledError.
+            pass
     for candidate in [task, *touched, *children]:
         if candidate.done() and not candidate.cancelled():
             try:

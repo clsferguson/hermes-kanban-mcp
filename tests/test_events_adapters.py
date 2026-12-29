@@ -2023,3 +2023,248 @@ async def test_underscore_private_slot_is_owner_selected(tmp_path):
         assert [a["outcome"] for a in store._audit] == ["bridge_pushed"]
     finally:
         await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+
+
+# --- Vera t_d7e36739 regressions: explicit-context exit hold (N2), the
+# --- timeout/stop cleanup race (F3), FIFO overlap dispatch-through (N1a)
+# --- and task-factory exception masking (factory-masking, P3). --------------
+
+_VERA_RACE_SCRIPT = '''
+import asyncio, concurrent.futures, contextvars, sys, tempfile, threading
+from pathlib import Path
+from hermes_kanban_mcp.events import hub
+from hermes_kanban_mcp.events.store import SubscriberStore
+
+mode = sys.argv[2]
+
+
+async def until(pred):
+    async with asyncio.timeout(1):
+        while not pred():
+            await asyncio.sleep(.001)
+
+
+async def main():
+    root = Path(tempfile.mkdtemp())
+    loop = asyncio.get_running_loop()
+    pool = concurrent.futures.ThreadPoolExecutor(
+        thread_name_prefix="review-host")
+    loop.set_default_executor(pool)
+
+    if mode == "explicit_context":
+        started = threading.Event()
+        release = threading.Event()
+        marker = contextvars.ContextVar("marker", default="ambient")
+        ctx = contextvars.Context()
+        ctx.run(marker.set, "explicit")
+
+        def worker():
+            print("WORKER", threading.current_thread().name,
+                  threading.current_thread().daemon, marker.get(), flush=True)
+            started.set()
+            release.wait(15)
+
+        class B:
+            name = "owner"
+
+            def __init__(self):
+                self.affinity = loop.create_future()
+
+            async def push(self, env):
+                await asyncio.create_task(asyncio.to_thread(worker), context=ctx)
+                return True
+
+        b = B()
+        h = hub.EventHub(SubscriberStore(str(root / "s.json")), boards=[],
+                         base_url="http://127.0.0.1:9", bridges=[b],
+                         drain_interval=.005)
+        h.bridges[0].push_timeout = .4
+        h._queue_bridge(h.bridges[0], {"eventId": mode})
+        await h.start()
+        await until(started.is_set)
+        await until(lambda: h.store._audit)
+        release.set()
+        await h.stop(timeout=.2)
+        print("STOPPED", flush=True)
+
+    elif mode == "cleanup_race":
+        finishing = asyncio.Event()
+        children = []
+
+        async def child():
+            print("CHILD_ENTER", flush=True)
+            while True:
+                try:
+                    await loop.create_future()
+                except asyncio.CancelledError:
+                    continue
+                finally:
+                    print("CHILD_FINALLY", flush=True)
+
+        class B:
+            name = "owner"
+
+            def __init__(self):
+                self.affinity = loop.create_future()
+
+            async def push(self, env):
+                try:
+                    await self.affinity
+                finally:
+                    children.append(asyncio.create_task(child()))
+                    finishing.set()
+
+        b = B()
+        h = hub.EventHub(SubscriberStore(str(root / "s.json")), boards=[],
+                         base_url="http://127.0.0.1:9", bridges=[b],
+                         drain_interval=.005)
+        h.bridges[0].push_timeout = .15
+        h._queue_bridge(h.bridges[0], {"eventId": mode})
+        await h.start()
+        await asyncio.wait_for(finishing.wait(), 1)
+        await h.stop(timeout=.2)  # NO delay: race the force-finish cleanup
+        print("RACE_CHILD_DONE", children[0].done(), flush=True)
+
+    elif mode == "fifo_overlap":
+        held = loop.create_future()
+        children = []
+
+        class A:
+            name = "A"
+
+            def __init__(self):
+                self.affinity = loop.create_future()
+
+            async def push(self, env):
+                async def worker():
+                    await held
+                    return await asyncio.to_thread(
+                        lambda: threading.current_thread().name)
+                children.append(asyncio.create_task(worker()))
+                await self.affinity
+                return True
+
+        class B:
+            name = "B"
+
+            def __init__(self):
+                self.affinity = loop.create_future()
+                self.entered = asyncio.Event()
+
+            async def push(self, env):
+                self.entered.set()
+                await self.affinity
+                return True
+
+        a, b = A(), B()
+        ha = hub.EventHub(SubscriberStore(str(root / "a.json")), boards=[],
+                          base_url="http://127.0.0.1:9", bridges=[a],
+                          drain_interval=.005)
+        hb = hub.EventHub(SubscriberStore(str(root / "b.json")), boards=[],
+                          base_url="http://127.0.0.1:9", bridges=[b],
+                          drain_interval=.005)
+        ha.bridges[0].push_timeout = 2
+        hb.bridges[0].push_timeout = 2
+        ha._queue_bridge(ha.bridges[0], {"eventId": "a"})
+        hb._queue_bridge(hb.bridges[0], {"eventId": "b"})
+        fa = asyncio.create_task(ha._flush_bridges())
+        await until(lambda: bool(children))
+        fb = asyncio.create_task(hb._flush_bridges())
+        await b.entered.wait()
+        a.affinity.set_result(True)
+        await fa
+        await ha.stop(timeout=.2)
+        held.set_result(True)
+        try:
+            print("AFTER_A_STOP", await asyncio.wait_for(children[0], 1),
+                  flush=True)
+        except RuntimeError:
+            print("AFTER_A_STOP RUNTIME_ERROR", flush=True)
+        b.affinity.set_result(True)
+        await fb
+        await hb.stop(timeout=.2)
+
+    pool.shutdown(wait=False)
+
+
+asyncio.run(main())
+print("runner exited")
+'''
+
+
+@pytest.mark.anyio
+async def test_explicit_task_context_child_io_runs_on_daemon_pool_and_exits(
+        tmp_path):
+    """Vera N2 (t_d7e36739): a push-owned task created with an EXPLICIT
+    ``context=`` does not inherit the ambient creation-ancestry stack; its
+    first thread submission must still route to the hub daemon pool through
+    creator-chain ownership, without altering the caller's context semantics
+    (the explicit marker value survives), and the process must exit rc=0 —
+    a blocked non-daemon host-pool worker previously held exit open."""
+    proc = _run_vera_script(tmp_path, _VERA_RACE_SCRIPT, "explicit_context")
+    assert "WORKER kanban-events-io_0 True explicit" in proc.stdout, proc.stdout
+    assert "STOPPED" in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+async def test_stop_race_during_force_finish_detaches_cleanup_child(tmp_path):
+    """Vera F3 (t_d7e36739): ``stop()`` racing a timeout abandonment must not
+    leave the cleanup-created resistant child pending — force-finish
+    ownership survives the concurrent cancellation (cancellation-resistant
+    rounds, within the shutdown budget) and the runner exits rc=0 with the
+    child completed."""
+    proc = _run_vera_script(tmp_path, _VERA_RACE_SCRIPT, "cleanup_race")
+    assert "RACE_CHILD_DONE True" in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+async def test_fifo_overlap_surviving_work_falls_back_to_host(tmp_path):
+    """Vera N1a (t_d7e36739): with B's window still open, closing and
+    stopping A first must not let an A-created surviving task dispatch
+    through A's retired pool (``RuntimeError`` after shutdown) — the closed
+    window stops participating in dispatch and creator tracking immediately
+    and the work takes the deterministic host-default disposition."""
+    proc = _run_vera_script(tmp_path, _VERA_RACE_SCRIPT, "fifo_overlap")
+    assert "AFTER_A_STOP review-host_0" in proc.stdout, proc.stdout
+    assert "RUNTIME_ERROR" not in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+async def test_task_factory_exception_propagates_and_instrumentation_restores(
+        tmp_path):
+    """Vera factory-masking (t_d7e36739, P3): a task factory raising inside
+    a push window must propagate its ORIGINAL exception (not an unbound-local
+    mask), record no uncreated task in the creator map, and the window close
+    must restore the loop's exact original methods."""
+    from hermes_kanban_mcp.events import hub
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+    pool = hub._DaemonThreadPoolExecutor()
+    before = (loop.create_task, loop.run_in_executor)
+
+    def refusing(_loop, _coro, **_kwargs):
+        raise ValueError("factory refused task")
+
+    loop.set_task_factory(refusing)
+    co = None
+    holder: list = [None]
+    try:
+        async def noop():
+            return True
+
+        co = noop()
+        with hub._push_window(loop, holder, pool) as (creators, tracked):
+            assert tracked
+            try:
+                loop.create_task(co)
+            except ValueError as exc:
+                assert "refused" in str(exc), exc
+            else:
+                pytest.fail("the factory exception was masked")
+            assert creators == {}, "an uncreated task was recorded"
+    finally:
+        if co is not None:
+            co.close()
+        loop.set_task_factory(None)
+        pool.shutdown(wait=False)
+    assert (loop.create_task, loop.run_in_executor) == before

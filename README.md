@@ -535,9 +535,20 @@ descendant — including ones created in its `finally` during terminal cleanup, 
 every force-finish round — are force-finished at their await points by moving their own
 done-callbacks onto a fresh terminal future; a suspended owner task is never cancelled, so
 the cancel travels no borrowed leaf, and borrowed awaitables keep their ordinary results
-for other consumers. Push windows on a shared loop restore their loop methods
-order-independently (per-loop stack; the last closer restores the exact originals), so
-`asyncio.run` teardown keeps standard method semantics. Private slot names are mangled
+for other consumers. Push windows on a shared loop install ONE wrapper pair
+per loop while any window is open; closing a window removes it from the open
+stack and prunes its creator entries (a closed window immediately stops
+participating in dispatch and creator tracking), and the last closer restores
+the exact originals — order-independently (per-loop registry), so no stale
+wrapper survives and `asyncio.run` teardown keeps standard method semantics.
+Thread-I/O routing consults only OPEN windows via three creator-chain
+evidences: holder membership, the creation-ancestry stack (eager synchronous
+starts) and the central creator map — so an explicit `context=` task (which
+does not inherit the ambient stack) is still routed from its FIRST submission;
+work surviving a closed window takes the deterministic host-default
+disposition. Force-finish rounds are cancellation-resistant: a concurrent
+`stop()` cannot abandon cleanup ownership, leaving owned descendants pending.
+Private slot names are mangled
 exactly as CPython does (leading underscores stripped from the class name). A push-originated `CancelledError` settles as an audited
 `bridge_rejected` refusal and the shared lane survives; only `stop()` cancels the lane
 itself. A trusted
