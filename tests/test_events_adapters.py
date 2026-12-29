@@ -2125,6 +2125,93 @@ async def main():
         await h.stop(timeout=.2)  # NO delay: race the force-finish cleanup
         print("RACE_CHILD_DONE", children[0].done(), flush=True)
 
+    elif mode == "eager_explicit":
+        # Vera N2 (t_3f409037): the stdlib eager task factory runs the
+        # push-owned child synchronously BEFORE the creator map can record
+        # it, and an explicit context= bypasses the inherited ancestry
+        # stack — the first thread submission must still land on the hub
+        # daemon pool (non-daemon host workers held exit open, rc124).
+        started = threading.Event()
+        release = threading.Event()
+        marker = contextvars.ContextVar("marker", default="ambient")
+        ctx = contextvars.Context()
+        ctx.run(marker.set, "explicit")
+        loop.set_task_factory(asyncio.eager_task_factory)
+
+        def worker():
+            print("WORKER", threading.current_thread().name,
+                  threading.current_thread().daemon, marker.get(), flush=True)
+            started.set()
+            release.wait(15)
+
+        class B:
+            name = "eager-owner"
+
+            def __init__(self):
+                self.affinity = loop.create_future()
+
+            async def push(self, env):
+                await asyncio.create_task(asyncio.to_thread(worker), context=ctx)
+                return True
+
+        b = B()
+        h = hub.EventHub(SubscriberStore(str(root / "s.json")), boards=[],
+                         base_url="http://127.0.0.1:9", bridges=[b],
+                         drain_interval=.005)
+        h.bridges[0].push_timeout = .15
+        h._queue_bridge(h.bridges[0], {"eventId": mode})
+        await h.start()
+        await until(started.is_set)
+        await until(lambda: h.store._audit)
+        release.set()
+        await h.stop(timeout=.2)
+        print("STOPPED", flush=True)
+
+    elif mode == "cleanup_depth":
+        # Vera F3 (t_3f409037): an ordinary finally that yields 40 sleep(0)
+        # turns then creates a cancellation-resistant child must still
+        # compose with bounded cleanup ownership — the fixed 34-round budget
+        # gave up before the child existed, leaving it pending at the exit
+        # gather (watchdog rc124).
+        started = asyncio.Event()
+        children = []
+
+        async def child():
+            started.set()
+            while True:
+                try:
+                    await loop.create_future()
+                except asyncio.CancelledError:
+                    continue
+
+        class B:
+            name = "depth"
+
+            def __init__(self):
+                self.affinity = loop.create_future()
+
+            async def push(self, env):
+                try:
+                    await self.affinity
+                finally:
+                    for _ in range(40):
+                        await asyncio.sleep(0)
+                    children.append(asyncio.create_task(child()))
+
+        b = B()
+        h = hub.EventHub(SubscriberStore(str(root / "s.json")), boards=[],
+                         base_url="http://127.0.0.1:9", bridges=[b],
+                         drain_interval=.005)
+        h.bridges[0].push_timeout = .05
+        h._queue_bridge(h.bridges[0], {"eventId": mode})
+        await h.start()
+        async with asyncio.timeout(1):
+            await started.wait()
+            while not h.store._audit:
+                await asyncio.sleep(0)
+        await h.stop(timeout=.2)
+        print("DEPTH_CHILD_DONE", children[0].done(), flush=True)
+
     elif mode == "fifo_overlap":
         held = loop.create_future()
         children = []
@@ -2268,3 +2355,68 @@ async def test_task_factory_exception_propagates_and_instrumentation_restores(
         loop.set_task_factory(None)
         pool.shutdown(wait=False)
     assert (loop.create_task, loop.run_in_executor) == before
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12),
+                    reason="asyncio.eager_task_factory is 3.12+")
+@pytest.mark.anyio
+async def test_eager_explicit_context_child_io_runs_on_daemon_pool_and_exits(
+        tmp_path):
+    """Vera N2 (t_3f409037): the eager task factory + explicit ``context=``
+    COMBINATION must still route the push-owned child's FIRST thread
+    submission to the hub daemon pool. The eager factory runs the child
+    synchronously before ``creators[created]`` is recorded, and the explicit
+    context bypasses the inherited ancestry stack — the non-daemon host pool
+    previously held process exit open (watchdog rc124 on 3.12/3.13)."""
+    proc = _run_vera_script(tmp_path, _VERA_RACE_SCRIPT, "eager_explicit")
+    assert "WORKER kanban-events-io_0 True explicit" in proc.stdout, proc.stdout
+    assert "STOPPED" in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+async def test_finite_yield_cleanup_child_completes_and_exits(tmp_path):
+    """Vera F3 (t_3f409037): bounded cleanup ownership must COMPOSE over a
+    supported finite async cleanup of any length — an ordinary finally that
+    yields 40 sleep(0) turns then creates a cancellation-resistant child.
+    The fixed round budget previously gave up before the child existed,
+    leaving it pending at the runner's exit gather (watchdog rc124); the
+    abandonment now runs until the task and every owned descendant complete
+    (one round = one loop turn of cleanup progress), not to a ceiling."""
+    proc = _run_vera_script(tmp_path, _VERA_RACE_SCRIPT, "cleanup_depth")
+    assert "DEPTH_CHILD_DONE True" in proc.stdout, proc.stdout
+
+
+@pytest.mark.anyio
+async def test_public_stop_cancellation_during_force_finish_is_preserved(
+        tmp_path, caplog):
+    """Vera STOP-CANCEL (t_3f409037, P2 NEW regression): cancelling the
+    PUBLIC ``stop()`` while the sender close is force-finishing must
+    PRESERVE the cancellation — ``CancelledError`` propagates and the task
+    ends cancelled — without abandoning the internal cleanup rounds and
+    without restoring an unretrieved cleanup exception (the parent logged
+    one; the candidate swallowed the cancellation entirely and returned
+    normally with ``cancelling()==1``)."""
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Sender:
+        async def aclose(self):
+            try:
+                await loop.create_future()
+            finally:
+                entered.set()
+                await release.wait()
+
+    h = EventHub(SubscriberStore(str(tmp_path / "s.json")), boards=[],
+                 base_url="http://127.0.0.1:9", sender=Sender())
+    task = asyncio.create_task(h.stop(timeout=.05))
+    async with asyncio.timeout(2):
+        await entered.wait()
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert task.cancelled()
+    assert task.cancelling() == 1
+    assert "never retrieved" not in caplog.text

@@ -541,13 +541,17 @@ stack and prunes its creator entries (a closed window immediately stops
 participating in dispatch and creator tracking), and the last closer restores
 the exact originals — order-independently (per-loop registry), so no stale
 wrapper survives and `asyncio.run` teardown keeps standard method semantics.
-Thread-I/O routing consults only OPEN windows via three creator-chain
-evidences: holder membership, the creation-ancestry stack (eager synchronous
-starts) and the central creator map — so an explicit `context=` task (which
-does not inherit the ambient stack) is still routed from its FIRST submission;
-work surviving a closed window takes the deterministic host-default
-disposition. Force-finish rounds are cancellation-resistant: a concurrent
-`stop()` cannot abandon cleanup ownership, leaving owned descendants pending.
+Thread-I/O routing consults only OPEN windows via creator-chain
+evidences: holder membership, the creation-ancestry stack — seeded into
+each intercepted task's OWN context at creation, so an explicit
+`context=` task (which inherits neither the ambient stack nor a recorded
+creator yet) is routed from its FIRST submission too — and the central
+creator map; work surviving a closed window takes the deterministic
+host-default disposition. Force-finish rounds are completion-driven, not
+ceiling-driven (any supported finite async cleanup composes),
+cancellation-resistant, and PRESERVE a concurrent `stop()` cancellation:
+cleanup ownership is never abandoned mid-flight and owned descendants are
+never left pending at exit.
 Private slot names are mangled
 exactly as CPython does (leading underscores stripped from the class name). A push-originated `CancelledError` settles as an audited
 `bridge_rejected` refusal and the shared lane survives; only `stop()` cancels the lane

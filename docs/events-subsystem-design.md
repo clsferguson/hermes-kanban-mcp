@@ -649,9 +649,12 @@ outbox are untouched.
   is joined by `asyncio.run` at exit. The window is opened BEFORE the push
   task is created, so owned work is scoped from its FIRST submission —
   including a stdlib eager-task-factory synchronous start — and covers owned
-  DESCENDANTS: a task whose creation ancestry (a context-local stack pushed
-  at `create_task` time) roots at the push is identified as owned without
-  any abandonment-time bookkeeping. Tasks created inside the push window are
+  DESCENDANTS: a task whose creation ancestry roots at the push is
+  identified as owned without any abandonment-time bookkeeping — the
+  ancestry is seeded into each intercepted task's OWN context at
+  `create_task` time, so even an eager-factory start with an explicit
+  `context=` (which inherits neither the ambient stack nor a recorded
+  creator yet) routes its first submission through the ancestry evidence. Tasks created inside the push window are
   the push's OWNED children — ownership evidence is the creator chain ONLY;
   window co-occurrence claims nothing, so an independent host callback's
   task stays borrowed. An abandoned resistant owner task and every owned
@@ -669,12 +672,17 @@ outbox are untouched.
   originals, so no stale wrapper survives, surviving work of a closed window
   takes the deterministic host-default disposition, and `asyncio.run` teardown
   keeps standard method semantics. Routing consults only OPEN windows through
-  three creator-chain evidences — holder membership, the creation-ancestry
-  stack (eager synchronous starts) and the central creator map — so an
-  explicit `context=` task is routed from its first submission too.
-  Force-finish rounds are cancellation-resistant: a concurrent `stop()`
-  cancelling the lane mid-force-finish does not abandon cleanup ownership, and
-  owned descendants are never left pending at exit. A push-originated `CancelledError` settles as an audited
+  creator-chain evidences — holder membership, the creation-ancestry stack
+  (seeded into each intercepted task's own context at creation, covering
+  eager synchronous starts and explicit `context=` tasks from their FIRST
+  submission) and the central creator map.
+  Force-finish rounds are COMPLETION-DRIVEN, not ceiling-driven: they end only
+  when the abandoned task and every owned descendant are done, so a supported
+  finite async cleanup composes at any length; they are also
+  cancellation-resistant and PRESERVE a concurrent `stop()` cancellation —
+  cleanup ownership is never abandoned mid-flight, owned descendants are
+  never left pending at exit, and a swallowed cancellation re-raises after
+  the bounded cleanup completes. A push-originated `CancelledError` settles as an audited
   `bridge_rejected` refusal and the shared lane survives; only `stop()`
   cancels the lane itself. A trusted
   in-process adapter: its `push` must be genuinely awaitable — blocking
