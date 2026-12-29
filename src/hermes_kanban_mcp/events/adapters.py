@@ -23,17 +23,23 @@ Fail-closed rules:
 Delivery is best-effort and bounded (design §12.3): a per-target in-memory
 pending queue (``max_pending``), a per-push timeout (``timeout``, clamped to
 the documented practical cap ``MAX_PUSH_TIMEOUT``) and a per-pass flush cap.
-The pending bound counts every outstanding envelope for a target — queued,
-deferred by the flush cap and in-flight — so concurrent ingress arriving
-during a slow flush cannot exceed ``max_pending``; sheds are audited
-(``bridge_dropped``) exactly once. Shutdown is bounded too
-(``EventHub.stop``): cancelling the lane, any adapter ``aclose`` hook and the
-sender's close share one budget; every adapter call runs on the hub's
-dedicated executor thread and is abandoned at its deadline, so even a
-cancellation-resistant ``push``/``aclose`` never holds shutdown or process
-exit open; adapter thread I/O (``asyncio.to_thread``) runs on daemon pool
-workers kept out of the interpreter-exit join table, so a blocked operation
-never holds process exit open either. Adapters are pushed by an INDEPENDENT
+The pending bound counts every GENUINELY outstanding envelope for a target —
+queued, deferred by the flush cap, in-flight AND abandoned-at-deadline pushes
+whose work is still running — so concurrent ingress arriving during a slow
+flush cannot exceed ``max_pending`` and resistant pushes accumulate against
+the bound; sheds are audited (``bridge_dropped``) exactly once. Shutdown is
+bounded too (``EventHub.stop``): cancelling the lane, every adapter
+``aclose`` hook and the sender's close share one budget; every adapter call
+runs on the hub's dedicated executor thread and is abandoned at its deadline,
+so even a cancellation-resistant ``push``/``aclose`` never holds shutdown or
+process exit open; adapter thread I/O (``asyncio.to_thread``) runs on daemon
+pool workers kept out of the interpreter-exit join table — the daemon policy
+is local to the pool, so unrelated threads keep their own daemon state — and
+a blocked operation never holds process exit open either. Cooperative
+retirement closes the executor thread and its idle workers inside the same
+budget. A v1 adapter awaiting a future owned by its host loop keeps its loop
+affinity: the hub repairs such a push on the host loop within the same
+per-push budget. Adapters are pushed by an INDEPENDENT
 bounded lane task owned by the hub (``EventHub.start()`` spawns it,
 ``stop()`` cancels it); ``drain()``
 never awaits the lane, so a cooperative slow or hung adapter cannot delay

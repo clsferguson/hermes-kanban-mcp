@@ -508,11 +508,16 @@ effectively forever) and a per-pass flush cap. The lane is its own hub task (spa
 slow or hung adapter cannot delay native webhook delivery across passes. Every outcome is
 audited (`bridge_pushed`, `bridge_rejected`, `bridge_timeout`, `bridge_dropped`) — adapters
 are explicitly best-effort in this first extension (no durable replay, no retry contract);
-the webhook outbox keeps the at-least-once semantics. Adapter `push`/`aclose` calls run on a
-per-hub daemon executor thread and are abandoned at their shared shutdown deadline, so even a
-cancellation-resistant adapter never holds shutdown or process exit open. Adapter thread
-I/O (`asyncio.to_thread`) runs on daemon pool workers kept out of the interpreter-exit
-join table, so a blocked operation never holds process exit open either. A trusted
+the webhook outbox keeps the at-least-once semantics. The `max_pending` bound counts
+genuinely outstanding work: a push abandoned at its deadline stays counted until it
+actually completes, so resistant pushes accumulate against the bound. Adapter `push`/`aclose`
+calls run on a per-hub daemon executor thread and are abandoned at their shared shutdown
+deadline, so even a cancellation-resistant adapter never holds shutdown or process exit
+open. Adapter thread I/O (`asyncio.to_thread`) runs on daemon pool workers kept out of the
+interpreter-exit join table — the daemon policy is local to the pool, so unrelated threads
+keep their own daemon state — and cooperative shutdown retires the executor inside the same
+budget. A v1 adapter awaiting a future owned by its host loop keeps its loop affinity: the
+hub repairs such a push on the host loop within the same per-push budget. A trusted
 in-process adapter: its `push` must be genuinely awaitable — blocking synchronous code
 inside `push` stalls the adapter thread, not the server. Embedded servers keep the existing
 `EventHub(bridges=[...])` injection API unchanged — raw bridges are normalized onto the

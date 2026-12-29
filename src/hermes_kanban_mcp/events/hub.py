@@ -63,9 +63,14 @@ class _DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
     holds process exit open even after the hub abandons the waiting coroutine
     at its deadline. Daemonizing the workers AND removing them from the join
     table closes that last exit boundary: saturated or resistant thread I/O
-    is never joined at exit. Every other ``ThreadPoolExecutor`` semantic
-    (bounded workers, work queue, cancel-before-start, shutdown) is inherited
-    unchanged (design §12.3).
+    is never joined at exit. The daemon policy stays LOCAL to this pool: the
+    temporary ``threading.Thread`` subclass daemonizes only constructions
+    shaped like this pool's own workers (the executor's module-level
+    ``_worker`` target with no explicit ``daemon`` argument), so an unrelated
+    thread constructed during the start window keeps its original daemon
+    state, explicit ``daemon=False`` included (Vera P1, t_5fe1c433). Every
+    other ``ThreadPoolExecutor`` semantic (bounded workers, work queue,
+    cancel-before-start, shutdown) is inherited unchanged (design §12.3).
     """
 
     #: Serializes the global ``threading.Thread`` patch below: two hubs'
@@ -78,18 +83,24 @@ class _DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
         super().__init__(*args, **kwargs)
 
     def _adjust_thread_count(self) -> None:
-        # Spawn this round's workers daemonized: Thread is looked up on the
-        # threading module at call time, so the temporary subclass is the
-        # only daemon hook that works across interpreter versions.
+        # Daemonize ONLY this pool's worker-shaped constructions: the
+        # executor builds its workers with the module-level ``_worker``
+        # target and no ``daemon`` argument, so the temporary subclass
+        # defaults daemon=True for exactly that shape and leaves every
+        # other construction — an unrelated explicit ``daemon=False``
+        # included — with its original daemon state (Vera P1, t_5fe1c433).
         with type(self)._patch_lock:
             real_thread = threading.Thread
+            worker_target = concurrent.futures.thread._worker
 
-            class _DaemonThread(real_thread):
+            class _PoolThread(real_thread):
                 def __init__(self, *t_args: Any, **t_kwargs: Any) -> None:
-                    t_kwargs["daemon"] = True
+                    if (t_kwargs.get("daemon") is None
+                            and t_kwargs.get("target") is worker_target):
+                        t_kwargs["daemon"] = True
                     super().__init__(*t_args, **t_kwargs)
 
-            threading.Thread = _DaemonThread
+            threading.Thread = _PoolThread
             try:
                 super()._adjust_thread_count()
             finally:
@@ -122,6 +133,7 @@ class _AdapterExecutor:
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pool: Optional[_DaemonThreadPoolExecutor] = None
         self._lock = threading.Lock()
 
     @property
@@ -129,11 +141,46 @@ class _AdapterExecutor:
         with self._lock:
             if self._loop is None:
                 self._loop = _ThreadWakingSelectorLoop()
-                self._loop.set_default_executor(_DaemonThreadPoolExecutor())
+                self._pool = _DaemonThreadPoolExecutor()
+                self._loop.set_default_executor(self._pool)
                 self._thread = threading.Thread(
                     target=self._run, name="kanban-events-adapter", daemon=True)
                 self._thread.start()
             return self._loop
+
+    def retire(self, timeout: float) -> bool:
+        """Retire the executor loop and its thread pool (cooperative path,
+        Vera P2, t_1b2d9068).
+
+        Shuts the pool down without waiting — idle workers exit on the
+        shutdown sentinel, while a worker blocked in adapter I/O is
+        daemonized and out of the join table, so exit is never held —
+        stops the loop and joins its thread within ``timeout``. A resistant
+        remainder is abandoned (daemon thread) and never holds shutdown
+        open. Safe when never started; a later :attr:`loop` access
+        recreates the executor lazily.
+        """
+        with self._lock:
+            loop, pool, thread = self._loop, self._pool, self._thread
+            if loop is None:
+                return True
+            self._loop = None
+            self._pool = None
+            self._thread = None
+        if pool is not None:
+            pool.shutdown(wait=False)
+        try:
+            # One extra loop round: the best-effort cancel in _await_bounded
+            # queues its cancellation wakeup during this round, and a task's
+            # post-cancel cleanup must run before the loop exits — stop is
+            # therefore re-scheduled from inside the round, never queued
+            # ahead of it (Vera P2: cleanup survives cancellation).
+            loop.call_soon_threadsafe(lambda: loop.call_soon_threadsafe(loop.stop))
+        except RuntimeError:
+            pass  # the loop was already closed
+        if thread is not None:
+            thread.join(max(0.0, timeout))
+        return thread is None or not thread.is_alive()
 
     def _run(self) -> None:
         loop = self._loop
@@ -171,6 +218,72 @@ async def _await_bounded(fut: Any, timeout: float):
         return True, bridge.result(), None
     except BaseException as exc:  # the call's own exception or cancellation
         return True, None, exc
+
+
+async def _await_bounded_task(coro: Any, timeout: float):
+    """Await one host-loop coroutine bounded by ``timeout`` seconds.
+
+    Returns ``(completed, value, error, task)``. ``completed=False`` means the
+    deadline expired: the task gets one best-effort cancel and is abandoned, so
+    the caller is never held past its budget. A cancellation-RESISTANT abandoned
+    task can still be joined by the runner's exit gather; the native sender
+    close (the only host-loop user) is cooperative by contract.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=max(0.0, timeout))
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        return False, None, None, task
+    try:
+        return True, task.result(), None, task
+    except BaseException as exc:
+        return True, None, exc, task
+
+
+def _is_loop_affinity_error(error: BaseException) -> bool:
+    """True when ``error`` is CPython's cross-loop Future await rejection
+    (``"... attached to a different loop"``): a v1 adapter awaiting a future
+    owned by its host loop while executing on the hub's executor loop.
+    """
+    return isinstance(error, RuntimeError) and "different loop" in str(error)
+
+
+def _reset_host_future_state(bridge: Any, host_loop: asyncio.AbstractEventLoop) -> None:
+    """Clear the stale await registration an abandoned executor attempt leaves
+    on host-loop futures the bridge holds (Vera P1, t_1b2d9068).
+
+    CPython's cross-loop Future await raises ``"... attached to a different
+    loop"`` and leaves ``_asyncio_future_blocking`` set on the future, so the
+    bridge's NEXT await of that same future raises ``"await wasn't used with
+    future"`` instead of suspending. Resetting the flag lets the host-loop
+    repair attempt register cleanly and honour the bridge's v1 loop affinity.
+    """
+    for value in getattr(bridge, "__dict__", {}).values():
+        if (isinstance(value, asyncio.Future) and not value.done()
+                and value.get_loop() is host_loop):
+            value._asyncio_future_blocking = False
+
+
+class _PushTracker:
+    """One push's REAL-completion marker for the ``max_pending`` bound.
+
+    ``done()`` flips only when the push coroutine actually finished: the
+    ``run_coroutine_threadsafe`` future completes as soon as the hub cancels
+    its wait, even while a cancellation-resistant adapter keeps running, so
+    the bound must not read completion from that future (Vera P1,
+    t_1b2d9068). An unsettled push stays counted against ``max_pending``.
+    """
+    __slots__ = ("settled",)
+
+    def __init__(self) -> None:
+        self.settled = False
+
+    def done(self) -> bool:
+        return self.settled
 
 
 class EventHub:
@@ -214,10 +327,19 @@ class EventHub:
         self._stop = asyncio.Event()
         self._executor = _AdapterExecutor()
         self._pending_bridges: list[tuple[Any, dict[str, Any]]] = []
-        #: ``id(envelope)`` of pushes currently in flight; they stay counted in
-        #: ``_pending_bridges`` until settled, so the per-target ``max_pending``
-        #: bound is exact under concurrent ingress.
-        self._bridge_inflight: set[int] = set()
+        #: ``(id(target), id(envelope))`` of pushes currently in flight; they
+        #: stay counted in ``_pending_bridges`` until settled, so the
+        #: per-target ``max_pending`` bound is exact under concurrent ingress.
+        #: The key is per-target because one envelope object fans out to every
+        #: matching target: a slow target's in-flight push must not mask the
+        #: healthy target's copy of the same envelope.
+        self._bridge_inflight: set[tuple[int, int]] = set()
+        #: ``(target, envelope, handle)`` of pushes abandoned at their
+        #: deadline whose work is STILL genuinely running: they stay counted
+        #: in ``_pending_bridges`` until the handle completes, so the
+        #: per-target ``max_pending`` bound is exact for resistant adapters
+        #: too (Vera P1, t_1b2d9068).
+        self._outstanding_pushes: list[tuple[Any, dict[str, Any], Any]] = []
         self.counters: dict[str, int] = {}
 
     # --- configuration ------------------------------------------------------
@@ -311,19 +433,23 @@ class EventHub:
         adapter cannot grow the queue without limit and nothing is silently
         lost without an audit trail (design §12.3).
 
-        The bound counts EVERY outstanding envelope for the target — queued,
-        deferred by the per-pass flush cap and in-flight pushes all remain in
-        ``_pending_bridges`` until settled (``_flush_bridges`` retires an item
-        only after its push completes) — so concurrent ingress arriving during
-        a slow flush cannot push the backlog past ``max_pending``. An in-flight
+        The bound counts EVERY genuinely outstanding envelope for the target —
+        queued, deferred by the per-pass flush cap, in-flight AND abandoned-at-
+        deadline pushes whose work is still running all remain in
+        ``_pending_bridges`` until their push actually completes, so concurrent
+        ingress arriving during a slow flush cannot push the backlog past
+        ``max_pending`` and resistant pushes accumulate against the bound
+        instead of behind an empty queue (Vera P1, t_1b2d9068). An in-flight
         envelope is never re-dropped: the shed target is the oldest QUEUED one,
         and when everything outstanding is already in flight the incoming
         envelope is the one shed (audited exactly once either way).
         """
+        self._settle_outstanding_pushes()  # completed pushes free their slot now
         queued = [i for i, (t, _e) in enumerate(self._pending_bridges) if t is target]
         if len(queued) >= target.max_pending:
             drop_at = next((i for i in queued
-                            if id(self._pending_bridges[i][1]) not in self._bridge_inflight),
+                            if (id(target), id(self._pending_bridges[i][1]))
+                            not in self._bridge_inflight),
                            None)
             if drop_at is None:
                 # Every slot is an in-flight push: shed the incoming envelope.
@@ -352,6 +478,34 @@ class EventHub:
         if i is not None:
             self._pending_bridges.pop(i)
 
+    def _retire_push(self, target: BridgeTarget, envelope: dict[str, Any]) -> None:
+        """Settle one push: drop its in-flight mark and retire the envelope
+        from the pending queue. Idempotent."""
+        self._bridge_inflight.discard((id(target), id(envelope)))
+        self._settle_bridge(target, envelope)
+
+    def _settle_outstanding_pushes(self) -> None:
+        """Retire every outstanding push whose work actually completed."""
+        if not self._outstanding_pushes:
+            return
+        still_outstanding: list[tuple[Any, dict[str, Any], Any]] = []
+        for target, envelope, handle in self._outstanding_pushes:
+            if handle.done():
+                self._retire_push(target, envelope)
+            else:
+                still_outstanding.append((target, envelope, handle))
+        self._outstanding_pushes = still_outstanding
+
+    async def _tracked_push(self, bridge: Any, envelope: dict[str, Any],
+                            tracker: _PushTracker) -> Any:
+        """Run one adapter push, marking ``tracker`` only on REAL completion
+        (including a propagated cancellation): a swallowed cancellation leaves
+        the work outstanding against the target's ``max_pending`` bound."""
+        try:
+            return await bridge.push(envelope)
+        finally:
+            tracker.settled = True
+
     async def _flush_bridges(self) -> None:
         """Push queued envelopes with bounded cost per lane pass.
 
@@ -362,39 +516,75 @@ class EventHub:
         pass, so a transient adapter outage cannot block the native webhook
         drain (design §12.3). Pushes run on the hub's executor thread and are
         abandoned at their deadline, so a cancellation-resistant adapter
-        cannot hold shutdown or process exit open either. Deferred and
-        in-flight envelopes stay counted in
-        the pending queue until settled, which is what keeps the per-target
-        ``max_pending`` bound exact under concurrent ingress. Outcome/ack
+        cannot hold shutdown or process exit open either.
+
+        The per-target ``max_pending`` bound counts GENUINELY outstanding
+        work: an envelope abandoned at its deadline stays counted until its
+        push actually completes, so a resistant adapter's abandoned pushes
+        accumulate against the bound instead of behind an empty queue (Vera
+        P1, t_1b2d9068). A v1 adapter awaiting a future owned by its host loop
+        keeps its loop affinity: the hub repairs such a push on the host loop
+        within the same per-push budget (Vera P1, t_1b2d9068). Outcome/ack
         contract: ``push`` returns True on acceptance (``bridge_pushed``) or
         False on refusal (``bridge_rejected``); raising adapters are treated as
-        refusals. There is no adapter retry — adapters are documented
-        best-effort; the webhook outbox keeps the durable at-least-once
+        refusals. There is no delivery retry — the affinity repair repairs
+        the execution shape of a push that raised before completing, not a
+        failed delivery; the webhook outbox keeps the durable at-least-once
         semantics.
         """
+        self._settle_outstanding_pushes()
         flushed: dict[int, int] = {}
         for target, envelope in list(self._pending_bridges):
             if self._queued_index(target, envelope) is None:
                 continue  # shed concurrently while this pass was running
+            if (id(target), id(envelope)) in self._bridge_inflight:
+                continue  # genuinely outstanding: settled on real completion
             if flushed.get(id(target), 0) >= FLUSH_MAX_PER_TARGET:
                 continue  # stays queued (and counted) for the next pass
             flushed[id(target)] = flushed.get(id(target), 0) + 1
-            self._bridge_inflight.add(id(envelope))
-            try:
-                completed, accepted, error = await _await_bounded(
-                    self._executor.submit(target.bridge.push(envelope)),
-                    target.push_timeout)
-                if not completed:
+            self._bridge_inflight.add((id(target), id(envelope)))
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            tracker = _PushTracker()
+            future = self._executor.submit(
+                self._tracked_push(target.bridge, envelope, tracker))
+            completed, accepted, error = await _await_bounded(
+                future, target.push_timeout)
+            outstanding: Optional[Any] = None
+            if completed and error is None:
+                outcome = "bridge_pushed" if accepted else "bridge_rejected"
+                self._retire_push(target, envelope)
+            elif completed and isinstance(error, asyncio.CancelledError):
+                # cancelled mid-push: settles without an audit once the push
+                # actually completes (append BEFORE the raise: the trailing
+                # outstanding append is unreachable past it).
+                self._outstanding_pushes.append((target, envelope, tracker))
+                raise error
+            elif completed and _is_loop_affinity_error(error):
+                _reset_host_future_state(target.bridge, loop)
+                remaining = max(0.0, target.push_timeout - (loop.time() - started))
+                repaired, accepted, error, handle = await _await_bounded_task(
+                    target.bridge.push(envelope), remaining)
+                if not repaired:
                     outcome = "bridge_timeout"
-                elif error is not None:
-                    if isinstance(error, asyncio.CancelledError):
-                        raise error  # cancelled mid-push: settles without an audit
-                    outcome = "bridge_rejected"
-                else:
+                    outstanding = handle
+                elif error is None:
                     outcome = "bridge_pushed" if accepted else "bridge_rejected"
-            finally:
-                self._bridge_inflight.discard(id(envelope))
-                self._settle_bridge(target, envelope)
+                    self._retire_push(target, envelope)
+                elif isinstance(error, asyncio.CancelledError):
+                    self._outstanding_pushes.append((target, envelope, handle))
+                    raise error
+                else:
+                    outcome = "bridge_rejected"
+                    self._retire_push(target, envelope)
+            elif completed:
+                outcome = "bridge_rejected"  # a raising adapter: refusal
+                self._retire_push(target, envelope)
+            else:
+                outcome = "bridge_timeout"  # deadline expired: work outstanding
+                outstanding = tracker
+            if outstanding is not None:
+                self._outstanding_pushes.append((target, envelope, outstanding))
             self.store.audit("-", envelope["eventId"], outcome, None, 0,
                              target.name)
             self._bump(outcome)
@@ -559,6 +749,7 @@ class EventHub:
     async def start(self) -> None:
         self._stop.clear()
         self._bridge_inflight.clear()  # stale ids from an abandoned push
+        self._outstanding_pushes.clear()  # stale handles from an abandoned push
         for board in self.boards:
             tail = self._tail_for(board)
             self._tasks.append(asyncio.create_task(self._run_tail(tail, board)))
@@ -589,13 +780,19 @@ class EventHub:
 
         Cancels every task and waits at most ``timeout`` seconds for them to
         finish; a task that swallows its cancellation is abandoned rather than
-        awaited forever. Optional async cleanup then runs inside the SAME
+        awaited forever. Optional adapter cleanup then runs inside the SAME
         budget on the executor thread: every adapter's ``aclose`` (when it
-        exposes one), then the sender's own close. Each hook gets one
-        best-effort cancel at the deadline and is abandoned if it ignores it,
-        so every cleanup error or timeout is swallowed, shutdown always
-        completes, and process exit is never blocked by a slow, hung or
-        cancellation-resistant adapter (design §12.3).
+        exposes one). Each hook gets one best-effort cancel at the deadline
+        and is abandoned if it ignores it. The native sender's own close runs
+        on its OWNING loop (v1 loop affinity, Vera P2, t_1b2d9068) inside the
+        same shared budget — an injected sender bound to the server loop is
+        never silently skipped off-loop. Cooperative retirement then closes
+        the executor inside the SAME budget: idle pool workers exit, the loop
+        stops and its thread is joined when the remaining budget allows; a
+        resistant remainder is abandoned (daemon, unjoined). So every cleanup
+        error or timeout is swallowed, shutdown always completes, and process
+        exit is never blocked by a slow, hung or cancellation-resistant
+        adapter (design §12.3).
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
@@ -606,7 +803,7 @@ class EventHub:
             task.cancel()
         if tasks:
             await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
-        for hook in self._cleanup_hooks():
+        for hook in self._adapter_close_hooks():
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break  # budget spent: cleanup never holds exit open
@@ -614,17 +811,25 @@ class EventHub:
                 await _await_bounded(self._executor.submit(hook()), remaining)
             except Exception:
                 pass  # a raising hook is best-effort, like a slow one
+        sender = self.sender
+        sender_close = getattr(sender, "aclose", None) if sender is not None else None
+        if callable(sender_close):
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                try:
+                    await _await_bounded_task(sender_close(), remaining)
+                except Exception:
+                    pass  # a raising sender close is best-effort, like a slow one
+        self._executor.retire(max(0.0, deadline - loop.time()))
+        self._settle_outstanding_pushes()
 
-    def _cleanup_hooks(self) -> list[Callable[[], Awaitable[Any]]]:
-        """The optional async cleanup hooks: each adapter's ``aclose`` (only
-        when it exposes a callable one), then the sender's own."""
+    def _adapter_close_hooks(self) -> list[Callable[[], Awaitable[Any]]]:
+        """The adapter cleanup hooks: each adapter's ``aclose`` (only when it
+        exposes a callable one). The sender's own close runs separately on its
+        owning loop (see :meth:`stop`)."""
         hooks: list[Callable[[], Awaitable[Any]]] = []
         for target in self.bridges:
             aclose = getattr(target.bridge, "aclose", None)
             if callable(aclose):
                 hooks.append(aclose)
-        sender = self.sender
-        aclose = getattr(sender, "aclose", None) if sender is not None else None
-        if callable(aclose):
-            hooks.append(aclose)
         return hooks

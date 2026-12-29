@@ -2,13 +2,15 @@
 
 Covers: spec parsing fail-closed rules, dotted-module loading (no discovery,
 no remote code), the reference fake adapter, operator-scoped filters, bounded
-per-target delivery (max_pending drop-oldest + audit), per-push timeout
-isolation from the native webhook drain (independent adapter lane), the
-practical timeout cap, the per-pass flush cap, raw-bridge backward
-compatibility, lane shutdown cancellation, cancellation-resistant cleanup
+per-target delivery (max_pending drop-oldest + audit; abandoned pushes stay
+counted until real completion), per-push timeout isolation from the native
+webhook drain (independent adapter lane), the practical timeout cap, the
+per-pass flush cap, raw-bridge backward compatibility, owner-loop v1
+affinity repair, lane shutdown cancellation, cancellation-resistant cleanup
 abandonment (survives cancellation; shutdown/exit never held open),
-EventsConfig parsing and main() wiring. No external services or provider
-credentials.
+unrelated-thread daemon-state locality, cooperative executor retirement,
+sender close on its owning loop, EventsConfig parsing and main() wiring. No
+external services or provider credentials.
 """
 
 from __future__ import annotations
@@ -416,7 +418,13 @@ async def test_concurrent_ingress_bounds_each_target_independently(tmp_path):
     await hub._flush_bridges()
     assert len(fast.bridge.received) == 3  # the healthy lane delivered everything
     assert sum(1 for a in store._audit if a["outcome"] == "bridge_timeout") == 2
-    assert hub._pending_bridges == []  # both lanes' pushes retired exactly once
+    # The bound counts genuinely outstanding work (Vera P1, t_1b2d9068): the
+    # slow target's two abandoned pushes stay counted until they actually
+    # complete (the gate is never released), while the healthy target retired
+    # exactly once and delivered everything.
+    assert len(hub._pending_bridges) == 2
+    assert all(t is slow for t, _ in hub._pending_bridges)
+    assert hub._bridge_inflight  # the slow target's pushes are outstanding
 
 
 @pytest.mark.anyio
@@ -502,6 +510,7 @@ _RESISTANT_LIFESPAN_SCRIPT = """
 import anyio
 import asyncio
 import sys
+import threading
 import time
 
 from hermes_kanban_mcp.events.hub import EventHub
@@ -513,6 +522,7 @@ class ResistantAdapter:
     name = "resistant"
 
     async def push(self, envelope):
+        entered.set()
         while True:  # swallows every cancellation; never returns
             try:
                 await asyncio.sleep(0.02)
@@ -526,13 +536,21 @@ class ResistantAdapter:
             await asyncio.Event().wait()  # resistant forever
 
 
+entered = threading.Event()
+
+
 async def main(store_path):
     hub = EventHub(SubscriberStore(store_path), boards=[],
                    base_url="http://127.0.0.1:9",
                    bridges=[ResistantAdapter()])
     hub._queue_bridge(hub.bridges[0], {"eventId": "0"})
     async with _events_lifespan(hub)(None):
-        await asyncio.sleep(0.05)  # adapter work is in flight at shutdown
+        # Vera t_5fe1c433: assert actual in-flight work, not a fixed sleep.
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set(), "push never entered"
         started = time.monotonic()
     print(f"lifespan returned after {time.monotonic() - started:.3f}s")
 
@@ -612,6 +630,215 @@ def test_subprocess_exits_with_resistant_push_and_cleanup(tmp_path):
     assert "runner exited" in proc.stdout
 
 
+def test_unrelated_thread_keeps_explicit_daemon_state(monkeypatch):
+    """Vera P1 negative control (t_5fe1c433): the adapter pool's worker
+    daemonization stays local to the pool. The worker start window is held
+    open deterministically; an unrelated thread constructed inside it with
+    explicit ``daemon=False`` keeps ``daemon=False``, while the pool's own
+    workers are daemonized and kept out of the interpreter-exit join table."""
+    import concurrent.futures.thread as _ft
+    from hermes_kanban_mcp.events.hub import _DaemonThreadPoolExecutor
+
+    real_thread = threading.Thread
+    real_start = real_thread.start
+    spawning = threading.Event()
+    resume = threading.Event()
+
+    def gated_start(self):
+        if self.name.startswith("kanban-events-io_"):
+            spawning.set()
+            assert resume.wait(5), "worker start window fixture did not release"
+        return real_start(self)
+
+    monkeypatch.setattr(real_thread, "start", gated_start)
+    pool = _DaemonThreadPoolExecutor(max_workers=1)
+    results: list = []
+
+    def submitter():
+        # A NON-daemon caller: inheritance alone cannot daemonize the
+        # workers, so the assertions below pin the local patch itself.
+        results.append(pool.submit(lambda: 42).result(timeout=5))
+
+    worker = threading.Thread(target=submitter, daemon=False)
+    worker.start()
+    assert spawning.wait(5)
+    try:
+        ordinary = real_thread(target=lambda: None, daemon=False)
+        ordinary.start()
+        ordinary.join(timeout=5)
+        assert ordinary.daemon is False, (
+            "pool startup daemonized an unrelated explicit daemon=False")
+    finally:
+        resume.set()
+    worker.join(timeout=5)
+    assert results == [42]
+    assert threading.Thread is real_thread  # the process-wide constructor is restored
+    workers = list(pool._threads)
+    assert workers and all(w.daemon for w in workers)
+    assert all(w not in _ft._threads_queues for w in workers)
+    pool.shutdown(wait=True)
+
+
+@pytest.mark.anyio
+async def test_resistant_pushes_accumulate_against_the_bound(tmp_path):
+    """Vera P1 (t_1b2d9068): a cancellation-suppressing adapter must not let
+    abandoned pushes accumulate behind a bounded pending queue. With
+    ``max_pending=1`` the genuinely outstanding work stays at one push: the
+    later envelopes are shed and audited while the first is still running."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    lock = threading.Lock()
+    release = threading.Event()
+    live: set = set()
+    peak = 0
+
+    class AccumulatingBridge:
+        name = "accumulating"
+
+        async def push(self, envelope):
+            nonlocal peak
+            key = envelope["eventId"]
+            with lock:
+                live.add(key)
+                peak = max(peak, len(live))
+            try:
+                while not release.is_set():
+                    try:
+                        await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        pass
+                return True
+            finally:
+                with lock:
+                    live.discard(key)
+
+    hub = _hub(store,
+               bridges=[BridgeTarget(AccumulatingBridge(), max_pending=1,
+                                     push_timeout=0.035)],
+               drain_interval=0.01)
+    target = hub.bridges[0]
+    await hub.start()
+    for i in range(6):
+        hub._queue_bridge(target, {"eventId": str(i)})
+        await asyncio.sleep(0.08)
+    assert peak == 1, f"abandoned pushes accumulated: peak={peak}"
+    assert len(hub._pending_bridges) == 1  # the outstanding push stays counted
+    sheds = [a for a in store._audit if a["outcome"] == "bridge_dropped"]
+    assert len(sheds) == 5  # every later envelope shed exactly once
+    release.set()
+    # the running lane settles the completed push on its next pass; stop()'s
+    # final settle is the backstop if the push completed but was not yet
+    # polled (a push abandoned at loop close stays counted, conservatively).
+    for _ in range(200):
+        if not hub._pending_bridges:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.wait_for(hub.stop(), timeout=1.0)
+    assert hub._pending_bridges == []  # the completed push retired on settle
+
+
+@pytest.mark.anyio
+async def test_owner_loop_v1_adapter_keeps_loop_affinity(tmp_path):
+    """Vera P1 (t_1b2d9068): the same cooperative raw bridge awaiting a
+    Future owned by its host loop must still be ``bridge_pushed``: the hub
+    repairs such a push on the host loop inside the per-push budget, so the
+    v1 injection signature keeps its loop affinity without a version bump."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    loop = asyncio.get_running_loop()
+
+    class OwnerLoopBridge:
+        name = "owner-loop-v1"
+
+        async def push(self, envelope):
+            if asyncio.get_running_loop() is loop:
+                loop.call_soon(self.pending.set_result, True)
+            return await self.pending
+
+    bridge = OwnerLoopBridge()
+    bridge.pending = loop.create_future()
+    hub = _hub(store, bridges=[bridge], drain_interval=0.01)
+    hub._queue_bridge(hub.bridges[0], {"eventId": "affinity"})
+    await hub.start()
+    for _ in range(200):
+        if not hub._pending_bridges:
+            break
+        await asyncio.sleep(0.01)
+    outcomes = [a["outcome"] for a in store._audit]
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert outcomes == ["bridge_pushed"]
+
+
+@pytest.mark.anyio
+async def test_cooperative_stop_retires_executor_threads(tmp_path):
+    """Vera P2 (t_1b2d9068): cooperative shutdown retires the executor loop
+    thread and its idle pool workers inside the shared budget — repeated
+    stop cycles retain no ``kanban-events-*`` threads."""
+    names = ("kanban-events-adapter", "kanban-events-io")
+    before = {t.ident for t in threading.enumerate() if t.name.startswith(names)}
+    closed: list = []
+
+    class CooperativeBridge:
+        name = "cooperative"
+
+        async def push(self, envelope):
+            return True
+
+        async def aclose(self):
+            closed.append(True)
+
+    for i in range(3):
+        hub = _hub(SubscriberStore(str(tmp_path / f"s{i}.json")),
+                   bridges=[CooperativeBridge()], drain_interval=0.01)
+        hub._queue_bridge(hub.bridges[0], {"eventId": f"cooperative-{i}"})
+        await hub.start()
+        for _ in range(200):
+            if not hub._pending_bridges:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+        assert hub._tasks == []
+    await asyncio.sleep(0.2)
+    after = {t.ident for t in threading.enumerate() if t.name.startswith(names)}
+    assert len(closed) == 3
+    assert not after - before, "cooperative EventHub.stop leaked executor threads"
+
+
+@pytest.mark.anyio
+async def test_sender_close_runs_on_its_owning_loop(tmp_path):
+    """Vera P2 (t_1b2d9068): the native sender's close stays on its owning
+    loop — an injected sender bound to the server loop is never silently
+    skipped when shutdown invokes it off-loop."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+
+    class OwnerLoopSender:
+        max_attempts = 3
+
+        def __init__(self):
+            self.pending = None
+            self.closed = False
+
+        async def deliver(self, subscriber, envelope):
+            self.pending = asyncio.get_running_loop().create_future()
+            return "delivered", 200
+
+        def retry_delay(self, attempts):
+            return 0.0
+
+        async def aclose(self):
+            assert self.pending is not None, "sender was not used"
+            owner = asyncio.get_running_loop() is self.pending.get_loop()
+            if owner:
+                self.pending.get_loop().call_soon(self.pending.set_result, None)
+            await self.pending
+            self.closed = True
+
+    sender = OwnerLoopSender()
+    assert await sender.deliver(None, {}) == ("delivered", 200)
+    hub = _hub(store, sender=sender, drain_interval=0.01)
+    await hub.start()
+    await asyncio.wait_for(hub.stop(timeout=0.5), timeout=1.0)
+    assert sender.closed, "webhook sender cleanup was silently skipped/failed"
+
+
 #: Subprocess fixture for the thread-backed exit boundary (Vera P1,
 #: t_1b2d9068): the adapter's push delegates to ``asyncio.to_thread`` for a
 #: never-returning blocked operation and swallows the cancellation. The hub
@@ -635,6 +862,7 @@ class ResistantThreadIoAdapter:
     name = "resistant-thread-io"
 
     def blocked_io(self):
+        entered.set()
         threading.Event().wait()  # never released: fully resistant
 
     async def push(self, envelope):
@@ -644,13 +872,21 @@ class ResistantThreadIoAdapter:
             await asyncio.Event().wait()  # resistant forever
 
 
+entered = threading.Event()
+
+
 async def main(store_path):
     hub = EventHub(SubscriberStore(store_path), boards=[],
                    base_url="http://127.0.0.1:9",
                    bridges=[ResistantThreadIoAdapter()])
     hub._queue_bridge(hub.bridges[0], {"eventId": "0"})
     async with _events_lifespan(hub)(None):
-        await asyncio.sleep(0.05)  # thread-backed push is in flight at shutdown
+        # Vera t_5fe1c433: assert actual in-flight work, not a fixed sleep.
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set(), "thread-backed push never entered"
         started = time.monotonic()
     print(f"lifespan returned after {time.monotonic() - started:.3f}s")
 

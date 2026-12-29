@@ -625,11 +625,17 @@ outbox are untouched.
   per-hub lazily-started daemon executor thread loop and are abandoned at
   their shared deadline, so even a cancellation-resistant adapter cannot hold
   shutdown or process exit open. Adapter thread I/O (`asyncio.to_thread`) runs
-  on daemon pool workers kept out of the interpreter-exit join table, so a
-  blocked operation never holds process exit open either. A trusted in-process
-  adapter: its `push` must be genuinely awaitable — blocking synchronous code
-  inside `push` stalls the adapter thread, not the server; loop-bound resources
-  belong to the executor loop.
+  on daemon pool workers kept out of the interpreter-exit join table — the
+  daemon policy is local to the pool, so unrelated threads keep their own
+  daemon state — and cooperative shutdown retires the executor inside the same
+  budget. The `max_pending` bound counts genuinely outstanding work: a push
+  abandoned at its deadline stays counted until it actually completes, so
+  resistant pushes accumulate against the bound. A v1 adapter awaiting a
+  future owned by its host loop keeps its loop affinity: the hub repairs such
+  a push on the host loop within the same per-push budget. A trusted
+  in-process adapter: its `push` must be genuinely awaitable — blocking
+  synchronous code inside `push` stalls the adapter thread, not the server;
+  loop-bound resources belong to the executor loop.
 - Outcome/ack contract: `push` returns True on acceptance (`bridge_pushed`) or
   False on refusal (`bridge_rejected`); raising adapters count as refusals.
   There is no adapter retry and no durable replay — adapters are explicitly
