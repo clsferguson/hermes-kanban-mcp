@@ -432,7 +432,9 @@ HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 ### Continuous integration
 
 GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commit SHA.
-Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch triggers):
+Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch triggers);
+the optional dev channel adds a push to `dev` plus a dev-scoped manual dispatch
+(`.github/workflows/dev-release.yml`, documented in `docs/release-channels.md`):
 
 - **CI** (push to `main`): runs the pytest suite in a frozen `uv` environment, builds the
   Docker image for `linux/amd64` and `linux/arm64` without pushing, and runs an MCP
@@ -444,6 +446,13 @@ Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch
   `:<commit-sha>` tag for both architectures, records the digest, then smokes the published
   image. The publish job is the only one holding `packages: write` (its `contents: read`
   covers the checkout); the CI jobs hold `contents: read` only.
+- **Dev release** (`.github/workflows/dev-release.yml`, push to `dev`): the optional
+  development prerelease channel (docs/release-channels.md). Same gate order — classify
+  the CalVer dev tag from the committed package version, run the suite plus the
+  installed-wheel suite, build and smoke the `sha-<commit>` candidate on BOTH
+  architectures (events contract plus a synthetic-data CRUD and bearer auth-gate smoke),
+  then promote that exact tested digest to `:dev` and the version tag. It never moves
+  `:latest` or publishes a stable tag. GITHUB_TOKEN is the only credential used.
 
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
 status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers:
