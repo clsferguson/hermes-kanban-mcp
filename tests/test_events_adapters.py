@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
+import gc
 import subprocess
 import sys
 import threading
 import time
+import warnings
 
 import pytest
 
@@ -2420,3 +2423,305 @@ async def test_public_stop_cancellation_during_force_finish_is_preserved(
     assert task.cancelled()
     assert task.cancelling() == 1
     assert "never retrieved" not in caplog.text
+
+
+# --- Vera t_1ce65718 FINAL findings (shutdown lane, candidate a8217351) ------
+
+@pytest.mark.anyio
+async def test_shared_explicit_context_does_not_misroute_unrelated_host_io(
+        tmp_path):
+    """Vera t_1ce65718 F1 (P1 NEW REGRESSION): a PRE-EXISTING host task
+    sharing its standard explicit Context with the push's owned child must
+    keep HOST-default routing while the child is suspended; only the owned
+    child routes to the hub daemon pool. The candidate seeded the creation
+    ancestry into the SHARED context, so the host's ``to_thread`` was
+    misrouted onto the daemon pool (parent: review-host_0; candidate:
+    kanban-events-io_0). The user marker value survives either way."""
+    from hermes_kanban_mcp.events import hub
+
+    loop = asyncio.get_running_loop()
+    pool = concurrent.futures.ThreadPoolExecutor(
+        thread_name_prefix="review-host")
+    loop.set_default_executor(pool)
+    ctx = contextvars.Context()
+    marker = contextvars.ContextVar("example", default="default")
+    ctx.run(marker.set, "fixture")
+    child_entered = asyncio.Event()
+    release_child = asyncio.Event()
+    host_ready = asyncio.Event()
+
+    def identify():
+        worker = threading.current_thread()
+        return worker.name, worker.daemon, marker.get()
+
+    async def host():
+        host_ready.set()
+        await child_entered.wait()
+        return await asyncio.to_thread(identify)
+
+    host_task = asyncio.create_task(host(), context=ctx)
+    await host_ready.wait()
+
+    class Bridge:
+        name = "review-affine"
+
+        def __init__(self):
+            self.affinity = loop.create_future()
+
+        async def push(self, env):
+            async def child():
+                child_entered.set()
+                await release_child.wait()
+                return await asyncio.to_thread(identify)
+
+            await asyncio.create_task(child(), context=ctx)
+            return True
+
+    h = EventHub(SubscriberStore(str(tmp_path / "s.json")), boards=[],
+                 base_url="http://127.0.0.1:9", bridges=[Bridge()])
+    h.bridges[0].push_timeout = 1
+    h._queue_bridge(h.bridges[0], {"eventId": "synthetic"})
+    flush = asyncio.create_task(h._flush_bridges())
+    async with asyncio.timeout(2):
+        host_result = await host_task
+        release_child.set()
+        await flush
+    await h.stop(timeout=.2)
+    pool.shutdown(wait=False)
+    assert host_result == ("review-host_0", False, "fixture"), host_result
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12),
+                    reason="asyncio.eager_task_factory is 3.12+")
+@pytest.mark.anyio
+async def test_eager_shared_context_child_routes_first_submission_only(
+        tmp_path):
+    """Vera t_1ce65718 F1 control (eager factory): the eager synchronous
+    start must route the OWNED child's FIRST thread submission to the hub
+    daemon pool via TASK-LOCAL ancestry evidence, while the pre-existing
+    host task sharing the same Context keeps host routing — the ancestry
+    must not live in the caller's context (Vera N2 + t_1ce65718 F1)."""
+    from hermes_kanban_mcp.events import hub
+
+    loop = asyncio.get_running_loop()
+    pool = concurrent.futures.ThreadPoolExecutor(
+        thread_name_prefix="review-host")
+    loop.set_default_executor(pool)
+    loop.set_task_factory(asyncio.eager_task_factory)
+    ctx = contextvars.Context()
+    marker = contextvars.ContextVar("example", default="default")
+    ctx.run(marker.set, "fixture")
+    child_entered = asyncio.Event()
+    release_child = asyncio.Event()
+    host_ready = asyncio.Event()
+
+    def identify():
+        worker = threading.current_thread()
+        return worker.name, worker.daemon, marker.get()
+
+    async def host():
+        host_ready.set()
+        await child_entered.wait()
+        return await asyncio.to_thread(identify)
+
+    host_task = asyncio.create_task(host(), context=ctx)
+    await host_ready.wait()
+
+    child_results = []
+
+    class Bridge:
+        name = "review-affine"
+
+        def __init__(self):
+            self.affinity = loop.create_future()
+
+        async def push(self, env):
+            async def child():
+                child_entered.set()
+                await release_child.wait()
+                return await asyncio.to_thread(identify)
+
+            child_results.append(
+                await asyncio.create_task(child(), context=ctx))
+            return True
+
+    h = EventHub(SubscriberStore(str(tmp_path / "s.json")), boards=[],
+                 base_url="http://127.0.0.1:9", bridges=[Bridge()])
+    h.bridges[0].push_timeout = 1
+    h._queue_bridge(h.bridges[0], {"eventId": "synthetic"})
+    flush = asyncio.create_task(h._flush_bridges())
+    async with asyncio.timeout(2):
+        host_result = await host_task
+        release_child.set()
+        await flush
+    await h.stop(timeout=.2)
+    pool.shutdown(wait=False)
+    assert host_result == ("review-host_0", False, "fixture"), host_result
+    assert child_results == [("kanban-events-io_0", True, "fixture")], \
+        child_results
+
+
+@pytest.mark.anyio
+async def test_stop_deadline_bounds_cooperative_sender_cleanup(tmp_path):
+    """Vera t_1ce65718 F2 (P1 NEW REGRESSION): ``stop(timeout)`` must
+    enforce its elapsed-time budget over cooperative cleanup — a sender
+    whose ordinary finally yields ~280 ms previously held the 20 ms stop
+    open for ~300 ms (completion-driven rounds had NO time bound; the
+    parent returned in ~21 ms with the cleanup abandoned). The deadline
+    now cancels the cleanup best-effort at the budget; an IN-BUDGET
+    cleanup still composes to completion."""
+    loop = asyncio.get_running_loop()
+    overrun = []
+
+    class OverrunSender:
+        async def aclose(self):
+            try:
+                await loop.create_future()
+            finally:
+                until = loop.time() + 0.28
+                while loop.time() < until:
+                    await asyncio.sleep(0)
+                overrun.append(True)
+
+    h = EventHub(SubscriberStore(str(tmp_path / "s.json")), boards=[],
+                 base_url="http://127.0.0.1:9", sender=OverrunSender())
+    started = loop.time()
+    await h.stop(timeout=0.02)
+    elapsed = loop.time() - started
+    assert elapsed < 0.15, f"stop overran its 20ms budget: {elapsed:.3f}s"
+    assert not overrun, "cleanup completed past the deadline"
+
+    # In-budget control: a finite cooperative cleanup composes to completion.
+    done = []
+
+    class FiniteSender:
+        async def aclose(self):
+            await asyncio.sleep(0.01)
+            done.append(True)
+
+    h2 = EventHub(SubscriberStore(str(tmp_path / "s2.json")), boards=[],
+                  base_url="http://127.0.0.1:9", sender=FiniteSender())
+    started = loop.time()
+    await h2.stop(timeout=0.5)
+    assert done, "in-budget cleanup was abandoned"
+    assert loop.time() - started < 0.5
+
+
+@pytest.mark.anyio
+async def test_cancelled_stop_still_retires_idle_worker(tmp_path):
+    """Vera t_1ce65718 STOP-CANCEL neighboring (P2 NEW REGRESSION):
+    cancelling the PUBLIC ``stop()`` during sender-close force-finish must
+    PRESERVE the cancellation AND retire the hub workers in that SAME call
+    — the candidate raised ``CancelledError`` but skipped retirement,
+    leaving the idle worker alive until a second stop. The server lifespan
+    calls ``stop()`` exactly once (server.py:340), so a caller retry must
+    not be required."""
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    worker = []
+
+    class Bridge:
+        name = "retirement"
+
+        def __init__(self):
+            self.affinity = loop.create_future()
+
+        async def push(self, env):
+            worker.append(await asyncio.to_thread(threading.current_thread))
+            return True
+
+    class Sender:
+        async def aclose(self):
+            try:
+                await loop.create_future()
+            finally:
+                entered.set()
+                await release.wait()
+
+    h = EventHub(SubscriberStore(str(tmp_path / "s.json")), boards=[],
+                 base_url="http://127.0.0.1:9",
+                 bridges=[Bridge()], sender=Sender())
+    h.bridges[0].push_timeout = 1
+    h._queue_bridge(h.bridges[0], {"eventId": "synthetic"})
+    await h._flush_bridges()
+    assert worker and worker[0].name.startswith("kanban-events-io")
+    stop = asyncio.create_task(h.stop(timeout=.04))
+    async with asyncio.timeout(2):
+        await entered.wait()
+        stop.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+    await asyncio.to_thread(worker[0].join, 0.15)
+    assert not worker[0].is_alive(), \
+        "idle worker survived a cancelled stop()"
+
+
+@pytest.mark.anyio
+async def test_create_task_validation_matches_stdlib_timing(tmp_path):
+    """Vera t_1ce65718 TASK-VALIDATION (P3 NEW REGRESSION): during an open
+    owner window a host ``asyncio.create_task(None)`` must raise TypeError
+    SYNCHRONOUSLY (stdlib Task validation timing), not return a Task that
+    fails on await — the wrapper coroutine layer deferred the check. A
+    valid coroutine still creates and runs normally inside the window."""
+    from hermes_kanban_mcp.events import hub
+
+    loop = asyncio.get_running_loop()
+    pool = hub._DaemonThreadPoolExecutor()
+    holder: list = [None]
+    before = (loop.create_task, loop.run_in_executor)
+    try:
+        with hub._push_window(loop, holder, pool) as (creators, tracked):
+            assert tracked
+            for bad in (None, 42, "x"):
+                with pytest.raises(TypeError) as excinfo:
+                    loop.create_task(bad)
+                assert "a coroutine was expected" in str(excinfo.value)
+
+            async def ok():
+                return True
+
+            good = loop.create_task(ok())
+            assert await good is True
+            assert len(creators) == 1
+    finally:
+        pool.shutdown(wait=False)
+    assert (loop.create_task, loop.run_in_executor) == before
+
+
+@pytest.mark.anyio
+async def test_cancelled_unstarted_task_disposes_wrapper_silently(tmp_path):
+    """Vera t_1ce65718 OBS-2 (P4 NEW diagnostic REGRESSION): a task
+    cancelled BEFORE its first step must dispose the wrapper coroutine
+    layer without a ``never awaited`` RuntimeWarning (candidate: 1 warning
+    on 3.11-3.13; parent: 0) and the child must never start."""
+    from hermes_kanban_mcp.events import hub
+
+    loop = asyncio.get_running_loop()
+    pool = hub._DaemonThreadPoolExecutor()
+    holder: list = [None]
+    started = []
+
+    async def child():
+        started.append(True)
+
+    before = (loop.create_task, loop.run_in_executor)
+    try:
+        with hub._push_window(loop, holder, pool) as (creators, tracked):
+            with warnings.catch_warnings(record=True) as log:
+                warnings.simplefilter("always", RuntimeWarning)
+                task = loop.create_task(child())
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                del task
+                await asyncio.sleep(0)
+                gc.collect()
+                never = [w for w in log
+                         if "never awaited" in str(w.message)]
+            assert not never, [str(w.message) for w in never]
+            assert not started
+    finally:
+        pool.shutdown(wait=False)
+    assert (loop.create_task, loop.run_in_executor) == before

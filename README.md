@@ -542,16 +542,20 @@ participating in dispatch and creator tracking), and the last closer restores
 the exact originals — order-independently (per-loop registry), so no stale
 wrapper survives and `asyncio.run` teardown keeps standard method semantics.
 Thread-I/O routing consults only OPEN windows via creator-chain
-evidences: holder membership, the creation-ancestry stack — seeded into
-each intercepted task's OWN context at creation, so an explicit
-`context=` task (which inherits neither the ambient stack nor a recorded
-creator yet) is routed from its FIRST submission too — and the central
-creator map; work surviving a closed window takes the deterministic
-host-default disposition. Force-finish rounds are completion-driven, not
-ceiling-driven (any supported finite async cleanup composes),
-cancellation-resistant, and PRESERVE a concurrent `stop()` cancellation:
-cleanup ownership is never abandoned mid-flight and owned descendants are
-never left pending at exit.
+evidences: holder membership, the creation ancestry — recorded
+TASK-LOCALLY in the per-loop registry keyed by the created task at
+`create_task` time (never a Context value), so an explicit `context=`
+task (and an eager-factory synchronous start) is routed from its FIRST
+submission too, while a sibling task sharing the same Context keeps
+host-default routing — and the central creator map; work surviving a
+closed window takes the deterministic host-default disposition.
+Force-finish rounds are completion-driven, not ceiling-driven (any
+supported finite async cleanup composes within budget), bounded by the
+shared ENFORCEABLE elapsed-time deadline plus one documented
+finalization window, cancellation-resistant, and PRESERVE a concurrent
+`stop()` cancellation: cleanup ownership is never abandoned mid-flight,
+owned descendants are never left pending at exit, and a cancelled
+`stop()` still retires the executor in the SAME call.
 Private slot names are mangled
 exactly as CPython does (leading underscores stripped from the class name). A push-originated `CancelledError` settles as an audited
 `bridge_rejected` refusal and the shared lane survives; only `stop()` cancels the lane

@@ -13,7 +13,6 @@ import asyncio
 import concurrent.futures
 import concurrent.futures.thread
 import contextlib
-import contextvars
 import inspect
 import threading
 import weakref
@@ -36,6 +35,14 @@ from hermes_kanban_mcp.events.tailer import EventTail
 #: are force-finished at their await point inside the same budget, so neither
 #: shape can keep the runner's exit gather waiting.
 STOP_TIMEOUT = 5.0
+
+#: Bounded finalization window granted to the force-finish rounds after the
+#: enforceable deadline (Vera t_1ce65718 F2 + STOP-CANCEL): a pending caller
+#: cancellation is delivered and PROPAGATES inside it, late descendants are
+#: re-scanned and detached like any other round; when it expires, unfinished
+#: stragglers are cancelled best-effort and the lane returns, so ``stop()``
+#: is bounded by timeout + this grace — never by the cleanup's length.
+_EXIT_GRACE_SECONDS = 0.05
 
 
 class _ThreadWakingSelectorLoop(asyncio.SelectorEventLoop):
@@ -340,13 +347,19 @@ async def _await_bounded_task(aw: Any, timeout: float,
     propagating ``CancelledError``. A cancellation arriving DURING
     force-finish is PRESERVED, not swallowed: the rounds complete first
     (ownership intact, exceptions retrieved) and the cancellation
-    re-raises (Vera STOP-CANCEL, t_3f409037). ``owned_provider`` computes
+    re-raises (Vera STOP-CANCEL, t_3f409037). The force-finish rounds are
+    bounded by this SAME elapsed-time deadline (Vera t_1ce65718 F2):
+    cleanup exceeding the budget gets one bounded finalization window and
+    is then abandoned best-effort, so the caller is never held past
+    ``timeout`` by cooperative cleanup.
+    ``owned_provider`` computes
     the set of tasks owned by the push (creator chain rooted at the push
     task) at abandonment time AND re-scans every force-finish round for
     descendants created during terminal cleanup (Vera F3-open,
     t_562ce646); ``None`` keeps the legacy contract (cancel first, any
     task edge detached recursively)."""
     task = aw if isinstance(aw, asyncio.Task) else asyncio.ensure_future(aw)
+    deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
 
     def _owned() -> Optional[set]:
         return owned_provider() if owned_provider is not None else None
@@ -355,11 +368,13 @@ async def _await_bounded_task(aw: Any, timeout: float,
         done, _pending = await asyncio.wait({task}, timeout=max(0.0, timeout))
     except asyncio.CancelledError:
         await _force_finish_owner_task(task, _owned(),
-                                       children_provider=owned_provider)
+                                       children_provider=owned_provider,
+                                       deadline=deadline)
         raise
     if not done:
         _completed, cancelled_during = await _force_finish_owner_task(
-            task, _owned(), children_provider=owned_provider)
+            task, _owned(), children_provider=owned_provider,
+            deadline=deadline)
         if cancelled_during:
             # A cancellation that arrived WHILE bounded cleanup was running
             # is PRESERVED, not swallowed (Vera STOP-CANCEL, t_3f409037):
@@ -372,16 +387,6 @@ async def _await_bounded_task(aw: Any, timeout: float,
         return True, task.result(), None, task
     except BaseException as exc:
         return True, None, exc, task
-
-
-#: Creation-ancestry stack for owner-first push windows (Vera N2,
-#: t_562ce646): each ``create_task`` interception prepends its creator, and
-#: a Task copies the ambient context at creation — so a descendant started
-#: synchronously by the eager task factory carries its ancestry in its OWN
-#: context from its FIRST submission, before any creator map could record
-#: it. Never read outside a push window's thread.
-_PUSH_CREATION_STACK: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
-    "_push_creation_stack", default=())
 
 
 def _current_task() -> Optional[asyncio.Task]:
@@ -418,23 +423,29 @@ class _LoopPushRegistry:
     participating in BOTH.
     """
 
-    __slots__ = ("windows", "originals", "creators")
+    __slots__ = ("windows", "originals", "creators", "ancestry")
 
     def __init__(self, originals: tuple) -> None:
         self.windows: list = []
         self.originals = originals
         self.creators: dict = {}
+        #: TASK-LOCAL creation evidence keyed by the CREATED task (Vera
+        #: t_1ce65718 F1): never a Context value, so a sibling task sharing
+        #: an owned child's explicit Context cannot inherit the ancestry.
+        self.ancestry: dict = {}
 
     def route(self, current: Optional[asyncio.Task]
               ) -> Optional["_DaemonThreadPoolExecutor"]:
         """The pool of the innermost OPEN window owning ``current``'s
         creation ancestry, or None for host-default routing. Three
         ownership evidences, innermost window first: direct holder
-        membership; the creation-ancestry stack inherited at create_task
-        time (eager synchronous starts); and the creator CHAIN through the
-        central map — an explicit ``context=`` Task does not inherit the
-        ambient stack, but its intercepted creation still ties it to its
-        actual creator (Vera N2 explicit-context routing, t_d7e36739).
+        membership; the TASK-LOCAL creation chain recorded for ``current``
+        at create_task time — an eager synchronous start routes its FIRST
+        submission through it (Vera N2, t_3f409037); and the creator CHAIN
+        through the central map. The ancestry evidence is keyed by the
+        CREATED task in the registry, never carried in a Context value: a
+        pre-existing host task sharing an owned child's explicit Context
+        keeps host-default routing (Vera t_1ce65718 F1).
         """
         if current is None:
             return None
@@ -442,10 +453,12 @@ class _LoopPushRegistry:
         for window in reversed(windows):
             if window.owns(current):
                 return window.pool
-        stack = _PUSH_CREATION_STACK.get(())
-        for window in reversed(windows):
-            if window.holder and window.holder[0] in stack:
-                return window.pool
+        chain = self.ancestry.get(current)
+        if chain:
+            for element in chain:
+                for window in reversed(windows):
+                    if window.owns(element):
+                        return window.pool
         task = current
         seen: set = set()
         while task is not None and id(task) not in seen:
@@ -457,12 +470,13 @@ class _LoopPushRegistry:
         return None
 
     def prune(self) -> None:
-        """Drop every creator entry that does not reach a STILL-OPEN window's
-        push task: the closed window's own entries plus orphans recorded
-        during its lifetime (an entry whose chain roots outside every window).
-        Closed windows therefore stop participating in creator tracking, and
-        surviving work takes the deterministic host-default disposition.
-        Called AFTER the closed window was removed from ``self.windows``."""
+        """Drop every creator/ancestry entry that does not reach a
+        STILL-OPEN window's push task: the closed window's own entries plus
+        orphans recorded during its lifetime (an entry whose chain roots
+        outside every window). Closed windows therefore stop participating
+        in creator tracking, and surviving work takes the deterministic
+        host-default disposition. Called AFTER the closed window was removed
+        from ``self.windows``."""
         remaining = [w.holder[0] for w in self.windows if w.holder]
         for task in list(self.creators):
             chain = task
@@ -476,6 +490,10 @@ class _LoopPushRegistry:
                 chain = self.creators.get(chain)
             if not keeps:
                 del self.creators[task]
+        for task in list(self.ancestry):
+            if not any(element is root for root in remaining
+                       for element in self.ancestry[task]):
+                del self.ancestry[task]
 
 
 @contextlib.contextmanager
@@ -496,17 +514,19 @@ def _push_window(loop: asyncio.AbstractEventLoop, task_holder: list,
     keeps the configured host pool and is joined at exit (Vera P1,
     t_bb5dc8dd finding 5).
 
-    Tasks created during any open window record their creator in the
-    per-loop registry, so the abandonment boundary can tell the push's
-    OWNED children (creator chain rooted at ``task_holder[0]``) from
-    borrowed awaitables and from concurrent hub machinery (e.g.
-    ``wait_for`` internals of the drain loop): an await edge or mere
-    co-occurrence in time does NOT establish ownership (Vera F4-open,
-    t_562ce646). Each intercepted task's OWN context is seeded with the
-    creator chain at creation time, so even an eager-factory synchronous
-    start with an explicit ``context=`` (which inherits neither the
-    ambient stack nor a recorded creator yet) routes its FIRST thread
-    submission through the ancestry evidence (Vera N2, t_3f409037).
+    Tasks created during any open window record their creator AND full
+    creation chain in the per-loop registry keyed by the CREATED TASK —
+    task-local evidence, never a Context value — so the abandonment
+    boundary can tell the push's OWNED children (creator chain rooted at
+    ``task_holder[0]``) from borrowed awaitables and from concurrent hub
+    machinery (e.g. ``wait_for`` internals of the drain loop): an await
+    edge or mere co-occurrence in time does NOT establish ownership
+    (Vera F4-open, t_562ce646). The chain is bound during the wrapper's
+    FIRST step, so even an eager-factory synchronous start with an
+    explicit ``context=`` routes its FIRST thread submission through the
+    ancestry evidence (Vera N2, t_3f409037) without contaminating a
+    sibling task that shares the same Context object (Vera t_1ce65718
+    F1).
 
     Yields ``(creators, tracked)``. The FIRST window to open on a loop
     installs the single wrapper pair; closing a window removes it from the
@@ -532,28 +552,34 @@ def _push_window(loop: asyncio.AbstractEventLoop, task_holder: list,
                     executor = routed
             return _saved(executor, func, *args)
 
-        async def _seeded_ancestry(_coro, _entry):
-            # Bind the creator chain INSIDE the created task's own context
-            # before its first step: an explicit ``context=`` Task does not
-            # inherit the ambient stack, and an eager task factory runs the
-            # coroutine synchronously BEFORE ``creators[created]`` is
-            # recorded — first-submission routing therefore needs the
-            # ancestry in the task's OWN context, not only in the caller's
-            # (Vera N2, t_3f409037). The supplied context's own values
-            # (e.g. its marker) are untouched; the binding resets on exit.
-            token = _PUSH_CREATION_STACK.set(_entry)
-            try:
-                return await _coro
-            finally:
-                _PUSH_CREATION_STACK.reset(token)
+        async def _seeded_chain(_coro, _chain, _registry):
+            # Record the creator chain TASK-LOCALLY, keyed by the created
+            # task, during the wrapper's FIRST step — before the wrapped
+            # coroutine's first submission: an eager task factory runs the
+            # coroutine synchronously inside create_task, before the caller
+            # could record ``creators[created]`` (Vera N2, t_3f409037).
+            # The evidence lives in the registry, NEVER in a Context value,
+            # so a sibling task sharing the same explicit Context keeps
+            # host-default routing (Vera t_1ce65718 F1).
+            task = _current_task()
+            if task is not None:
+                _registry.ancestry[task] = _chain
+            return await _coro
 
         def _tracked_create(coro, *args, _registry=registry,
                             _saved=saved_create, **kwargs):
+            # Stdlib validation timing: a non-coroutine raises TypeError
+            # SYNCHRONOUSLY, exactly as ``Task.__init__`` does on the
+            # unwrapped loop — the wrapper layer must not defer it (Vera
+            # t_1ce65718 TASK-VALIDATION).
+            if not asyncio.coroutines.iscoroutine(coro):
+                raise TypeError(
+                    "a coroutine was expected, got %s"
+                    % type(coro).__name__)
             creator = _current_task()
-            stack = _PUSH_CREATION_STACK.get(())
-            entry = ((creator,) + stack) if creator is not None else stack
-            token = _PUSH_CREATION_STACK.set(entry)
-            wrapper = (_seeded_ancestry(coro, entry)
+            chain = (((creator,) + _registry.ancestry.get(creator, ()))
+                     if creator is not None else ())
+            wrapper = (_seeded_chain(coro, chain, _registry)
                        if creator is not None else None)
             try:
                 created = _saved(wrapper if wrapper is not None else coro,
@@ -564,14 +590,24 @@ def _push_window(loop: asyncio.AbstractEventLoop, task_holder: list,
                 if wrapper is not None:
                     wrapper.close()
                 raise
-            finally:
-                _PUSH_CREATION_STACK.reset(token)
             if creator is not None:
                 # Recorded ONLY on success: a raising task factory must not
                 # record an uncreated task, and its original exception must
                 # not be masked by an unbound local (Vera factory-masking,
                 # t_d7e36739).
                 _registry.creators[created] = creator
+                _registry.ancestry[created] = chain
+
+                def _dispose(_task, _w=wrapper, _c=coro):
+                    # A task cancelled BEFORE its first step never runs the
+                    # wrapper; dispose both coroutine layers so the
+                    # never-awaited warning never fires (Vera t_1ce65718
+                    # OBS-2). close() on a started/exhausted coroutine is a
+                    # no-op.
+                    _c.close()
+                    _w.close()
+
+                created.add_done_callback(_dispose)
             return created
 
         try:
@@ -697,7 +733,8 @@ def _detach_await_chain(task: asyncio.Task, touched: list,
 async def _force_finish_owner_task(task: asyncio.Task,
                                    owned: Optional[set] = None,
                                    children_provider: Optional[
-                                       Callable[[], set]] = None
+                                       Callable[[], set]] = None,
+                                   deadline: Optional[float] = None
                                    ) -> tuple:
     """Complete one abandoned owner-loop task so exit never waits on it.
 
@@ -718,16 +755,22 @@ async def _force_finish_owner_task(task: asyncio.Task,
     included through shutdown, not merely those present in the initial
     ownership snapshot). Completed tasks have their exceptions retrieved, so
     abandonment never logs ``Task exception was never retrieved``. The round
-    loop is COMPLETION-DRIVEN, not ceiling-driven (Vera F3, t_3f409037): it
-    ends only when the task and EVERY owned descendant are done, so a
-    supported finite async cleanup composes at ANY length — each round
-    yields exactly one loop turn of cleanup progress and a fixed round
-    ceiling lost a 40-turn cleanup's late child. Returns ``(completed,
-    cancelled_during)``: ``cancelled_during`` reports a cancellation the
-    rounds swallowed so the caller PRESERVES it (Vera STOP-CANCEL,
-    t_3f409037). Only cleanup that never completes is the documented
-    resistant last resort: it holds the lane until the runner cancels it,
-    exactly as before."""
+    loop is COMPLETION-DRIVEN, not ceiling-driven (Vera F3, t_3f409037), so
+    a supported finite async cleanup composes at ANY length within budget —
+    each round yields exactly one loop turn of cleanup progress and a fixed
+    round ceiling lost a 40-turn cleanup's late child. ``deadline`` (loop
+    time) is the ENFORCEABLE elapsed-time bound (Vera t_1ce65718 F2): when
+    it passes, the rounds get one bounded finalization window — a pending
+    caller cancellation propagates, late descendants are re-scanned and
+    detached like any other round — and when the window expires, unfinished
+    stragglers are cancelled best-effort (the documented abandonment
+    disposition), so ``stop(timeout)`` is bounded by its budget plus that
+    window, never by the cleanup's length. Returns
+    ``(completed, cancelled_during)``: ``cancelled_during`` reports a
+    cancellation the rounds swallowed so the caller PRESERVES it (Vera
+    STOP-CANCEL, t_3f409037). Only cleanup that never completes is the
+    documented resistant last resort: it holds the lane until the runner
+    cancels it, exactly as before."""
     if task.done():
         return True, False
     edge = getattr(task, "_fut_waiter", None)
@@ -751,15 +794,34 @@ async def _force_finish_owner_task(task: asyncio.Task,
                     children.append(child)
 
     cancelled_during = False
-    # Completion-driven rounds (Vera F3, t_3f409037): the ONLY exit is
-    # "task and every owned descendant done", so any finite cleanup
+    grace_end: Optional[float] = None
+    # Completion-driven rounds (Vera F3, t_3f409037): any finite cleanup
     # composes — descendants created mid-cleanup are re-scanned BEFORE the
     # completion check, and each round's sleep(0) yields exactly one turn
-    # of the cleanup's own progress.
+    # of the cleanup's own progress. The ENFORCEABLE elapsed-time bound
+    # (Vera t_1ce65718 F2): when ``deadline`` passes, the rounds get ONE
+    # bounded finalization window (``_EXIT_GRACE_SECONDS``) — a pending
+    # caller cancellation is delivered and PROPAGATES (reported, never
+    # lost — Vera t_1ce65718 STOP-CANCEL), late descendants created during
+    # the cleanup's finally are re-scanned and detached like any other
+    # round, and a cancelled task's own finally gets its steps. When the
+    # window expires, unfinished stragglers are cancelled best-effort (the
+    # documented abandonment disposition) and the lane returns: stop() is
+    # bounded by timeout + this grace, never by the cleanup's length.
     while True:
         _rescan()
         if task.done() and all(child.done() for child in touched + children):
             break
+        now = asyncio.get_running_loop().time()
+        if deadline is not None and now >= deadline:
+            if grace_end is None:
+                grace_end = now + _EXIT_GRACE_SECONDS
+            elif now >= grace_end:
+                task.cancel()
+                for child in touched + children:
+                    if not child.done():
+                        child.cancel()
+                break
         _detach_await_chain(task, touched, owned)
         for child in children:
             if not child.done():
@@ -1162,26 +1224,30 @@ class EventHub:
         once; the webhook outbox keeps the durable at-least-once
         semantics.
 
-        v3.1 ownership/lifecycle contract (Vera t_562ce646 disposition;
-        t_3f409037 corrections): a push-owned task is EXACTLY a task whose
-        creator chain roots at the push task (recorded at ``create_task``
-        time) — window co-occurrence claims nothing. Abandonment
-        force-finishes the owner task and every owned descendant at its
-        await point with ``_ExitAbandonment``; the round loop is
-        COMPLETION-DRIVEN (it ends only when the task and every owned
-        descendant are done, descendants created during terminal cleanup
-        re-scanned every round), so a supported finite async cleanup
-        composes at ANY length (Vera F3, t_3f409037). A suspended owner
-        task is never ``cancel()``led, so the cancel travels no borrowed
-        leaf. Owned work's thread I/O — including eager-factory synchronous
-        starts and descendants — is scoped from the window's FIRST
-        submission to the hub's daemon pool: the creation ancestry is
-        seeded into each intercepted task's OWN context at creation, so an
-        explicit ``context=`` task routes its first submission too (Vera
-        N2, t_3f409037); the host default executor is never replaced. Push
-        windows on a shared loop install ONE wrapper pair per loop while
-        any window is open (per-loop registry); the last closer restores
-        the exact originals, order-independently (Vera N1/N1a)."""
+        v3.2 ownership/lifecycle contract (Vera t_562ce646 disposition;
+        t_3f409037 and t_1ce65718 corrections): a push-owned task is
+        EXACTLY a task whose creator chain roots at the push task (recorded
+        at ``create_task`` time) — window co-occurrence claims nothing.
+        Abandonment force-finishes the owner task and every owned
+        descendant at its await point with ``_ExitAbandonment``; the round
+        loop is COMPLETION-DRIVEN (Vera F3, t_3f409037) and bounded by the
+        shared ENFORCEABLE elapsed-time deadline (Vera t_1ce65718 F2):
+        cleanup exceeding the budget gets one bounded finalization window
+        and is then abandoned best-effort, so a supported finite cleanup
+        composes within budget at any length. A suspended owner task is
+        never ``cancel()``led, so the cancel travels no borrowed leaf.
+        Owned work's thread I/O —
+        including eager-factory synchronous starts and descendants — is
+        scoped from the window's FIRST submission to the hub's daemon pool:
+        the creation ancestry is recorded TASK-LOCALLY in the per-loop
+        registry keyed by the created task (never a Context value), so an
+        explicit ``context=`` task routes its first submission (Vera N2,
+        t_3f409037) while a sibling task sharing the same Context keeps
+        host-default routing (Vera t_1ce65718 F1); the host default
+        executor is never replaced. Push windows on a shared loop install
+        ONE wrapper pair per loop while any window is open (per-loop
+        registry); the last closer restores the exact originals,
+        order-independently (Vera N1/N1a)."""
         self._settle_outstanding_pushes()
         flushed: dict[int, int] = {}
         for target, envelope in list(self._pending_bridges):
@@ -1524,8 +1590,12 @@ class EventHub:
         (Vera P1, t_6d6e0583 finding 1; Vera F3/F4, t_8e57adf7). A
         cancellation of the ``stop()`` call itself is PRESERVED: the bounded
         cleanup completes first (ownership intact, exceptions retrieved),
-        then ``CancelledError`` propagates (Vera STOP-CANCEL, t_3f409037).
-        Cooperative retirement then closes the
+        then ``CancelledError`` propagates (Vera STOP-CANCEL, t_3f409037) —
+        and the retirement below runs in a ``finally``, so a cancelled
+        ``stop()`` STILL retires the executor inside the same budget: no
+        caller retry is required, and the single-stop lifespan use at
+        server.py:340 composes cancellation with retirement (Vera
+        t_1ce65718 STOP-CANCEL). Cooperative retirement then closes the
         executor inside the SAME budget: idle pool workers exit, the loop stops
         and its thread is joined when the remaining budget allows; a resistant
         remainder is abandoned (daemon, unjoined). So every cleanup
@@ -1540,27 +1610,36 @@ class EventHub:
         self._tasks.clear()
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
-        for hook in self._adapter_close_hooks():
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break  # budget spent: cleanup never holds exit open
-            try:
-                await _await_bounded(self._executor.submit(hook()), remaining)
-            except Exception:
-                pass  # a raising hook is best-effort, like a slow one
-        sender = self.sender
-        sender_close = getattr(sender, "aclose", None) if sender is not None else None
-        if callable(sender_close):
-            remaining = deadline - loop.time()
-            if remaining > 0:
+        try:
+            if tasks:
+                await asyncio.wait(tasks,
+                                   timeout=max(0.0, deadline - loop.time()))
+            for hook in self._adapter_close_hooks():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break  # budget spent: cleanup never holds exit open
                 try:
-                    await _await_bounded_task(sender_close(), remaining)
+                    await _await_bounded(self._executor.submit(hook()),
+                                         remaining)
                 except Exception:
-                    pass  # a raising sender close is best-effort, like a slow one
-        self._executor.retire(max(0.0, deadline - loop.time()))
-        self._settle_outstanding_pushes()
+                    pass  # a raising hook is best-effort, like a slow one
+            sender = self.sender
+            sender_close = (getattr(sender, "aclose", None)
+                            if sender is not None else None)
+            if callable(sender_close):
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    try:
+                        await _await_bounded_task(sender_close(), remaining)
+                    except Exception:
+                        pass  # a raising sender close is best-effort
+            # Cancellation-safe retirement (Vera t_1ce65718 STOP-CANCEL):
+            # the ``finally`` runs even when a caller cancellation
+            # propagates out of the bounded cleanup above, so the executor
+            # is retired and pushes settled in this SAME call.
+        finally:
+            self._executor.retire(max(0.0, deadline - loop.time()))
+            self._settle_outstanding_pushes()
 
     def _adapter_close_hooks(self) -> list[Callable[[], Awaitable[Any]]]:
         """The adapter cleanup hooks: each adapter's ``aclose`` (only when it
