@@ -19,6 +19,10 @@ import httpx
 import pytest
 from mcp import Client, StdioServerParameters
 
+from hermes_kanban_mcp.client import HermesClient
+from hermes_kanban_mcp.guides import TOPICS
+from hermes_kanban_mcp.server import build_server
+
 from tests.conftest import call
 from tests.fake_hermes import FakeHermes
 
@@ -121,7 +125,8 @@ def test_meta_startup_handshake(live_fake):
                                                "HERMES_KANBAN_META_TOOLS": "true"},
                        capture_output=True, text=True, timeout=30)
     assert "meta-tool mode active" in r.stderr
-    assert "49 tools catalogued" in r.stderr
+    catalogued = len(build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs)
+    assert f"{catalogued} tools catalogued" in r.stderr
 
 
 @pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
@@ -150,7 +155,8 @@ async def test_meta_flag_overrides_env(live_fake):
         "HERMES_KANBAN_META_TOOLS": "true"})
     async with Client(params) as client:
         names = {t.name for t in (await client.list_tools()).tools}
-        assert len(names) == 49 and "kanban_discover" not in names
+        catalogued = len(build_server(HermesClient("http://hermes.test:9119")).kanban_all_tool_specs)
+        assert len(names) == catalogued and "kanban_discover" not in names
 
 
 @pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed (run `uv sync`)")
@@ -239,7 +245,7 @@ async def test_stdio_guide_resources_and_fallback(live_fake):
         assert "workflow guides" in text
         names = {t.name for t in (await client.list_tools()).tools}
         assert {"kanban_guide_list", "kanban_guide_get"} <= names
-        err, out = await call(client, "kanban_guide_get", {"topic": "notifications"})
+        err, out = await call(client, "kanban_guide_get", {"topic": "task-creation"})
         assert not err and out["content"].startswith("#")
 
 
@@ -264,7 +270,9 @@ async def test_streamable_http_guide_resources_and_fallback(live_fake):
         async with Client(f"http://127.0.0.1:{port}/mcp") as client:
             uris = {r.uri for r in (await client.list_resources()).resources}
             assert "kanban://guides/index" in uris
-            assert len(uris) == 7
+            # index + one resource per guide topic (version-aware: the migrated
+            # notification guide is registered alongside the five workflow guides)
+            assert len(uris) == len(TOPICS) + 1
             err, out = await call(client, "kanban_guide_list")
             assert not err and out["topics"]
     finally:

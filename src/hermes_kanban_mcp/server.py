@@ -90,50 +90,101 @@ BoardArg = Annotated[Optional[str], Field(
 TaskId = Annotated[str, Field(description="Task id (use kanban_list to discover ids).")]
 
 
-# Bulk-operation policy: which per-verb tools each bulk field duplicates. In strict mode
-# (HERMES_KANBAN_BULK_STRICT) a bulk call is rejected when none of the mapped tools is enabled.
-# `ready` is special: from review it reopens (kanban_reopen_review), from running it reclaims
-# (kanban_reclaim), otherwise it moves (kanban_move) — any one of them satisfies the check.
+# Bulk-operation policy: which per-verb tools each bulk feature duplicates, resolved
+# state-sensitively against the real Hermes bulk dispatch (plugins/kanban/dashboard/
+# plugin_api.py: _STATUS_HANDLERS, _drag_to, _set_status_direct, _bulk_apply_one).
+#
+# Each target status maps to EVERY per-verb tool the bulk endpoint can invoke for it,
+# depending on each task's current status at apply time:
+#   ready:  blocked/scheduled -> unblock, review -> reopen_review, done/archived -> reopen,
+#           running -> reclaim (the direct write ends the run), else move
+#   todo:   review -> reopen_review, done/archived -> reopen, running -> reclaim, else move
+#   triage: done/archived -> reopen, running -> reclaim, else move (the core never queries
+#           the current status for triage, but the direct write still duplicates those verbs)
+# BulkTaskBody carries no per-id expected-status guard, so strict mode cannot authorize from
+# a pre-read without racing the dispatcher: it fails closed and requires ALL candidate verbs
+# of the target status to be enabled. A companion API extension (an expected-status guard on
+# BulkTaskBody) would allow narrower per-call authorization later.
 _BULK_STATUS_TOOLS: dict[str, tuple[str, ...]] = {
     "done": ("kanban_complete",),
     "review": ("kanban_request_review",),
     "blocked": ("kanban_block",),
     "scheduled": ("kanban_schedule",),
-    "triage": ("kanban_move",),
-    "todo": ("kanban_move",),
-    "ready": ("kanban_move", "kanban_reopen_review", "kanban_reclaim"),
+    "triage": ("kanban_move", "kanban_reopen", "kanban_reclaim"),
+    "todo": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim"),
+    "ready": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim",
+              "kanban_unblock"),
 }
+# result/summary/metadata are consumed only by the done (complete_task) and review
+# (request_review) handlers, so their requirement resolves against the payload's own status
+# — known at policy time, no race. Any other status (or archive precedence) makes the core
+# ignore them; nothing is bypassed, so no verb is required.
+_BULK_HANDOFF_VERBS = {"done": "kanban_complete", "review": "kanban_request_review"}
 _BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
     "archive": ("kanban_archive",),
     "assignee": ("kanban_assign",),
-    "reclaim_first": ("kanban_reclaim", "kanban_terminate_run"),
+    # core reassign_task(reclaim_first=True) -> reclaim_task + assign_task: the task-scoped
+    # reclaim verb, not terminate (run-scoped — bulk never addresses a run id). Consumed only
+    # when assignee is also set; otherwise the core ignores the flag.
+    "reclaim_first": ("kanban_reclaim",),
     "priority": ("kanban_edit",),
     "model_override": ("kanban_edit",),
     "provider_override": ("kanban_edit",),
     "reasoning_effort": ("kanban_edit",),
     "clear_model_override": ("kanban_edit",),
     "clear_reasoning_effort": ("kanban_edit",),
-    "result": ("kanban_complete",),
-    "summary": ("kanban_complete",),
-    "metadata": ("kanban_complete",),
 }
+
+
+# CreateTaskBody fields newer Hermes cores may lack. Capability is positively established
+# from the core's OpenAPI schema before POST — never create-then-detect, because the
+# dispatcher can claim the task on derived status while a silently dropped field was meant
+# to park it (initial_status) or gate publication (completion_contract).
+CREATE_GAP_FIELDS = ("completion_contract", "initial_status", "max_retries", "branch_name")
+
+
+def _bulk_policy_gaps(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """State-sensitive verb requirements implied by a bulk payload.
+
+    Each gap is ``{"feature", "required": tuple[str, ...]}``; an empty ``required`` marks an
+    unmapped (unknown) status, which callers report as a fail-closed violation. Shared by the
+    strict and meta formatters so both enforce one policy.
+    """
+    gaps: list[dict[str, Any]] = []
+    status = payload.get("status")
+    archive = bool(payload.get("archive"))
+    if status is not None and not archive:  # core precedence: archive skips the status verb
+        gaps.append({"feature": f"status={status}",
+                     "required": _BULK_STATUS_TOOLS.get(str(status), ())})
+    for field, required in _BULK_FIELD_TOOLS.items():
+        value = payload.get(field)
+        if value is None or value is False:
+            continue
+        if field == "reclaim_first" and payload.get("assignee") is None:
+            continue  # core consumes reclaim_first only inside the assignee branch
+        gaps.append({"feature": field, "required": required})
+    for field in ("result", "summary", "metadata"):
+        if payload.get(field) is None or archive:
+            continue  # the core ignores handoff fields without a done/review status
+        consumer = _BULK_HANDOFF_VERBS.get(str(status) if status is not None else "")
+        if consumer is not None:
+            gaps.append({"feature": field, "required": (consumer,)})
+    return gaps
 
 
 def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[str]:
     """Per-verb tools a bulk payload needs that are not in ``selected`` (strict mode)."""
     chosen = set(selected)
     violations: list[str] = []
-    status = payload.get("status")
-    if status:
-        allowed = _BULK_STATUS_TOOLS.get(str(status), ())
-        if not any(t in chosen for t in allowed):
-            violations.append(f"status={status!r} needs one of {', '.join(sorted(allowed))}")
-    for field, allowed in _BULK_FIELD_TOOLS.items():
-        value = payload.get(field)
-        if value is None or value is False:
+    for gap in _bulk_policy_gaps(payload):
+        required = gap["required"]
+        if not required:
+            violations.append(f"{gap['feature']} has no per-verb mapping — refused fail-closed")
             continue
-        if not any(t in chosen for t in allowed):
-            violations.append(f"{field}={value!r} needs {', '.join(sorted(allowed))}")
+        missing = [t for t in required if t not in chosen]
+        if missing:
+            violations.append(f"{gap['feature']} needs all of {', '.join(required)} "
+                              f"(missing: {', '.join(missing)})")
     return violations
 
 
@@ -239,28 +290,32 @@ TOOL_CATEGORIES: dict[str, str] = {
     "kanban_upload_attachment": "attachments", "kanban_delete_attachment": "attachments",
     "kanban_home_channels": "notifications", "kanban_home_subscribe": "notifications",
     "kanban_home_unsubscribe": "notifications",
+    # Bundled workflow-guide tools (guides feature branch): categorised here so
+    # discovery covers them once merged; inert on their own.
     "kanban_guide_list": "guides", "kanban_guide_get": "guides",
 }
 
-def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
-    """Bulk features whose per-verb tools are all outside ``selected`` (meta dispatch only).
+# Meta-dispatch bulk policy: the per-verb tools each kanban_bulk_update feature stands in
+# for, resolved state-sensitively against the real Hermes bulk dispatch (plugin_api.py
+# _STATUS_HANDLERS/_drag_to/_set_status_direct/_bulk_apply_one), so a disabled verb cannot
+# be reached through the bulk bypass. Typed mode keeps the documented upstream bypass; only
+# kanban_call enforces this. Shares the state-sensitive table, _BULK_HANDOFF_VERBS and
+# _bulk_policy_gaps with the strict bulk policy above — one policy, two report formats.
 
-    Uses the same union table as strict mode; reported as ``{"feature", "disabled_tool"}`` dicts
-    whose ``disabled_tool`` is the first allowed per-verb tool for the feature. Typed mode keeps
-    the documented upstream bypass; only kanban_call enforces this."""
+def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
+    """Bulk features whose per-verb tools are not all in ``selected`` (meta dispatch only).
+
+    Reported as ``{"feature", "disabled_tool"}`` dicts whose ``disabled_tool`` is the first
+    missing per-verb tool for the feature; unknown statuses fail closed.
+    """
     chosen = set(selected)
     violations: list[dict[str, Any]] = []
-    status = payload.get("status")
-    if status:
-        allowed = _BULK_STATUS_TOOLS.get(str(status), ())
-        if allowed and not any(t in chosen for t in allowed):
-            violations.append({"feature": f"status={status}", "disabled_tool": allowed[0]})
-    for field, allowed in _BULK_FIELD_TOOLS.items():
-        value = payload.get(field)
-        if value is None or value is False:
-            continue
-        if not any(t in chosen for t in allowed):
-            violations.append({"feature": field, "disabled_tool": allowed[0]})
+    for gap in _bulk_policy_gaps(payload):
+        required = gap["required"]
+        missing = [t for t in required if t not in chosen] if required else ["(no per-verb mapping)"]
+        if missing:
+            violations.append({"feature": gap["feature"], "disabled_tool": missing[0]})
+    return violations
     return violations
 
 
@@ -302,8 +357,10 @@ def build_server(
 ) -> MCPServer:
     """Build the server. ``enabled`` / ``disabled`` take tool names, fnmatch globs, or the presets
     ``@core`` (the original five), ``@readonly`` (tools that change nothing) and ``@all``.
-    ``bulk_strict`` makes kanban_bulk_update reject operations whose per-verb tool is disabled
-    (env HERMES_KANBAN_BULK_STRICT); default off keeps the documented bulk bypass.
+    ``bulk_strict`` makes kanban_bulk_update reject operations whose per-verb tools are disabled
+    (env HERMES_KANBAN_BULK_STRICT), state-sensitively: a target status requires ALL per-verb
+    tools the core bulk dispatch can invoke for it (no per-id status guard exists, so a pre-read
+    would race the dispatcher). Default off keeps the documented bulk bypass.
     ``meta_tools`` (HERMES_KANBAN_META_TOOLS=true / --meta-tools) collapses the surface to
     ``kanban_discover`` + ``kanban_call``; the typed tools stay catalogued behind them and the
     same selection policy applies. Typed mode is the compatibility default.
@@ -335,6 +392,19 @@ def build_server(
     reg = _Registry()
     catalog: dict[str, dict[str, Any]] = {}
     selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check
+    _gap_support: Optional[dict[str, bool]] = None  # create gap-field probe cache; None = unprobed
+
+    async def _probe_gap_support() -> Optional[dict[str, bool]]:
+        """Which CreateTaskBody gap fields this Hermes accepts, per its OpenAPI schema.
+        None when the capability cannot be established (callers then fail closed)."""
+        try:
+            doc = await client.root_json("GET", "/openapi.json")
+            props = doc["components"]["schemas"]["CreateTaskBody"]["properties"]
+        except Exception:
+            return None
+        if not isinstance(props, dict):
+            return None
+        return {f: f in props for f in CREATE_GAP_FIELDS}
 
     def tool(*routes: tuple[str, str], read_only: bool = False, destructive: bool = False,
              idempotent: bool = False, llm: bool = False) -> Callable:
@@ -566,18 +636,18 @@ def build_server(
             description="Returns the existing task's id instead of creating a duplicate.")] = None,
         completion_contract: Annotated[Optional[str], Field(
             description="Publication gate for the task: 'local-only' (default when omitted), an "
-                        "'OWNER/REPO', or an exact GitHub PR URL. Requires a Hermes whose dashboard "
-                        "CreateTaskBody accepts it; older Hermes ignores the field and the task stays "
-                        "local-only.")] = None,
+                        "'OWNER/REPO', or an exact GitHub PR URL. Refused before creation unless "
+                        "the Hermes OpenAPI probe positively establishes CreateTaskBody support.")] = None,
         initial_status: Annotated[Optional[Literal["running", "blocked"]], Field(
             description="Park the new task at creation instead of the derived status: 'blocked' waits "
-                        "for human ops, 'running' claims immediately. Older Hermes ignores the field.")] = None,
+                        "for human ops, 'running' claims immediately. Refused before creation unless "
+                        "supported by this Hermes.")] = None,
         max_retries: Annotated[Optional[int], Field(
             ge=0, description="Failure budget before the task blocks (Hermes default applies when "
-                              "omitted). Older Hermes ignores the field.")] = None,
+                              "omitted). Refused before creation unless supported by this Hermes.")] = None,
         branch_name: Annotated[Optional[str], Field(
             description="Git branch for a 'worktree' workspace (only valid with workspace_kind="
-                        "'worktree'). Older Hermes ignores the field.")] = None,
+                        "'worktree'). Refused before creation unless supported by this Hermes.")] = None,
         board: BoardArg = None,
     ) -> dict[str, Any]:
         """Create a task with every option Hermes supports (assignee, parents, workspace, model
@@ -586,6 +656,19 @@ def build_server(
             raise ToolError("title cannot be empty")
         if branch_name is not None and workspace_kind != "worktree":
             raise ToolError("branch_name is only valid with workspace_kind='worktree'")
+        gap_requested = {name: value for name, value in (
+            ("completion_contract", completion_contract), ("initial_status", initial_status),
+            ("max_retries", max_retries), ("branch_name", branch_name)) if value is not None}
+        if gap_requested:
+            nonlocal _gap_support
+            if _gap_support is None:
+                _gap_support = await _probe_gap_support()
+            unsupported = sorted(f for f in gap_requested if not (_gap_support or {}).get(f))
+            if unsupported:
+                raise ToolError(
+                    f"this Hermes' CreateTaskBody does not support {', '.join(unsupported)} on "
+                    "create; refused before creating so no task is dispatched on stale semantics "
+                    "(a companion API extension is needed)")
         payload = _drop_none({
             "title": title.strip(), "body": body, "assignee": assignee, "triage": triage,
             "parents": parents, "priority": int(priority), "tenant": tenant,
@@ -785,8 +868,10 @@ def build_server(
         """Apply one change to many tasks; returns a per-id ok/error list. POWERFUL: it can complete,
         reopen, reclaim or archive many tasks at once and bypasses the per-verb tools' guards.
         Not atomic: Hermes iterates the ids independently, so a failed id does not abort its
-        siblings. With HERMES_KANBAN_BULK_STRICT, operations whose per-verb tool is disabled are
-        rejected up front instead."""
+        siblings. With HERMES_KANBAN_BULK_STRICT, operations whose per-verb tools are disabled are
+        rejected up front instead — state-sensitively: a target status needs ALL the per-verb tools
+        the bulk dispatch can invoke for it, because no per-id status guard exists to authorize
+        narrowly without racing the dispatcher."""
         payload = _drop_none({
             "ids": ids, "status": status, "assignee": assignee, "priority": priority, "result": result,
             "summary": summary, "metadata": metadata, "model_override": model_override,
@@ -1416,6 +1501,55 @@ def _filename_from(disposition: Optional[str]) -> Optional[str]:
 
 # --- entry point ------------------------------------------------------------------------
 
+def _make_latest_event_fetcher(base_url: str, token: Optional[str], *,
+                               idle_seconds: float = 1.5,
+                               max_seconds: float = 45.0) -> Optional[Callable[[str], Any]]:
+    """Board-specific tail query for the events subsystem's reset detection.
+
+    The only supported source API for a board's latest ``task_events`` id is
+    the dashboard ``/events`` WebSocket (no HTTP route exposes it; no private
+    DB read, no gateway patch). Replaying that board from id 0 until the
+    stream goes idle yields its current tail: the last batch cursor. Returns
+    ``None`` (reset detection stays dormant) when the optional ``websockets``
+    extra is missing; an incomplete replay within ``max_seconds`` also
+    returns ``None`` — an unknown tail never forces a false reset.
+    """
+    try:
+        import websockets
+    except ImportError:
+        return None
+    from hermes_kanban_mcp.events.tailer import ws_url_for
+
+    async def fetch_latest(board: str) -> Optional[int]:
+        import asyncio
+        import json
+        import time
+
+        url = ws_url_for(base_url, board=board, since=0, token=token)
+        latest = 0
+        started = time.monotonic()
+        last = started
+        async with websockets.connect(url, close_timeout=5) as ws:
+            while True:
+                elapsed = time.monotonic() - started
+                if elapsed >= max_seconds:
+                    return None  # incomplete replay: unknown tail
+                try:
+                    raw = await asyncio.wait_for(ws.recv(),
+                                                 timeout=min(0.5, max_seconds - elapsed))
+                except asyncio.TimeoutError:
+                    if time.monotonic() - last >= idle_seconds:
+                        return latest  # replay exhausted: the tail is stable
+                    continue
+                last = time.monotonic()
+                batch = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+                cursor = (batch or {}).get("cursor")
+                if isinstance(cursor, int):
+                    latest = max(latest, cursor)
+
+    return fetch_latest
+
+
 def _env_flag(name: str) -> bool:
     return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1442,8 +1576,9 @@ def main(argv: Optional[list[str]] = None) -> None:
                    help="Comma-separated denylist, same syntax (env HERMES_KANBAN_EXCLUDE_TOOLS)")
     p.add_argument("--bulk-strict", action=argparse.BooleanOptionalAction,
                    default=_env_bool(env.get("HERMES_KANBAN_BULK_STRICT")),
-                   help="Reject kanban_bulk_update operations whose per-verb tool is disabled "
-                        "(env HERMES_KANBAN_BULK_STRICT; default off keeps the documented bypass)")
+                   help="Reject kanban_bulk_update operations whose per-verb tools are disabled "
+                        "(state-sensitive fail-closed union; env HERMES_KANBAN_BULK_STRICT; "
+                        "default off keeps the documented bypass)")
     p.add_argument("--meta-tools", dest="meta_tools", action=argparse.BooleanOptionalAction,
                    default=_env_flag("HERMES_KANBAN_META_TOOLS"),
                    help="Discovery mode: expose kanban_discover + kanban_call only, with the "
@@ -1482,8 +1617,11 @@ def main(argv: Optional[list[str]] = None) -> None:
         store = SubscriberStore(os.path.join(config.state_dir, "events-store.json"))
         events = EventHub(store, boards=config.boards, base_url=args.hermes_url,
                           token=client.token, sender=WebhookSender(store=store),
+                          latest_event_fetcher=_make_latest_event_fetcher(args.hermes_url,
+                                                                         client.token),
                           default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
-                          drain_interval=config.drain_interval)
+                          drain_interval=config.drain_interval,
+                          preview_payload=config.payload_preview)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),
@@ -1501,7 +1639,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         print(f"hermes-kanban-mcp {__version__}: {len(server.kanban_tool_specs)} tools enabled",  # type: ignore[attr-defined]
               file=sys.stderr)
     if events is not None:
-        print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}",
+        print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}"
+              + ("; reset detection: on" if events.latest_event_fetcher is not None
+                 else "; reset detection: off (install the events extra for WS tails)"),
               file=sys.stderr)
     if mcp_auth.enabled:
         if args.transport == "stdio":

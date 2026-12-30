@@ -8,12 +8,12 @@ outcome.
 | Tool | Accepts | Notes |
 | --- | --- | --- |
 | `kanban_unblock` | `blocked`, `scheduled` only | resumes where it left off: ready, todo (parent open) or review |
-| `kanban_block`, `kanban_schedule`, `kanban_request_review` | not `running` | refuse running tasks — `kanban_reclaim` first |
+| `kanban_block`, `kanban_schedule`, `kanban_request_review` | not `running` | refuse running tasks — an operator `kanban_reclaim`s first (it ends the run) |
 | `kanban_move` | triage/todo/ready | refuses `running`, `review`, `done`, `archived` |
 | `kanban_reopen_review` | `review` only | the reviewer's "changes requested" verdict |
 | `kanban_reopen` | `done`/`archived` only | re-gates dependents and stops their workers |
 | `kanban_complete`, `kanban_archive`, `kanban_delete` | outcome decisions | destructive; `kanban_delete` has no undo — prefer `kanban_archive` |
-| `kanban_reclaim`, `kanban_terminate_run` | running work | stop the worker (SIGTERM, then SIGKILL) |
+| `kanban_reclaim`, `kanban_terminate_run` | running work | stop the worker (SIGTERM, then SIGKILL) and return the card to the queue; operator/orchestrator actions — the run does not resume in place |
 
 The underlying PATCH is status-dependent: `ready` from `running` reclaims the run (kills
 the worker); `ready` from `review` reopens it. `kanban_bulk_update` applies one change to

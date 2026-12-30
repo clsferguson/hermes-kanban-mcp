@@ -36,16 +36,18 @@ DEFAULT_PUBLIC_URL = "http://127.0.0.1:8000"
 class StaticTokenVerifier:
     """SDK ``TokenVerifier`` protocol for one server-configured bearer token.
 
-    ``secrets.compare_digest`` match; anything else (missing, wrong, near
-    match) returns ``None`` so the SDK middleware answers a structured 401.
-    The presented token is never logged.
+    ``secrets.compare_digest`` match over UTF-8 bytes (a non-ASCII presented
+    token is a mismatch, never a ``TypeError``); anything else (missing, wrong,
+    near match) returns ``None`` so the SDK middleware answers a structured
+    401. The presented token is never logged.
     """
 
     def __init__(self, token: str) -> None:
         self._token = token
 
     async def verify_token(self, token: str) -> Optional[AccessToken]:
-        if not token or not secrets.compare_digest(token, self._token):
+        if not token or not secrets.compare_digest(token.encode("utf-8"),
+                                                  self._token.encode("utf-8")):
             return None
         return AccessToken(token=token, client_id=PRINCIPAL_CLIENT_ID, scopes=[])
 

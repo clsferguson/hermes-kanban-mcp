@@ -13,9 +13,10 @@ Two release-critical cursor paths demonstrated by independent review:
    previous cursor and restarted the tail from the stale cursor, so every
    new low-id event was skipped until ids exceeded the stale cursor.
 
-Plus the replay-dedup validation after delivered-outbox removal (no change
-required: the production replay path re-feeds only the unacknowledged
-remainder, because the batch cursor commits atomically with the fan-out).
+Plus the replay-dedup contract after delivered-outbox removal (ChatGPT audit
+2026-12-27, defect 2): an ALREADY-ACKNOWLEDGED replay is deduped (the ack is
+recorded in a bounded per-subscriber delivered set), while unacknowledged
+(ambiguous) sends stay queued — at-least-once is preserved.
 
 Synthetic events only: scripted fake WS connections and tmp_path stores —
 no live callbacks, no production state.
@@ -166,14 +167,16 @@ def _upstream_factory(new_rows, seen_urls):
 @pytest.mark.anyio
 async def test_board_reset_rebaselines_tail_and_delivers_new_low_ids(tmp_path):
     """Old generation filled the log to cursor 11; the board reset and five
-    new rows exist. Reset detection (persisted since 11 > new tail 3) must
-    re-baseline the persisted cursor at the new tail, so the restarted tail
-    resumes there and the new low-id events 4 and 5 are delivered."""
+    new rows exist. Reset detection (persisted since 11 > new tail 3, via the
+    board-specific tail query) must re-baseline the persisted cursor at the
+    new tail and bump the board generation, so the restarted tail resumes
+    there and the new low-id events 4 and 5 are delivered under collision-free
+    generation-2 identities."""
     path = str(tmp_path / "s.json")
     store = SubscriberStore(path)
     for row_id in range(1, 12):
         store.record_board_event("default", _env(row_id=row_id))
-    hub = _hub(store, latest_event_fetcher=lambda: 3)
+    hub = _hub(store, latest_event_fetcher=lambda _board: 3)
     sub = store.upsert(principal=None, delivery="webhook",
                        callback_url="https://a.test/h", secret=generate_secret())
 
@@ -188,30 +191,34 @@ async def test_board_reset_rebaselines_tail_and_delivers_new_low_ids(tmp_path):
         stop.set()
 
     tail._sleep = sleep_hook
-    # Connection 1: empty replay while since (11) exceeds the new tail (3)
-    # -> reset detected -> one resync notice -> the tail returns.
+    # Connection 1: the pre-connect tail query reports the new tail (3) below
+    # the persisted cursor (11) -> reset detected -> one resync notice, the
+    # generation bumped, the old generation archived -> the tail returns.
     await asyncio.wait_for(tail.run(stop), timeout=3)
     # The hub restarts the tail at the (re-baselined) persisted cursor.
     tail.since = store.board_cursor("default") or None
     assert store.board_cursor("default") == 3         # old code: 11 (stale)
+    assert store.board_generation("default") == 2     # new generation: collision-free ids
+    assert len(store._boards["default"]["history"]) == 11  # old generation archived, not dropped
     # Connection 2 resumes at the new baseline: new low-id events flow.
     await asyncio.wait_for(tail.run(stop), timeout=3)
     reloaded = SubscriberStore(path)
     assert reloaded.board_cursor("default") == 5      # old code: 11
     # The resync notice plus both new low-id events reach the subscriber.
     assert sorted(i["event_id"] for i in reloaded.pending(sub.id)) == [
-        "hbkmcp:default:4", "hbkmcp:default:5", "hbkmcp:default:resync:11"]
+        "hbkmcp:default:g2:4", "hbkmcp:default:g2:5", "hbkmcp:default:resync:11"]
     assert urllib.parse.parse_qs(urllib.parse.urlparse(urls[-1]).query).get("since") == ["3"]
 
 
-# --- 3. replay dedup validation after delivered-outbox removal ----------------
+# --- 3. replay dedup of already-acknowledged events (audit defect 2) ------------
 
-def test_replay_after_delivered_removal_reenqueues_exactly_once(tmp_path):
-    """Validation (no fix required): ``mark_delivered`` removes the delivered
-    entry, so an explicit re-feed of a delivered row re-enqueues it once —
-    an allowed duplicate under at-least-once. The production replay path
-    never re-feeds delivered rows: the batch cursor commits atomically with
-    the fan-out, so a reconnect replays only the unacknowledged remainder."""
+def test_replay_after_delivered_removal_dedups_acknowledged(tmp_path):
+    """ChatGPT audit 2026-12-27 (defect 2): ``mark_delivered`` removes the
+    delivered entry, so re-feeding a delivered row used to re-enqueue it
+    (pending=1 despite the same eventId already retained). The ack is now
+    recorded in a bounded per-subscriber delivered set: the acknowledged
+    replay is deduped, while the unacknowledged row stays queued —
+    at-least-once on ambiguous sends is preserved."""
     path = str(tmp_path / "s.json")
     store = SubscriberStore(path)
     hub = _hub(store)
@@ -219,8 +226,7 @@ def test_replay_after_delivered_removal_reenqueues_exactly_once(tmp_path):
                        callback_url="https://a.test/h", secret=generate_secret())
     hub.feed_rows("default", [_row(1), _row(2)])
     store.mark_delivered(sub.id, "hbkmcp:default:1", 200)
-    hub.feed_rows("default", [_row(1), _row(2)])      # replay after removal
+    hub.feed_rows("default", [_row(1), _row(2)])      # replay after ack removal
     pending = [i["event_id"] for i in store.pending(sub.id)]
-    assert sorted(pending) == ["hbkmcp:default:1", "hbkmcp:default:2"]
-    assert pending.count("hbkmcp:default:1") == 1     # exactly one re-enqueue
+    assert pending == ["hbkmcp:default:2"]            # row 1 deduped (acknowledged)
     assert len(store._boards["default"]["events"]) == 2  # board log still deduped

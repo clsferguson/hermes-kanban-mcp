@@ -29,10 +29,11 @@ class EventHub:
         sender: Optional[Any] = None,
         bridges: Sequence[Any] = (),
         ws_factory: Optional[Callable[[str], Any]] = None,
-        latest_event_fetcher: Optional[Callable[[], Awaitable[int] | int]] = None,
+        latest_event_fetcher: Optional[Callable[[str], Awaitable[int] | int]] = None,
         default_ttl: float = 3600.0,
         refresh_window: float = 300.0,
         drain_interval: float = 1.0,
+        preview_payload: bool = False,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.store = store
@@ -46,6 +47,7 @@ class EventHub:
         self.default_ttl = default_ttl
         self.refresh_window = refresh_window
         self.drain_interval = drain_interval
+        self.preview_payload = preview_payload
         self._sleep = sleep
         self._tails: dict[str, EventTail] = {}
         self._tasks: list[asyncio.Task] = []
@@ -71,13 +73,17 @@ class EventHub:
         The whole batch commits atomically (one deferred save): a crash
         between the board-log write and the outbox fan-out leaves the store
         at its pre-batch state, so the tailer's replay is idempotent and no
-        webhook event is silently lost (finding F6)."""
+        webhook event is silently lost (finding F6). Envelope identities carry
+        the board's durable reset generation, so a recreated board's restarted
+        row ids can never collide with retained old-generation events."""
+        generation = self.store.board_generation(board)
         envelopes: list[dict[str, Any]] = []
         self.store.begin_batch()
         committed = False
         try:
             for row in rows:
-                envelope = make_envelope(board, row)
+                envelope = make_envelope(board, row, generation=generation,
+                                         preview=self.preview_payload)
                 if envelope is None:
                     self._bump("suppressed")
                     continue
@@ -90,13 +96,29 @@ class EventHub:
             self.store.end_batch(commit=committed)
         return envelopes
 
-    def emit_resync(self, board: str, previous_cursor: Any) -> dict[str, Any]:
+    def emit_resync(self, board: str, previous_cursor: Any,
+                    *, rebase_to: Optional[int] = None) -> dict[str, Any]:
+        """One ``kanban.board.resynced`` notice plus the atomic reset
+        re-baseline (design §5.4): archive the dead generation into bounded
+        history, bump the board generation (collision-free ids for the
+        recreated board), record the durable reset marker and OVERWRITE the
+        cursor at the new generation's tail — all in one batched commit, so a
+        crash mid-reset replays idempotently. ``rebase_to=None`` (tail query
+        unavailable) emits the notice without re-baselining; the tail then
+        resumes at the persisted cursor."""
         envelope = make_resync_envelope(board, previous_cursor, "ids restarted")
         self.store.begin_batch()
         committed = False
         try:
+            if rebase_to is not None and rebase_to >= 0:
+                self.store.reset_board(board, rebase_to)
             self.store.record_board_event(board, envelope)
             self._route(envelope)
+            if rebase_to is not None and rebase_to >= 0:
+                # The resync notice carries the dead generation's cursor; keep
+                # the re-baselined tail as the resume position (max() would
+                # strand the new generation above it).
+                self.store.rebase_board_cursor(board, rebase_to)
             self._bump("resynced")
             committed = True
         finally:
@@ -206,7 +228,11 @@ class EventHub:
             token=self.token,
             on_batch=lambda events, cursor: self._on_batch(board, events, cursor),
             on_reset=lambda prev: self._on_reset(board, prev),
-            latest_event_fetcher=self.latest_event_fetcher,
+            # Board-specific tail query (design §5.4): the fetcher is bound to
+            # this board's slug so reset detection never reads another board.
+            latest_event_fetcher=(
+                (lambda bound=board: self.latest_event_fetcher(bound))
+                if self.latest_event_fetcher is not None else None),
             ws_factory=self.ws_factory,
             sleep=self._sleep,
         )
@@ -231,23 +257,29 @@ class EventHub:
         self._bump("batches")
 
     async def _on_reset(self, board: str, previous_cursor: Any) -> None:
-        self.emit_resync(board, previous_cursor)
-        # Re-baseline the persisted cursor at the new generation's tail
-        # (design §5.4): the tail restarts from ``board_cursor``, so keeping
-        # the stale max() cursor would skip every new low-id event until ids
-        # exceed the dead generation's high-water.
+        """Board reset detected: emit the resync notice and re-baseline the
+        persisted cursor at the new generation's tail in ONE atomic commit
+        (design §5.4) — the tail restarts from ``board_cursor``, so keeping
+        the stale max() cursor would skip every new low-id event until ids
+        exceed the dead generation's high-water."""
+        latest = await self._fetch_latest(board)
+        self.emit_resync(board, previous_cursor, rebase_to=latest)
+
+    async def _fetch_latest(self, board: str) -> Optional[int]:
+        """The board's current tail via the injected board-specific fetcher;
+        ``None`` when no fetcher is wired or the query fails (an unknown tail
+        never forces a false reset)."""
         fetch = self.latest_event_fetcher
         if fetch is None:
-            return
+            return None
         try:
-            latest = fetch()
+            latest = fetch(board)
             if asyncio.iscoroutine(latest):
                 latest = await latest
             latest = int(latest)
-        except (TypeError, ValueError):
-            return
-        if latest >= 0:
-            self.store.rebase_board_cursor(board, latest)
+        except Exception:
+            return None
+        return latest if latest >= 0 else None
 
     async def start(self) -> None:
         self._stop.clear()

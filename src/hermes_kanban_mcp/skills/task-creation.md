@@ -8,7 +8,7 @@ How to file work so the right agent can pick it up. Tools: `kanban_create`,
 | Tool | Use when |
 | --- | --- |
 | `kanban_create` | "Just file it": lands in **Triage**, no assignee, cannot dispatch. The safest default; enable it without allowing work. |
-| `kanban_create_task` | Full options: `assignee`, `parents`, `workspace_kind`/`workspace_path`, `skills`, `priority`, `tenant`, model/provider overrides, `goal_mode`, `max_runtime_seconds`, `idempotency_key`. An assigned, ungated task lands in **ready** and a dispatcher can spawn a worker immediately. |
+| `kanban_create_task` | Full options: `assignee`, `parents`, `workspace_kind`/`workspace_path`, `skills`, `priority`, `tenant`, model/provider/reasoning overrides, `goal_mode`, `goal_max_turns`, `max_runtime_seconds`, `project_id`, `idempotency_key`. An assigned, ungated task lands in **ready** and a dispatcher can spawn a worker immediately. |
 
 Triage tasks are not dispatched: a specifier/orchestrator (or a human) fleshes them out
 (`kanban_specify`, auxiliary LLM) and routes them (`kanban_move` to todo/ready, or

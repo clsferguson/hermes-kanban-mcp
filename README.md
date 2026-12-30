@@ -63,7 +63,11 @@ rejected by `kanban_call`. Only an explicit deny removes a meta tool itself.
 One tightening applies in discovery mode: `kanban_call` enforces the bulk policy, so a
 `kanban_bulk_update` whose verbs map to disabled tools (e.g. `status=done` while
 `kanban_complete` is off) is refused with a `bulk_policy` error — the bulk path cannot bypass
-per-verb toggles. Typed `kanban_bulk_update` keeps its documented bypass.
+per-verb toggles. The check is state-sensitive and fails closed: the bulk endpoint carries no
+per-id status guard, so a target status requires ALL the per-verb tools the core dispatch can
+invoke for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled);
+`result`/`summary`/`metadata` are required only of the verb that consumes them for the
+payload's status. Typed `kanban_bulk_update` keeps its documented bypass.
 
 Meta annotations are conservative: `kanban_discover` is read-only and idempotent (catalog
 lookup only); `kanban_call` is non-read-only and potentially destructive, because it can run
@@ -214,12 +218,21 @@ A small race remains: the status could change between the read and the PATCH.
 
 `kanban_bulk_update` bypasses these guards by design (it can complete, reopen, reclaim or
 archive many tasks at once). Set `HERMES_KANBAN_BULK_STRICT=true` (or `--bulk-strict`) to make
-it reject any operation whose per-verb tool is disabled — the per-verb guards then apply to
-bulk too. Default off preserves the documented bypass.
+it reject any operation whose per-verb tools are disabled — the per-verb guards then apply to
+bulk too. The check is state-sensitive and fails closed: the bulk endpoint carries no per-id
+status guard, so a target status requires ALL the per-verb tools the core dispatch can invoke
+for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled), and
+`result`/`summary`/`metadata` are required only of the verb that consumes them for the
+payload's status (`done` → complete, `review` → request_review). Default off preserves the
+documented bypass.
 
 `kanban_create` always files into Triage and has no assignee argument, so you can enable it
 without allowing dispatch. `kanban_create_task` has every option; an assigned, ungated task
-lands in `ready` and can be picked up by a worker immediately.
+lands in `ready` and can be picked up by a worker immediately. Its four newer options
+(`completion_contract`, `initial_status`, `max_retries`, `branch_name`) are refused before
+creation unless the Hermes OpenAPI probe positively establishes that this core's
+`CreateTaskBody` accepts them — never create-then-detect, which would let the dispatcher race
+a silently dropped field.
 
 ## Workflow guides (bundled skills)
 
@@ -250,7 +263,7 @@ not support resources ignore them. Guides are documentation only; no board state
 | `HERMES_LLM_TIMEOUT` | `--llm-timeout` | `180`        | Timeout for the auxiliary-LLM tools (specify, decompose, estimate). |
 | `HERMES_KANBAN_TOOLS` | `--tools`     | all tools     | Allowlist: names, globs, `@core`, `@readonly`, `@all`. |
 | `HERMES_KANBAN_EXCLUDE_TOOLS` | `--exclude-tools` | none | Denylist, same syntax. |
-| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tool is disabled. |
+| `HERMES_KANBAN_BULK_STRICT` | `--bulk-strict` | off | Reject `kanban_bulk_update` operations whose per-verb tools are disabled (state-sensitive fail-closed union). |
 | `HERMES_KANBAN_META_TOOLS` | `--meta-tools` / `--no-meta-tools` | off | Discovery mode: expose `kanban_discover` + `kanban_call` only (see above). |
 | `MCP_TRANSPORT`     | `--transport`   | `stdio`       | `stdio`, `streamable-http` or `sse`. |
 | `MCP_HOST`          | `--host`        | `127.0.0.1`   | Bind address for the HTTP transports. Use `0.0.0.0` in a container. |
@@ -327,6 +340,7 @@ export HERMES_KANBAN_EVENTS_CREDENTIALS=ops:RECIPIENT_TOKEN   # operator-owned s
 export HERMES_KANBAN_EVENTS_TTL_SECONDS=3600      # webhook grant TTL
 export HERMES_KANBAN_EVENTS_REFRESH_WINDOW=300    # refreshBefore lead time
 export HERMES_KANBAN_EVENTS_DRAIN_INTERVAL=1      # outbox drain seconds
+export HERMES_KANBAN_EVENTS_PAYLOAD_PREVIEW=0     # opt-in allowlisted summary preview (default: metadata-only kind)
 ```
 
 Webhook tails need the optional extra: `pip install "hermes-kanban-mcp[events]"` (pulls
@@ -381,9 +395,16 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   documented OpenAI MCP Events contract: `capabilities.events` advertised in both legacy
   `initialize` and 2026-07-28 `server/discover` results; `events/list` returns event
   definitions (`name`/`description`/`delivery`/`inputSchema`/`payloadSchema`);
-  `events/subscribe` takes `{name, arguments, delivery: {mode, url, secret}, ttlMs?}` and
-  returns `{id, refreshBefore, cursor, truncated}`; `events/unsubscribe` takes
+  `events/subscribe` takes `{name, arguments, delivery: {mode, url, secret}, ttlMs?,
+  cursor?}` and returns `{id, refreshBefore, cursor, truncated}`; `events/unsubscribe` takes
   `{name, arguments, delivery: {mode, url}}` and returns `{}` (idempotent, authorized).
+  Acceptance is transactional: the record commits only after the challenge verifies, so a
+  rejected challenge leaves no active record and a failed refresh keeps the previous good
+  grant/secret; ownership is checked against the correct principal (two principals may hold
+  the same URL+scope; each stops its own). `ttlMs` zero/negative/oversized (>30 days) is an
+  explicit `-32602`; `cursor` replays the retained window strictly newer than the position
+  (deduplicated), returns the current tail, and sets `truncated: true` for any position
+  outside the retained window — nothing is silently lost.
   Delivery is webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only
   callbacks, fresh single-use challenge verification (`msg_verification_*` webhook ids,
   `X-MCP-Subscription-Id` correlation header), Standard Webhooks HMAC-SHA256 signatures with
@@ -527,7 +548,7 @@ and `HERMES_TOKEN` exported).
 MCPHub supports two kinds of server. A *stdio* server is a `command` plus `args` that MCPHub
 spawns itself, the way you've used `npx`/`uvx`. A *remote* server is one MCPHub reaches by URL
 (`type: streamable-http`). The official `samanhappy/mcphub` image already includes `uv`/`uvx`,
-Python and git. Pick one of the three options below.
+Python and git. Pick one of the four options below.
 
 ### Option A: `uvx` straight from a git repo (closest to what you already do)
 
@@ -623,6 +644,24 @@ who can reach port 8000 can use every enabled tool, including destructive ones. 
 bearer on every request. Otherwise keep it on a ClusterIP Service (or a
 private Docker network), don't expose it through an ingress, and let agents connect through
 MCPHub, which enforces bearer auth on `/mcp`.
+
+### Option D: run the prebuilt image from GHCR (no build of your own)
+
+Release tags publish a multi-arch image (`linux/amd64`, `linux/arm64`) to
+`ghcr.io/clsferguson/hermes-kanban-mcp` — `:<version>` per tag and `:latest` for stable
+releases. Pull it and run it next to MCPHub:
+
+```sh
+docker pull ghcr.io/clsferguson/hermes-kanban-mcp:latest
+docker run -d --name hermes-kanban-mcp -p 8000:8000 \
+  -e HERMES_URL=http://hermes.lan:9120 -e HERMES_TOKEN=... \
+  ghcr.io/clsferguson/hermes-kanban-mcp:latest
+```
+
+The image already sets `MCP_TRANSPORT=streamable-http`, `MCP_HOST=0.0.0.0` and
+`MCP_PORT=8000`, so no extra transport flags are needed. Pin a version tag instead of
+`:latest` for reproducible upgrades. Then register it in MCPHub exactly as in Option C;
+the security note above applies here too.
 
 ### Connecting agents
 

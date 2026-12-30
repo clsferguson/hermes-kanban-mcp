@@ -111,6 +111,23 @@ class HermesClient:
         """Like :meth:`request` but returns the raw response (for file downloads)."""
         return await self._send(method, path, board=board, params=params)
 
+    async def root_json(self, method: str, path: str) -> Any:
+        """JSON request to ``{hermes_url}{path}`` — OUTSIDE ``API_PREFIX``, for root-mounted
+        routes such as the FastAPI ``/openapi.json`` capability probe."""
+        mounted = self.base_url[: -len(API_PREFIX)] if self.base_url.endswith(API_PREFIX) \
+            else self.base_url
+        url = str(httpx.URL(mounted).copy_with(path=path))
+        try:
+            resp = await self._http.request(method, url)
+        except httpx.HTTPError as exc:
+            raise HermesError(None, f"{type(exc).__name__}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise HermesError(resp.status_code, resp.text[:200] or resp.reason_phrase)
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise HermesError(resp.status_code, f"non-JSON response: {resp.text[:200]}") from exc
+
     async def upload(self, path: str, *, filename: str, content: bytes, content_type: Optional[str],
                      form: Optional[dict[str, str]] = None, board: Optional[str] = None) -> Any:
         """Multipart ``file`` upload (plus optional form fields)."""

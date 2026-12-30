@@ -41,6 +41,11 @@ QUOTA_WINDOW_SECONDS = 60.0
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_TIMEOUT = 10.0
 VERIFICATION_CACHE_SECONDS = 3600.0
+#: Challenge-failure categories that are transient (endpoint temporarily
+#: unavailable): a failed re-challenge defers via the finite retry budget
+#: instead of silently dropping the event. Everything else (4xx, bad echo)
+#: is permanent for this endpoint and drops.
+TRANSIENT_VERIFY_REASONS = frozenset({"connection_refused", "timeout", "http_5xx"})
 
 
 class WebhookDestinationError(Exception):
@@ -235,9 +240,14 @@ class WebhookSender:
                 verified = now < subscriber.verified_until  # bounded persistent cache
             if not verified:
                 # Expired or absent proof: re-challenge before transmitting.
-                ok, _reason, _status = await self.verify_endpoint(subscriber)
+                ok, reason, status = await self.verify_endpoint(subscriber)
                 if not ok:
-                    return "drop", None
+                    # Transient endpoint failure: defer via the finite retry
+                    # budget (retry), never silently drop. Permanent failures
+                    # (4xx, bad echo) drop — fail closed.
+                    if reason in TRANSIENT_VERIFY_REASONS:
+                        return "retry", status
+                    return "drop", status
         # Sign exactly the serialized bytes sent: the envelope itself.
         body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
         outcome, status, _echoed, _category = await self._post(subscriber, body, str(envelope["eventId"]))
