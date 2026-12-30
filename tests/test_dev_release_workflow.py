@@ -114,6 +114,18 @@ def test_build_smoke_runs_surface_events_and_synthetic_smokes():
     assert "ci_fake_hermes_http.py" in block             # synthetic backend
 
 
+def test_dual_arch_verification_tolerates_json_spacing():
+    # The first live run failed here: ``imagetools inspect --raw`` emitted
+    # pretty-printed JSON, so a compact-only grep could never match. The check
+    # must tolerate arbitrary spacing between key and value.
+    block = _job_block(DEV, "build-smoke")
+    for arch in ("amd64", "arm64"):
+        assert f'"architecture":[[:space:]]*"{arch}"' in block, (
+            f"dual-arch verification for {arch} is not spacing-tolerant")
+    assert '"architecture":"' not in block, (
+        "compact-only architecture match regressed")
+
+
 def test_pytest_gate_verifies_wheel_and_installed_wheel_suite():
     block = _job_block(DEV, "pytest")
     assert "uv build --wheel" in block

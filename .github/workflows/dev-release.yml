@@ -166,10 +166,14 @@ jobs:
       - name: Verify the candidate manifest carries both platforms
         run: |
           set -euo pipefail
+          # ``imagetools inspect --raw`` may emit compact or pretty-printed
+          # JSON, so match architecture with tolerant whitespace rather than
+          # one fixed spacing. Attestation entries are unknown/unknown and
+          # cannot satisfy either required architecture.
           raw="$(docker buildx imagetools inspect --raw \
             "ghcr.io/${{ github.repository }}:${{ needs.classify.outputs.candidate-tag }}")"
-          printf '%s' "$raw" | grep -q '"architecture":"amd64"'
-          printf '%s' "$raw" | grep -q '"architecture":"arm64"'
+          printf '%s' "$raw" | grep -Eq '"architecture":[[:space:]]*"amd64"'
+          printf '%s' "$raw" | grep -Eq '"architecture":[[:space:]]*"arm64"'
 
       - name: Smoke linux/amd64 candidate
         run: |
