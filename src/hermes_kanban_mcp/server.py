@@ -1256,7 +1256,9 @@ def build_server(
             universal fallback for clients without native MCP events: same envelopes as
             webhook delivery, dedup on ``eventId``, advance with ``next_cursor``; space
             polls >= 1s (``nextPollMs``). ``truncated: true`` means your cursor fell
-            outside the retained window."""
+            outside the retained window — including a stale cursor above the current
+            tail after a board reset; reconcile using ``generation`` (every result
+            carries it, independent of your filters)."""
             resolved = _events_board(board)
             scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
                                                  "categories": categories})
@@ -1513,6 +1515,12 @@ def _make_latest_event_fetcher(base_url: str, token: Optional[str], *,
     ``None`` (reset detection stays dormant) when the optional ``websockets``
     extra is missing; an incomplete replay within ``max_seconds`` also
     returns ``None`` — an unknown tail never forces a false reset.
+
+    Finding N2: socket silence is NOT authoritative evidence. The upstream
+    router emits only non-empty batches with no end-of-replay or identity
+    marker, so a probe that observed zero batches within the idle window
+    returns ``None`` (unknown) rather than ``0`` — a quiet feed can never
+    rebase an unchanged board.
     """
     try:
         import websockets
@@ -1527,6 +1535,7 @@ def _make_latest_event_fetcher(base_url: str, token: Optional[str], *,
 
         url = ws_url_for(base_url, board=board, since=0, token=token)
         latest = 0
+        saw_batch = False
         started = time.monotonic()
         last = started
         async with websockets.connect(url, close_timeout=5) as ws:
@@ -1539,13 +1548,17 @@ def _make_latest_event_fetcher(base_url: str, token: Optional[str], *,
                                                  timeout=min(0.5, max_seconds - elapsed))
                 except asyncio.TimeoutError:
                     if time.monotonic() - last >= idle_seconds:
-                        return latest  # replay exhausted: the tail is stable
+                        # Only observed batches are evidence (finding N2):
+                        # silence before the first batch is an unknown tail,
+                        # never an authoritative zero.
+                        return latest if saw_batch else None
                     continue
                 last = time.monotonic()
                 batch = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
                 cursor = (batch or {}).get("cursor")
                 if isinstance(cursor, int):
                     latest = max(latest, cursor)
+                    saw_batch = True
 
     return fetch_latest
 

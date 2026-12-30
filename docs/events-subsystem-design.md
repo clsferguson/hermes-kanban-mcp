@@ -569,3 +569,56 @@ required nor proven.
   ownership isolation; legacy fail-closed; auth-disabled regression
   byte-identical; token never in stderr. Proxy-side injection probes belong to
   the staging card (t_3124cffc), not this change.
+
+
+## 12. Consolidated dev-baseline correction (Vera t_6803e80b, findings N1–N4)
+
+Bounded correction on the consolidated dev branch at baseline
+`c5eb1f6b67eadea950ba3bbd48ccde3ee4026d46`; synthetic local events, mocked
+services and regression tests only (`tests/test_events_baseline_regressions.py`,
+each RED on the baseline). No provider integration, no live-system change.
+
+- **N1 subscription transaction isolation.** `events/subscribe` stages the
+  intended grant in a memory-only provisional area (`SubscriberStore.
+  stage_upsert`/`commit_staged`/`discard_staged`) instead of opening a
+  store-wide batch across the awaited HTTPS challenge. Concurrent independent
+  writes (other grants, revokes, ingest batches, drains) commit immediately
+  and are never rolled back by a failed refresh. A rejected or cancelled
+  verification discards only the staged copy: no active record, the previous
+  good grant/secret intact, the prospective credential never exposed.
+  Documented revoke ordering: an unsubscribe landing during verification marks
+  the staged copy revoked and the committed record stays revoked (no
+  unverified delivery). The verified grant and its bounded replay commit in
+  ONE atomic batch, so a commit failure propagates before the RPC reports
+  success and nothing lands half-way.
+- **N2 source reset detection.** The production tail probe
+  (`_make_latest_event_fetcher`) returns a tail only when it observed at
+  least one batch: socket silence before the first batch is an unknown tail
+  (`None`), never an authoritative zero, so a quiet feed cannot rebase an
+  unchanged board. The tail passes its single accepted observation to
+  `on_reset(previous_cursor, observed_tail)`; the hub re-bases at that
+  observation instead of discarding it and re-fetching. A committed reset to
+  zero is a KNOWN zero: `SubscriberStore.resume_cursor` resumes at `0`
+  (replay every restarted id) instead of tail-only `None`.
+- **N3 client generation recovery.** Every poll result carries the board
+  `generation`; a cursor above the current tail (dead generation after a
+  reset) is reported `truncated` independently of the application event
+  filter. Resync notices get generation-scoped identities
+  (`hbkmcp:<board>:g<gen>:resync:<cursor>`), so successive genuine resets from
+  the same row id are distinct stable events and a deduplicating consumer
+  sees every reset.
+- **N4 native bounded replay.** The retained-window replay enqueues within
+  the finite remaining outbox capacity (existing pending rows, retry state
+  and acknowledged deliveries accounted for; deduplicated) and reports an
+  explicit `replay` summary `{queued, remaining, complete, resumeCursor}`.
+  An over-capacity replay is never claimed complete; `resumeCursor` is a
+  usable bounded continuation (re-subscribe from it after draining). The
+  finite live outbox bound (`OUTBOX_MAX` drop-and-audit backstop) is
+  preserved.
+
+Known limitations (unchanged scope): single-server-process store (no
+multi-writer coordination, no crash-fsync proof across machine loss);
+concurrent refreshes of one subscription are last-stage-wins at commit;
+reset-to-empty detection stays conservative (no upstream identity marker —
+the poll `truncated`/`generation` contract is the explicit reconciliation
+signal); at-least-once delivery within retention, not exactly-once.

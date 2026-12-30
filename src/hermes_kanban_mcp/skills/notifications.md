@@ -55,10 +55,16 @@ callable Kanban tools.
    depends on the client.
 6. Re-register with the saved native subscription cursor when recovering a
    delivery gap. The server can replay matching events newer than a retained
-   cursor. If the returned grant says `truncated`, reconcile against current
-   card state and resume from the returned position. A successful refresh
-   verifies the endpoint before replacing the grant. Failed verification
-   preserves a previously valid grant.
+   cursor within the finite outbox capacity. The refresh result's `replay`
+   block reports `queued`, `remaining`, `complete` and `resumeCursor`: a
+   `complete: false` replay is explicitly partial — continue by
+   re-subscribing from `resumeCursor` after draining deliveries. If the
+   returned grant says `truncated`, reconcile against current card state and
+   resume from the returned position. A successful refresh verifies the
+   endpoint before replacing the grant; an unsubscribe landing during
+   verification stays revoked. Failed or cancelled verification changes
+   nothing: a previously valid grant and secret are preserved and concurrent
+   subscriptions are never rolled back.
 
 ## Read-only fallback and recovery
 
@@ -69,6 +75,10 @@ callable Kanban tools.
   on `eventId` and respect `nextPollMs`. A create response can include
   `events_cursor` when events are enabled.
 - If `truncated` is true or `kanban.board.resynced` arrives, reconcile against
-  the current board and resume from the new baseline.
+  the current board and resume from the new baseline. Every poll result also
+  carries the board `generation`: a stale cursor above the current tail after
+  a reset is reported `truncated` independently of your filters, and each
+  committed reset has a distinct generation-scoped notice id, so deduplicating
+  consumers see every reset.
 Events are off by default. Home-channel notifications and canonical card reads
 remain available according to operator policy.

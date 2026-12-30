@@ -163,7 +163,7 @@ def test_board_reset_generation_ids_collision_free(tmp_path):
     hub.feed_rows("default", [_row(i) for i in range(1, 6)])  # recreated board, same ids
     ids = sorted(e["eventId"] for e in store._boards["default"]["events"])
     assert ids == sorted([f"hbkmcp:default:g2:{i}" for i in range(1, 6)]
-                         + ["hbkmcp:default:resync:11"])
+                         + ["hbkmcp:default:g2:resync:11"])
     # Old-generation payloads no longer win the new row ids; the archived
     # generation keeps its original identity (never relabeled).
     old = [e for e in store._boards["default"]["history"] if e["data"]["cursor"] == 4][0]
@@ -349,7 +349,7 @@ async def test_live_reset_recovery_recreated_board(tmp_path):
     reloaded = SubscriberStore(path)
     assert reloaded.board_cursor("default") == 5
     assert sorted(i["event_id"] for i in reloaded.pending(sub.id)) == [
-        "hbkmcp:default:g2:4", "hbkmcp:default:g2:5", "hbkmcp:default:resync:11"]
+        "hbkmcp:default:g2:4", "hbkmcp:default:g2:5", "hbkmcp:default:g2:resync:11"]
 
 
 @pytest.mark.anyio

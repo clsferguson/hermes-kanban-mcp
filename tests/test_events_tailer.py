@@ -71,7 +71,7 @@ async def test_tail_board_reset_detection():
     ws = FakeWS([{"events": [], "cursor": 0}])
     tail = _tail(ws, since=900,
                  on_batch=lambda events, cursor: None,
-                 on_reset=lambda prev: resets.append(prev),
+                 on_reset=lambda prev, observed: resets.append(prev),
                  latest_event_fetcher=lambda: 3)
     stop = asyncio.Event()
 

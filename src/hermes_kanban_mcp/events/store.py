@@ -152,6 +152,9 @@ class SubscriberStore:
         self._delivered: dict[str, list[str]] = {}     # subscriber id -> acknowledged event ids (bounded)
         self._audit: list[dict[str, Any]] = []
         self._verification_cache: dict[str, float] = {}
+        # Staged (uncommitted) subscription grants, finding N1: memory-only,
+        # never saved, listed or routed until commit_staged promotes them.
+        self._provisional: dict[str, Subscriber] = {}
         self._batch_depth = 0
         self._batch_snapshot: Optional[dict[str, Any]] = None
         self.counters: dict[str, int] = {}
@@ -312,6 +315,83 @@ class SubscriberStore:
         self.save()
         return record
 
+    # --- staged grants (transactional acceptance, finding N1) -----------------
+
+    def stage_upsert(self, *, principal: Optional[str], delivery: str,
+                     callback_url: Optional[str], secret: Optional[str],
+                     scope: Optional[SubscriptionScope], ttl_seconds: Optional[float],
+                     refresh_window: Optional[float], no_expiry: bool) -> Subscriber:
+        """Build the record an :meth:`upsert` would produce WITHOUT touching
+        live state: the staged copy carries the intended grant while the live
+        record, outbox and cursors stay exactly as they are, so a failed or
+        cancelled challenge cannot roll back concurrent independent writes and
+        the prospective credential is never exposed. Staged records are
+        memory-only — not saved, listed or routed until :meth:`commit_staged`
+        promotes them after verification succeeds."""
+        scope = scope or SubscriptionScope()
+        now = time.time()
+        sid = self.subscriber_id(principal, delivery, callback_url, scope)
+        existing = self._subscribers.get(sid)
+        if existing is not None:
+            candidate = copy.deepcopy(existing)
+            candidate.revoked = False
+            if no_expiry:
+                candidate.expires_at = None
+                candidate.refresh_before = None
+            elif ttl_seconds is not None:
+                candidate.expires_at = now + ttl_seconds
+                candidate.refresh_before = (now + ttl_seconds - refresh_window
+                                           if refresh_window is not None else None)
+            if secret and secret != existing.secret:
+                candidate.secret_prev = existing.secret
+                candidate.secret_prev_until = now + SECRET_ROTATION_SECONDS
+                candidate.secret = secret
+            candidate.callback_url = callback_url or existing.callback_url
+        else:
+            candidate = Subscriber(
+                id=sid, principal=principal, delivery=delivery, callback_url=callback_url,
+                secret=secret, scope=scope, created_at=now,
+                expires_at=None if no_expiry else ((now + ttl_seconds) if ttl_seconds is not None else None),
+                refresh_before=((now + ttl_seconds - refresh_window)
+                                if not no_expiry and ttl_seconds is not None and refresh_window is not None
+                                else None),
+            )
+        self._provisional[sid] = candidate
+        return candidate
+
+    def commit_staged(self, sid: str) -> Subscriber:
+        """Promote a verified staged record (the N1 commit boundary): apply the
+        intended grant to the live record. Revision check — documented revoke
+        ordering: an unsubscribe that landed during the await marked the staged
+        copy revoked and commits revoked (no unverified delivery); secret
+        rotation is re-derived against the live record's current secret so a
+        concurrent rotation is preserved."""
+        candidate = self._provisional.pop(sid, None)
+        live = self._subscribers.get(sid)
+        if candidate is None:
+            if live is None:
+                raise KeyError(sid)
+            return live  # superseded by a concurrent refresh of the same id
+        if live is None:
+            self._subscribers[sid] = candidate
+            return candidate
+        live.revoked = candidate.revoked
+        live.verified = live.verified or candidate.verified
+        live.verified_until = candidate.verified_until or live.verified_until
+        live.expires_at = candidate.expires_at
+        live.refresh_before = candidate.refresh_before
+        if candidate.secret and candidate.secret != live.secret:
+            live.secret_prev = live.secret
+            live.secret_prev_until = time.time() + SECRET_ROTATION_SECONDS
+            live.secret = candidate.secret
+        live.callback_url = candidate.callback_url or live.callback_url
+        return live
+
+    def discard_staged(self, sid: str) -> None:
+        """Drop a staged record after a rejected or cancelled verification:
+        live state was never touched, so nothing else rolls back."""
+        self._provisional.pop(sid, None)
+
     def find(self, *, delivery: str, callback_url: Optional[str],
              scope: Optional[SubscriptionScope] = None) -> Optional[Subscriber]:
         """Lookup by (delivery, callback URL, scope) regardless of principal —
@@ -335,10 +415,17 @@ class SubscriberStore:
 
     def revoke(self, sid: str) -> bool:
         record = self._subscribers.get(sid)
-        if record is None:
+        staged = self._provisional.get(sid)
+        if record is None and staged is None:
             return False
-        record.revoked = True
-        self._outbox.pop(sid, None)
+        if record is not None:
+            record.revoked = True
+            self._outbox.pop(sid, None)
+        if staged is not None:
+            # Documented ordering (finding N1): an unsubscribe landing during a
+            # pending verification wins — the staged grant commits revoked and
+            # receives nothing unverified.
+            staged.revoked = True
         self.save()
         return True
 
@@ -461,6 +548,12 @@ class SubscriberStore:
         int_cursors = [c for c in row_cursors if isinstance(c, int)]
         oldest = min(int_cursors) if int_cursors else None
         truncated = bool(since is not None and oldest is not None and since < oldest)
+        if not truncated and since is not None:
+            # Finding N3: a cursor above the current tail (a dead generation
+            # after a committed reset) is an explicit gap signal, reported
+            # independently of the application event filter.
+            tail = entry.get("cursor", 0)
+            truncated = bool(isinstance(tail, int) and since > tail)
         candidates = [e for e in events
                       if isinstance((e.get("data") or {}).get("cursor"), int)
                       and (since is None or e["data"]["cursor"] > since)]
@@ -476,10 +569,28 @@ class SubscriberStore:
         else:
             next_cursor = entry["cursor"]
         return {"events": page, "next_cursor": next_cursor, "truncated": truncated,
+                "generation": int(entry.get("generation", 1)),
+                "matched_total": len(matched),
                 "retained": len(events), "nextPollMs": 1000}
 
     def board_cursor(self, board: str) -> int:
         return self._boards.get(board, {}).get("cursor", 0)
+
+    def resume_cursor(self, board: str) -> Optional[int]:
+        """Persisted resume position, distinguishing a KNOWN zero from an
+        unseen board (finding N2): ``None`` (tail-only) only for a board with
+        no entry, no retained rows, no history and no committed reset. A
+        committed reset to zero resumes at ``0`` so the recreated board's
+        restarted ids replay instead of being skipped."""
+        entry = self._boards.get(board)
+        if entry is None:
+            return None
+        cursor = int(entry.get("cursor", 0) or 0)
+        if (cursor or entry.get("events") or entry.get("history")
+                or entry.get("reset_at") is not None
+                or int(entry.get("generation", 1)) > 1):
+            return cursor
+        return None
 
     def oldest_cursor(self, board: str) -> Optional[int]:
         """Oldest retained row id for ``board`` (None when the log is empty)."""
@@ -490,7 +601,10 @@ class SubscriberStore:
 
     # --- outbox (webhook delivery) -----------------------------------------
 
-    def enqueue(self, sid: str, envelope: dict[str, Any]) -> None:
+    def enqueue(self, sid: str, envelope: dict[str, Any]) -> bool:
+        """Queue one envelope for delivery. Returns whether it was NEWLY
+        queued (deduplicated against the queue and acknowledged deliveries),
+        so a bounded replay can account for capacity exactly (finding N4)."""
         queue = self._outbox.setdefault(sid, [])
         event_id = envelope["eventId"]
         # At-least-once dedup: a stable eventId never enters twice — neither
@@ -498,9 +612,9 @@ class SubscriberStore:
         # in a bounded per-subscriber set, so an acknowledged replay is not
         # redelivered; unacknowledged/ambiguous sends stay queued).
         if any(item["event_id"] == event_id for item in queue):
-            return
+            return False
         if event_id in set(self._delivered.get(sid, ())):
-            return
+            return False
         queue.append({"event_id": event_id, "envelope": envelope,
                       "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False})
         if len(queue) > OUTBOX_MAX:
@@ -508,6 +622,12 @@ class SubscriberStore:
             dropped["dropped"] = True
             self.audit(sid, dropped["event_id"], "dropped_overflow", None, dropped["attempts"])
         self.save()
+        return True
+
+    def outbox_pending_count(self, sid: str) -> int:
+        """Undelivered queue size (including retry-scheduled items): the
+        capacity a bounded replay may still use (finding N4)."""
+        return sum(1 for item in self._outbox.get(sid, []) if not item["dropped"])
 
     def pending(self, sid: str, now: Optional[float] = None) -> list[dict[str, Any]]:
         now = now if now is not None else time.time()

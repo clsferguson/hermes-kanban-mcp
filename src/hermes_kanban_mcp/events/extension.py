@@ -15,23 +15,29 @@ Wire methods (documented contract):
   ``payloadSchema``; filters applied server-side before delivery.
 - ``events/subscribe`` -> params ``{name, arguments, delivery: {mode, url,
   secret}, ttlMs?, cursor?}`` -> ``{id, refreshBefore, cursor, truncated,
-  resultType}``. Deterministic subscription id from (principal, url, name,
-  arguments); idempotent creation/refresh. Transactional acceptance: the
-  record upsert/revive and any secret rotation commit ONLY after the fresh
-  single-use challenge verifies — a rejected challenge leaves the store
-  exactly as it was (no active record; the previous good grant/secret
-  intact), and a concurrent unsubscribe during verification stays revoked
-  (no unverified delivery). Owner+URL+scope is checked against the correct
-  principal (A and B can both hold a record; B stops B's own). ``ttlMs``
-  omitted -> server default, explicit null -> no expiry, positive -> the
-  requested grant (zero/negative/oversized -> INVALID_PARAMS). Replacement
+  replay?, resultType}``. Deterministic subscription id from (principal, url,
+  name, arguments); idempotent creation/refresh. Transactional acceptance
+  (finding N1): the intended grant is staged without touching live state while
+  the fresh single-use challenge verifies — no store-wide transaction spans
+  the network await, so concurrent independent writes commit immediately and
+  a rejected/cancelled challenge discards only the staged copy (no active
+  record; the previous good grant/secret intact; the prospective credential
+  never exposed). Documented revoke ordering: an unsubscribe landing during
+  verification marks the staged copy revoked and the committed record stays
+  revoked (no unverified delivery). Owner+URL+scope is checked against the
+  correct principal (A and B can both hold a record; B stops B's own).
+  ``ttlMs`` omitted -> server default, explicit null -> no expiry, positive ->
+  the requested grant (zero/negative/oversized -> INVALID_PARAMS). Replacement
   secrets rotate through a bounded dual-signature window. ``cursor`` resumes
   from a ``board:row`` position: the retained window strictly newer than the
-  cursor replays into the outbox (deduplicated), the returned ``cursor`` is
-  the current tail, and ``truncated`` explicitly flags a requested position
-  outside the retained window (evicted history, ahead of the tail — board-
-  reset aware — or another board); a malformed cursor is INVALID_PARAMS.
-  Nothing is silently lost.
+  cursor replays into the outbox (deduplicated) within the finite remaining
+  capacity; ``replay`` reports ``{queued, remaining, complete, resumeCursor}``
+  so an over-capacity replay is explicitly partial with a usable continuation
+  (finding N4), never claimed complete. The returned ``cursor`` is the current
+  tail, and ``truncated`` explicitly flags a requested position outside the
+  retained window (evicted history, ahead of the tail — board-reset aware — or
+  another board); a malformed cursor is INVALID_PARAMS. Nothing is silently
+  lost.
 - ``events/unsubscribe`` -> params ``{name, arguments, delivery: {mode, url}}``
   -> ``{}``; idempotent and authorized against the connected account.
 
@@ -72,7 +78,12 @@ from hermes_kanban_mcp.events.catalog import (
     known_event_names,
 )
 from hermes_kanban_mcp.events.filters import SubscriptionScope
-from hermes_kanban_mcp.events.store import POLL_LOG_MAX, generate_secret, validate_secret
+from hermes_kanban_mcp.events.store import (
+    OUTBOX_MAX,
+    POLL_LOG_MAX,
+    generate_secret,
+    validate_secret,
+)
 from hermes_kanban_mcp.events.webhook import WebhookDestinationError, validate_callback_url
 
 #: OpenAI docs: JSON-RPC error class for callback endpoint failures.
@@ -332,26 +343,43 @@ class KanbanEventsExtension(Extension):
         # the first record matching URL+scope (A and B can both hold one).
         sid = store.subscriber_id(principal, "webhook", delivery.url, scope)
         was_existing = store.get(sid) is not None
-        # Transactional: the upsert/revive and any secret rotation persist only
-        # after the challenge verifies. A rejected challenge rolls the store
-        # back to its pre-subscribe state (no active record; the previous good
-        # grant/secret intact); a concurrent unsubscribe landing during the
-        # await stays committed-revoked and receives nothing unverified.
-        store.begin_batch()
-        record = store.upsert(principal=principal, delivery="webhook",
-                              callback_url=delivery.url, secret=delivery.secret,
-                              scope=scope, ttl_seconds=ttl_seconds,
-                              refresh_window=self.refresh_window, no_expiry=no_expiry)
-        ok, verify_reason, _status = False, "challenge_failed", None
+        # Transactional acceptance (finding N1): the intended grant is STAGED
+        # without touching live state — no store-wide transaction is held
+        # across the awaited network challenge, so concurrent independent
+        # writes (other grants, revokes, ingest batches, drains) commit
+        # immediately and are never rolled back by this operation. A rejected
+        # or cancelled verification discards the staged copy: no active
+        # record, the previous good grant/secret intact, and the prospective
+        # credential is never exposed. Documented revoke ordering: an
+        # unsubscribe landing during the verification marks the staged copy
+        # revoked and the committed record stays revoked (no unverified
+        # delivery).
+        candidate = store.stage_upsert(principal=principal, delivery="webhook",
+                                       callback_url=delivery.url, secret=delivery.secret,
+                                       scope=scope, ttl_seconds=ttl_seconds,
+                                       refresh_window=self.refresh_window,
+                                       no_expiry=no_expiry)
         try:
-            ok, verify_reason, _status = await self._sender_impl().verify_endpoint(record)
-        finally:
-            store.end_batch(commit=ok)
+            ok, verify_reason, _status = await self._sender_impl().verify_endpoint(candidate)
+        except BaseException:
+            store.discard_staged(sid)
+            raise
         if not ok:
+            store.discard_staged(sid)
             raise self._fail(verify_reason, f"callback verification: {verify_reason}")
+        # Commit boundary (finding N1, coordinated with N4): the verified
+        # grant and its bounded replay land in ONE atomic batch — a commit
+        # failure propagates before the RPC can report success, and nothing
+        # lands half-way.
+        store.begin_batch()
+        committed = False
+        try:
+            record = store.commit_staged(sid)
+            replay = self._replay_retained(record, resume) if resume is not None else None
+            committed = True
+        finally:
+            store.end_batch(commit=committed)
         cursor, truncated = self._resume_position(scope_boards, resume)
-        if resume is not None:
-            self._replay_retained(record, resume)
         result: dict[str, Any] = {
             "id": record.id,
             "refreshBefore": _iso(record.refresh_before),
@@ -359,6 +387,8 @@ class KanbanEventsExtension(Extension):
             "truncated": truncated,
             "resultType": "complete",
         }
+        if replay is not None:
+            result["replay"] = replay
         if was_existing:
             result["deliveryStatus"] = store.delivery_status(record.id)
         return result
@@ -519,17 +549,39 @@ class KanbanEventsExtension(Extension):
             truncated = (oldest is not None and req_row < oldest) or req_row > tail
         return cursor, truncated
 
-    def _replay_retained(self, record: Any, resume: tuple[str, int]) -> None:
+    def _replay_retained(self, record: Any, resume: tuple[str, int]) -> dict[str, Any]:
         """Replay the retained window after a requested resume cursor (design
-        §5.4): matching events strictly newer than the cursor enter the
-        subscriber outbox (deduplicated against acknowledged deliveries, so a
-        refresh never double-delivers). Out-of-window positions are flagged
+        §5.4, finding N4): matching events strictly newer than the cursor enter
+        the subscriber outbox within the finite remaining capacity — existing
+        pending rows, retry state and acknowledged deliveries accounted for,
+        deduplicated. A replay exceeding capacity is explicitly PARTIAL: the
+        ``complete`` flag is never claimed true while matches remain, and
+        ``resumeCursor`` is a usable bounded continuation (re-subscribe from it
+        to replay the deferred backlog). Out-of-window positions are flagged
         ``truncated`` by :meth:`_resume_position`."""
         board, row = resume
         page = self.hub.store.poll(board, since=row, scope=record.scope,
                                    limit=POLL_LOG_MAX)
+        capacity = max(0, OUTBOX_MAX - self.hub.store.outbox_pending_count(record.id))
+        queued = 0
+        remaining = 0
+        resume_cursor: Optional[int] = None
         for envelope in page["events"]:
-            self.hub.store.enqueue(record.id, envelope)
+            if queued >= capacity:
+                remaining += 1
+                continue
+            if self.hub.store.enqueue(record.id, envelope):
+                queued += 1
+                resume_cursor = (envelope.get("data") or {}).get("cursor")
+            # Deduplicated (already queued or acknowledged): consumes no
+            # capacity and needs no continuation.
+        return {
+            "queued": queued,
+            "remaining": remaining,
+            "complete": remaining == 0,
+            "resumeCursor": f"{board}:{resume_cursor}" if resume_cursor is not None
+                            else f"{board}:{row}",
+        }
 
 
 class EventsCapabilityMiddleware:

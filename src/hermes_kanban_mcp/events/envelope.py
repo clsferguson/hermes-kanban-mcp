@@ -120,10 +120,17 @@ def make_envelope(board: str, row: dict[str, Any], generation: int = 1,
     return _cap(envelope)
 
 
-def make_resync_envelope(board: str, previous_cursor: Any, reason: str) -> dict[str, Any]:
+def make_resync_envelope(board: str, previous_cursor: Any, reason: str,
+                         generation: Optional[int] = None) -> dict[str, Any]:
     """Synthetic ``kanban.board.resynced`` notice emitted after board-reset
     detection (design §5.4). There is no upstream gap/reset control event;
-    this is the only reconciliation available through supported APIs."""
+    this is the only reconciliation available through supported APIs.
+
+    ``generation`` identifies the reset generation the notice belongs to
+    (finding N3): successive genuine resets from the same row id get distinct
+    stable eventIds, so a deduplicating consumer never discards the second
+    notice. ``None`` keeps the legacy generation-1 identity shape."""
+    gen_segment = f"g{int(generation)}:" if generation and int(generation) > 1 else ""
     data: dict[str, Any] = {
         "board": board,
         "task_id": None,
@@ -135,11 +142,11 @@ def make_resync_envelope(board: str, previous_cursor: Any, reason: str) -> dict[
         "summary": f"board {board} reset detected; re-baselined ({reason})",
     }
     return _cap({
-        "eventId": f"hbkmcp:{board}:resync:{previous_cursor}",
+        "eventId": f"hbkmcp:{board}:{gen_segment}resync:{previous_cursor}",
         "name": "kanban.board.resynced",
         "timestamp": _iso_utc(None),
         "data": data,
-        "cursor": f"{board}:resync:{previous_cursor}",
+        "cursor": f"{board}:{gen_segment}resync:{previous_cursor}",
     })
 
 

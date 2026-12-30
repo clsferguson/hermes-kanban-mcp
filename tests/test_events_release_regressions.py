@@ -206,7 +206,7 @@ async def test_board_reset_rebaselines_tail_and_delivers_new_low_ids(tmp_path):
     assert reloaded.board_cursor("default") == 5      # old code: 11
     # The resync notice plus both new low-id events reach the subscriber.
     assert sorted(i["event_id"] for i in reloaded.pending(sub.id)) == [
-        "hbkmcp:default:g2:4", "hbkmcp:default:g2:5", "hbkmcp:default:resync:11"]
+        "hbkmcp:default:g2:4", "hbkmcp:default:g2:5", "hbkmcp:default:g2:resync:11"]
     assert urllib.parse.parse_qs(urllib.parse.urlparse(urls[-1]).query).get("since") == ["3"]
 
 

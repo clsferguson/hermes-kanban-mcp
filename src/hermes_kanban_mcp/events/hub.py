@@ -99,30 +99,35 @@ class EventHub:
     def emit_resync(self, board: str, previous_cursor: Any,
                     *, rebase_to: Optional[int] = None) -> dict[str, Any]:
         """One ``kanban.board.resynced`` notice plus the atomic reset
-        re-baseline (design §5.4): archive the dead generation into bounded
-        history, bump the board generation (collision-free ids for the
-        recreated board), record the durable reset marker and OVERWRITE the
-        cursor at the new generation's tail — all in one batched commit, so a
-        crash mid-reset replays idempotently. ``rebase_to=None`` (tail query
-        unavailable) emits the notice without re-baselining; the tail then
-        resumes at the persisted cursor."""
-        envelope = make_resync_envelope(board, previous_cursor, "ids restarted")
+        re-baseline (design §5.4, findings N2/N3): archive the dead generation
+        into bounded history, bump the board generation (collision-free ids for
+        the recreated board), record the durable reset marker with a
+        generation-specific identity (successive resets from the same row id
+        are distinct events), and OVERWRITE the cursor at the new generation's
+        tail — all in one batched commit, so a crash mid-reset replays
+        idempotently. ``rebase_to=None`` (tail query unavailable/unproven)
+        emits the notice without re-baselining; the tail then resumes at the
+        persisted cursor."""
+        committed = rebase_to is not None and rebase_to >= 0
+        marker_generation = self.store.board_generation(board) + (1 if committed else 0)
+        envelope = make_resync_envelope(board, previous_cursor, "ids restarted",
+                                        generation=marker_generation)
         self.store.begin_batch()
-        committed = False
+        committed_batch = False
         try:
-            if rebase_to is not None and rebase_to >= 0:
+            if committed:
                 self.store.reset_board(board, rebase_to)
             self.store.record_board_event(board, envelope)
             self._route(envelope)
-            if rebase_to is not None and rebase_to >= 0:
+            if committed:
                 # The resync notice carries the dead generation's cursor; keep
                 # the re-baselined tail as the resume position (max() would
                 # strand the new generation above it).
                 self.store.rebase_board_cursor(board, rebase_to)
             self._bump("resynced")
-            committed = True
+            committed_batch = True
         finally:
-            self.store.end_batch(commit=committed)
+            self.store.end_batch(commit=committed_batch)
         return envelope
 
     def _route(self, envelope: dict[str, Any]) -> None:
@@ -224,10 +229,12 @@ class EventHub:
         tail = EventTail(
             base_url=self.base_url,
             board=board,
-            since=self.store.board_cursor(board) or None,
+            # Known-zero aware resume (finding N2): None (tail-only) only for
+            # an unseen board; a committed reset to zero replays id > 0.
+            since=self.store.resume_cursor(board),
             token=self.token,
             on_batch=lambda events, cursor: self._on_batch(board, events, cursor),
-            on_reset=lambda prev: self._on_reset(board, prev),
+            on_reset=lambda prev, observed: self._on_reset(board, prev, observed),
             # Board-specific tail query (design §5.4): the fetcher is bound to
             # this board's slug so reset detection never reads another board.
             latest_event_fetcher=(
@@ -256,13 +263,17 @@ class EventHub:
             self.store.end_batch(commit=committed)
         self._bump("batches")
 
-    async def _on_reset(self, board: str, previous_cursor: Any) -> None:
+    async def _on_reset(self, board: str, previous_cursor: Any,
+                        observed_tail: Optional[int] = None) -> None:
         """Board reset detected: emit the resync notice and re-baseline the
-        persisted cursor at the new generation's tail in ONE atomic commit
-        (design §5.4) — the tail restarts from ``board_cursor``, so keeping
-        the stale max() cursor would skip every new low-id event until ids
-        exceed the dead generation's high-water."""
-        latest = await self._fetch_latest(board)
+        persisted cursor at the observed tail in ONE atomic commit (design
+        §5.4, findings N2/N3). The tail passes its single accepted observation
+        (finding N2) — the hub never discards it and re-fetches;
+        ``observed_tail=None`` (direct legacy call) falls back to the injected
+        board-specific fetcher."""
+        latest = observed_tail
+        if latest is None:
+            latest = await self._fetch_latest(board)
         self.emit_resync(board, previous_cursor, rebase_to=latest)
 
     async def _fetch_latest(self, board: str) -> Optional[int]:
@@ -300,8 +311,9 @@ class EventHub:
                 raise
             except Exception:
                 pass
-            # Restart at the (possibly re-baselined) persisted tail.
-            tail.since = self.store.board_cursor(board) or None
+            # Restart at the (possibly re-baselined) persisted tail; a known
+            # zero resumes at 0, never tail-only (finding N2).
+            tail.since = self.store.resume_cursor(board)
             if self._stop.is_set():
                 return
             await self._sleep(min(30.0, tail.backoff_base * (2 ** tail.attempts)))

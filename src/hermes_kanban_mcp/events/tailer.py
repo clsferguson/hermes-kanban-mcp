@@ -4,9 +4,11 @@ Consumes the Hermes dashboard ``/events`` stream (board-pinned; ``since``
 omitted -> tail, explicit -> replay ``id > since``; 200-row/300 ms batches).
 Reconnects with exponential backoff + jitter; close code 1008 (archived/deleted
 board slug) stops the tail instead of resurrecting it. Board-reset detection:
-a zero-row replay while the persisted cursor exceeds the board's current tail
-means ids restarted -> re-baseline at the tail and emit one
-``kanban.board.resynced`` notice (there is no upstream gap/reset control event).
+the board's tail query must positively prove ids restarted below the
+persisted cursor — the accepted observation is the single re-baseline evidence
+(finding N2; socket silence alone is never authoritative) — then one
+``kanban.board.resynced`` notice is emitted and the caller restarts the tail at
+the re-baselined persisted cursor.
 
 The ``websockets`` package is an optional extra (``hermes-kanban-mcp[events]``):
 it is imported lazily, and the tailer accepts an injected ``ws_factory`` so
@@ -46,8 +48,10 @@ class EventTail:
     """Runs one board's tail loop until ``stop`` is set.
 
     ``on_batch(events, cursor)`` receives each parsed batch; ``on_reset`` is
-    called when a board reset is detected; ``ws_factory(url)`` returns an async
-    context manager whose object has ``async recv()`` and ``close(code)``.
+    called as ``on_reset(previous_cursor, observed_tail)`` when the tail query
+    positively proves a board reset (the observed tail is the single
+    re-baseline evidence); ``ws_factory(url)`` returns an async context
+    manager whose object has ``async recv()`` and ``close(code)``.
     """
 
     def __init__(
@@ -58,7 +62,7 @@ class EventTail:
         since: Optional[int] = None,
         token: Optional[str] = None,
         on_batch: Callable[[list[dict[str, Any]], Optional[int]], Awaitable[None] | None],
-        on_reset: Optional[Callable[[int], Awaitable[None] | None]] = None,
+        on_reset: Optional[Callable[[int, Optional[int]], Awaitable[None] | None]] = None,
         latest_event_fetcher: Optional[Callable[[], Awaitable[int] | int]] = None,
         ws_factory: Optional[Callable[[str], Any]] = None,
         backoff_base: float = 1.0,
@@ -96,14 +100,17 @@ class EventTail:
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             # Live board-reset detection against the real dashboard API
-            # (design §5.4): the board's tail query (latest_event_fetcher)
-            # reports ids restarted below the persisted cursor. Bounded — one
-            # query per connection attempt, no polling loop; an unavailable or
-            # incomplete query is "unknown" and the tail resumes normally.
+            # (design §5.4, finding N2): the board's tail query
+            # (latest_event_fetcher) reports ids restarted below the persisted
+            # cursor. Bounded — one query per connection attempt, no polling
+            # loop; an unavailable or incomplete query is "unknown" and the
+            # tail resumes normally. The accepted observation is passed to
+            # ``on_reset`` as the re-baseline evidence: one observation per
+            # committed operation, never discarded and re-fetched.
             if self.since and self.latest_event_fetcher is not None:
                 latest = await self._fetch_latest()
                 if latest is not None and latest >= 0 and self.since > latest:
-                    result = self.on_reset(self.since) if self.on_reset else None
+                    result = self.on_reset(self.since, latest) if self.on_reset else None
                     if asyncio.iscoroutine(result):
                         await result
                     return  # re-baselined; the caller restarts the tail at the tail
@@ -135,11 +142,17 @@ class EventTail:
                         # never the events that arrived while disconnected.
                         if isinstance(cursor, int) and (self.since is None or cursor > self.since):
                             self.since = cursor
-                        if not events and self.on_reset is not None and await self._reset_detected(cursor):
-                            result = self.on_reset(self.since or 0)
-                            if asyncio.iscoroutine(result):
-                                await result
-                            return  # re-baselined; the caller restarts the tail at the tail
+                        # Secondary detection on an empty batch (finding N2):
+                        # only the tail query can prove a reset — the empty
+                        # batch itself is not evidence, and an unproven query
+                        # never changes the generation.
+                        if not events and self.on_reset is not None:
+                            observed = await self._reset_evidence()
+                            if observed is not None:
+                                result = self.on_reset(self.since or 0, observed)
+                                if asyncio.iscoroutine(result):
+                                    await result
+                                return  # re-baselined; the caller restarts the tail
             except BoardGone:
                 raise
             except asyncio.CancelledError:
@@ -164,7 +177,11 @@ class EventTail:
         except Exception:
             return None
 
-    async def _reset_detected(self, cursor: Optional[int]) -> bool:
-        """Zero-row replay while the persisted cursor exceeds the board's tail."""
+    async def _reset_evidence(self) -> Optional[int]:
+        """Zero-row replay evidence (finding N2): the tail observed by the
+        single fetch when it proves ``since`` exceeds it, else ``None``
+        (unproven — the generation does not change)."""
         latest = await self._fetch_latest()
-        return latest is not None and latest >= 0 and (self.since or 0) > latest
+        if latest is None or latest < 0:
+            return None
+        return latest if (self.since or 0) > latest else None
