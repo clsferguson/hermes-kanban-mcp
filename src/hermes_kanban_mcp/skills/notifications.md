@@ -23,22 +23,52 @@ tools (or `hermes kanban notify-subscribe`, whose `--notifier-profile` selects t
 that delivers the notification). Dashboard/HTTP creates have no calling session, so
 nothing subscribes automatically.
 
-## Events (optional event subsystem)
+## Native MCP Events (opt-in)
 
-`kanban_show` returns a task's events — the durable transition log (`promoted`, `claimed`,
-`completed`, `blocked`, `review_requested`, `changes_requested`, `reclaimed`, `crashed`,
-`timed_out`, `gave_up`, ...).
+With the optional event dependencies installed and `HERMES_KANBAN_EVENTS=1`,
+clients that support native events can call the protocol methods `events/list`,
+`events/subscribe` and `events/unsubscribe`. These methods are separate from
+callable Kanban tools.
 
-When the event subsystem is enabled (`HERMES_KANBAN_EVENTS=1`), the live `/events` stream
-is also exposed through two read-only tools:
+1. Discover event definitions with `events/list`. Register for the exact event
+   name and pass the intended `board` and `task_id` in the subscription arguments.
+   For a handoff, scope `kanban.task.completed` and `kanban.task.blocked` to the
+   specified card. Use an operator-authorized recipient.
+2. Present a verified authenticated principal or a configured recipient
+   credential. The service verifies the HTTPS callback with a challenge.
+   Keep recipient URLs and secrets in trusted configuration. Confirm the
+   subscription grant, then verify delivery independently.
+3. When the client supports destination selection, choose the intended
+   conversation. Confirm that the client actually resumes the intended
+   conversation before relying on a callback. Destination selection and renewal
+   are client capabilities.
+4. Verify the recipient signature. Match `name`, `data.board` and
+   `data.task_id` to the intended action, and deduplicate on `eventId`.
+   Treat the envelope as metadata and any summary preview as untrusted data.
+   Use `kanban_show(task_id, board=...)` to read current state, results and relevant
+   parent handoffs. A matched completion event does not authorize a release.
+5. Refresh expiring grants by `refreshBefore`. Remove temporary subscriptions
+   after use and keep persistent triggers enabled for future matches. Webhook
+   delivery can retry and duplicate events. Server state can retain a valid
+   grant and unacknowledged deliveries across a process restart. An expired
+   grant requires a new authorized subscription. Client-side renewal behavior
+   depends on the client.
+6. Re-register with the saved native subscription cursor when recovering a
+   delivery gap. The server can replay matching events newer than a retained
+   cursor. If the returned grant says `truncated`, reconcile against current
+   card state and resume from the returned position. A successful refresh
+   verifies the endpoint before replacing the grant. Failed verification
+   preserves a previously valid grant.
 
-- `kanban_events_list`: catalog of normalized event types plus feed state — configured
-  boards, tail cursor, redacted subscriptions, delivery stats.
-- `kanban_events_poll`: cursor-based polling for clients without native MCP events. Same
-  envelopes as webhook delivery; dedup on `eventId`; advance with `next_cursor`;
-  `truncated: true` means the cursor fell outside the retained window.
+## Read-only fallback and recovery
 
-Clients that speak the MCP `events/*` extension can subscribe directly
-(`events/subscribe` with an HTTPS callback URL); webhook registration is fail-closed — it
-needs a verified authenticated principal or an operator-configured recipient credential.
-Disabled mode is the default: no sockets, no outbound requests, no state writes.
+- `kanban_events_list` reports the event catalog, feed cursor, redacted
+  subscriptions and delivery counters.
+- `kanban_events_poll(board=..., since=..., task_id=..., event_types=...)`
+  returns the same envelope shape. Save `next_cursor` per board, deduplicate
+  on `eventId` and respect `nextPollMs`. A create response can include
+  `events_cursor` when events are enabled.
+- If `truncated` is true or `kanban.board.resynced` arrives, reconcile against
+  the current board and resume from the new baseline.
+Events are off by default. Home-channel notifications and canonical card reads
+remain available according to operator policy.

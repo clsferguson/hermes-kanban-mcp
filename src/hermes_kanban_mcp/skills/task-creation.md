@@ -14,6 +14,23 @@ Triage tasks are not dispatched: a specifier/orchestrator (or a human) fleshes t
 (`kanban_specify`, auxiliary LLM) and routes them (`kanban_move` to todo/ready, or
 `kanban_assign`).
 
+## Priority and parked work
+
+Use -10 to +10 as a dashboard-compatible convention. Reserve +10 for critical
+work, use +8 or +9 for high-priority work, 0 for ordinary work, and negative
+values for backlog. Compare against the existing queue before choosing priority.
+The API continues to accept legacy integer priorities. Priority neither releases
+dependencies nor preempts running work.
+
+For work that needs a deliberate timing decision, leave the card unassigned and
+record the decision owner, prerequisites and release criteria. Request
+`initial_status="blocked"` on compatible Hermes. This server refuses unsupported
+create fields before creating a card when it detects the missing capability.
+Read back the state with `kanban_show`. If a successful call returns an
+unassigned, unclaimed ready card, use `kanban_block(task_id, reason=...)` and
+verify that the card is blocked. If blocking fails, report the actual state
+and keep it unassigned. A low priority is insufficient to hold work.
+
 ## Edit later, narrowly
 
 `kanban_edit` changes content and settings (title, body, priority, model/reasoning
@@ -28,8 +45,7 @@ that can be retried — cron jobs, automation, and calls whose outcome is unknow
 
 ## Verify after creating
 
-`kanban_show(task_id)` and check `status`, `assignee` and parent gating
-(`unsatisfied_parents`) before assuming the task will run. A task with open parents waits
+`kanban_show(task_id)` and check `status`, `assignee` and parent links before assuming the task will run. A task with open parents waits
 in `todo`; the dispatcher promotes it when every parent is done/archived.
 
 ## Common error modes
@@ -37,5 +53,6 @@ in `todo`; the dispatcher promotes it when every parent is done/archived.
 - Empty title → tool error.
 - Assignee that is not a configured profile → the task stays `ready` with a
   `skipped_nonspawnable` event; check `kanban_assignees` / `kanban_list_profiles` first.
-- Fields newer Hermes versions accept may be silently dropped by older versions — verify
-  on the created task, not from the tool's schema alone.
+- The create fields `initial_status`, `completion_contract`, `max_retries` and
+  `branch_name` require compatible Hermes support. Read any tool error and verify
+  the stored state after a successful create.

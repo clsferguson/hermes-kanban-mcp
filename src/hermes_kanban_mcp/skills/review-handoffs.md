@@ -26,9 +26,18 @@ only for a genuine external escalation.
 
 Carry the structured handoff on the lifecycle transition itself:
 `kanban_complete(summary=..., metadata={...})` — a 1-3 sentence summary plus
-machine-readable metadata (changed files, tests run, decisions, findings). No secrets,
-tokens or raw PII: run rows are durable. Downstream workers read parent handoffs when
+machine-readable metadata (exact revision, tests and outcomes, limitations). Keep
+credentials, private infrastructure and personal data out of durable run rows. Downstream workers read parent handoffs when
 their card runs.
+
+## Test isolation and teardown
+
+Before initialization, verify that all test write targets resolve inside a
+disposable environment, including targets selected by inherited configuration.
+Label temporary fixtures or containers by task and ownership. Arrange teardown
+for success, failure and cancellation where possible. Verify cleanup before
+handoff and document any evidence retained and its expiry. Preserve active,
+shared and production resources.
 
 ## Complete honestly
 
