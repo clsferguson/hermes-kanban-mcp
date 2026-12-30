@@ -296,6 +296,107 @@ async def test_n1_commit_failure_reports_no_success(tmp_path):
     assert [i["event_id"] for i in store.pending(result["id"])] == ["hbkmcp:default:1"]
 
 
+@pytest.mark.anyio
+async def test_n1_unsubscribe_during_new_record_verification_marks_staged_revoked(tmp_path):
+    """F1 regression: an unsubscribe landing during a NEW (never-committed)
+    subscription's verification must mark the staged copy revoked so the
+    committed record stays revoked and no event delivers after the
+    acknowledged stop. The documented revoke ordering (design §12) applies
+    to new records as well as existing ones."""
+    path = str(tmp_path / "s.json")
+    store = SubscriberStore(path)
+    hub = _hub(store)
+
+    class AcceptingGatedSender:
+        """Blocks on release, then accepts verification."""
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+        async def verify_endpoint(self, subscriber):
+            self.entered.set()
+            await self.release.wait()
+            return True, "verified", 200
+
+    gated = AcceptingGatedSender()
+    gated_ext = _ext(hub, sender=gated)
+    ok_ext = _ext(hub, sender=FakeSender())
+
+    async def attempt():
+        return await _call(gated_ext, "events/subscribe", credential=OPS_CRED,
+                           **_doc(secret=DOC_SECRET_2))
+
+    task = asyncio.create_task(attempt())
+    await asyncio.wait_for(gated.entered.wait(), timeout=2)
+
+    # Owner unsubscribe during verification — must mark the staged copy revoked.
+    uns = await _call(ok_ext, "events/unsubscribe", credential=OPS_CRED, name=NAME,
+                      arguments={}, delivery={"mode": "webhook", "url": URL_A})
+    assert uns == {}  # acknowledged (idempotent)
+
+    gated.release.set()
+    await asyncio.wait_for(task, timeout=3)
+
+    # After commit: the record must be revoked.
+    sid = store.subscriber_id("credential:ops", "webhook", URL_A,
+                              SubscriptionScope(boards=("default",), event_types=(NAME,)))
+    rec = store.get(sid)
+    assert rec is not None
+    assert rec.revoked is True  # documented ordering holds for new records
+
+    # No event delivers after the acknowledged stop.
+    hub._on_batch("default", [_row(2)], 2)
+    assert len(store.pending(sid)) == 0  # revoked → no delivery
+
+
+@pytest.mark.anyio
+async def test_n1_foreign_principal_unsubscribe_during_new_record_verification(tmp_path):
+    """Q-A1/P1c regression: a foreign principal trying to unsubscribe a NEW
+    (never-committed) subscription during verification should get FORBIDDEN
+    (not a silent no-op {}), because the staged record belongs to another
+    principal. The foreign principal's own sid is not in _provisional."""
+    path = str(tmp_path / "s.json")
+    store = SubscriberStore(path)
+    hub = _hub(store)
+
+    class AcceptingGatedSender:
+        """Blocks on release, then accepts verification."""
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+        async def verify_endpoint(self, subscriber):
+            self.entered.set()
+            await self.release.wait()
+            return True, "verified", 200
+
+    gated = AcceptingGatedSender()
+    gated_ext = _ext(hub, sender=gated, credentials={"ops": OPS_CRED, "other": "tok999"})
+    ok_ext = _ext(hub, sender=FakeSender(), credentials={"ops": OPS_CRED, "other": "tok999"})
+
+    async def attempt():
+        return await _call(gated_ext, "events/subscribe", credential=OPS_CRED,
+                           **_doc(url=URL_B, secret=DOC_SECRET_2))
+
+    task = asyncio.create_task(attempt())
+    await asyncio.wait_for(gated.entered.wait(), timeout=2)
+
+    # Foreign principal ("other") tries to unsubscribe — should get FORBIDDEN
+    # because the staged record belongs to "ops", not "other".
+    with pytest.raises(MCPError) as exc_info:
+        await _call(ok_ext, "events/unsubscribe", credential="tok999", name=NAME,
+                    arguments={}, delivery={"mode": "webhook", "url": URL_B})
+    assert exc_info.value.error.code == -32024  # FORBIDDEN_ERROR
+
+    gated.release.set()
+    await asyncio.wait_for(task, timeout=3)
+
+    # After commit: the record should be ACTIVE (not revoked by the foreign principal).
+    sid = store.subscriber_id("credential:ops", "webhook", URL_B,
+                              SubscriptionScope(boards=("default",), event_types=(NAME,)))
+    rec = store.get(sid)
+    assert rec is not None
+    assert rec.revoked is False  # foreign principal's FORBIDDEN didn't revoke
+
+
 # --- N2: source reset detection ---------------------------------------------------
 
 @pytest.mark.anyio

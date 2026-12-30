@@ -452,11 +452,28 @@ class KanbanEventsExtension(Extension):
         # Correct principal first: A and B can both hold a record for the same
         # URL+scope; B must be able to stop B's own record even when A's was
         # created first (the old first-match-by-URL+scope lookup shadowed it).
-        record = store.get(store.subscriber_id(principal, "webhook", url, scope))
+        sid = store.subscriber_id(principal, "webhook", url, scope)
+        record = store.get(sid)
         if record is None:
+            # F1 fix: consult staged state — an unsubscribe during a NEW
+            # record's verification must mark the staged copy revoked so the
+            # committed record stays revoked (design §12 revoke ordering).
+            if store.revoke(sid):
+                return {}  # staged copy found and marked revoked
+            # Foreign-principal check: a live or staged record belonging to
+            # another principal for the same URL+scope → FORBIDDEN.
             if store.find(delivery="webhook", callback_url=url, scope=scope) is not None:
                 raise MCPError(FORBIDDEN_ERROR, "subscription belongs to another principal",
                                data={"reason": "unauthorized"})
+            # Q-A1/P1c: check _provisional for a staged record with a different
+            # principal (the foreign-principal FORBIDDEN window).
+            target_scope = scope.canonical()
+            for staged in store._provisional.values():
+                if (staged.delivery == "webhook" and staged.callback_url == url
+                        and staged.scope.canonical() == target_scope
+                        and staged.principal != principal):
+                    raise MCPError(FORBIDDEN_ERROR, "subscription belongs to another principal",
+                                   data={"reason": "unauthorized"})
             return {}  # idempotent: nothing of ours to stop
         store.revoke(record.id)
         return {}
