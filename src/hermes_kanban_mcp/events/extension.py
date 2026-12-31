@@ -591,15 +591,21 @@ class KanbanEventsExtension(Extension):
         board, row = resume
         page = self.hub.store.poll(board, since=row, scope=record.scope,
                                    limit=POLL_LOG_MAX)
-        capacity, known = self.hub.store.replay_inventory(record.id)
+        capacity, known, dropped = self.hub.store.replay_inventory(record.id)
         queued = 0
         remaining = 0
+        unrecoverable = 0
         # An ahead-of-tail cursor belongs to a dead generation. Begin its
         # bounded replay at the current generation rather than returning it.
         resume_cursor = row if row <= self.hub.store.board_cursor(board) else 0
         blocked = False
         for envelope in page["events"]:
             event_id = envelope["eventId"]
+            if event_id in dropped:
+                remaining += 1
+                unrecoverable += 1
+                blocked = True
+                continue
             if event_id not in known:
                 if queued >= capacity:
                     remaining += 1
@@ -621,6 +627,8 @@ class KanbanEventsExtension(Extension):
             "remaining": remaining,
             "complete": remaining == 0,
             "resumeCursor": f"{board}:{resume_cursor}",
+            **({"unrecoverable": unrecoverable,
+                "reconciliationRequired": True} if unrecoverable else {}),
         }
 
 

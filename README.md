@@ -427,8 +427,14 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
 - **Poll (universal fallback):** `kanban_events_poll` for tool-only clients (Claude
   connectors, Qwen Code, generic MCP clients), with the same envelopes. Persist the
   returned `next_cursor` and `generation`; reconcile card state on a gap. Create responses
-  on monitored boards include a pre-POST `events_cursor`, `events_generation` and
-  `events_board` so immediate completion can be replayed within the retained window.
+  targeting an explicitly selected or configured monitored board include a pre-POST
+  `events_cursor`, `events_generation` and `events_board` so immediate completion can
+  be replayed within the retained window. An implicit server-selected board is not
+  guessed. The dashboard retained-row maximum cannot prove recreation; if event state
+  reports `reset_probe_status: reconciliation_required`, verify affected cards directly
+  through Kanban and have an administrator confirm the board identity before rebasing.
+  Native replay with `reconciliationRequired: true` contains terminal undelivered rows;
+  reconcile those tasks directly rather than advancing past them.
 - Provider-specific bridges are roadmap items, not bundled production adapters. The
   in-process bridge protocol has a recording implementation for tests; use the generic
   webhook or polling interface for interoperability today.

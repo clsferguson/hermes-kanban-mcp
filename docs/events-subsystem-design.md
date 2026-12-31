@@ -230,17 +230,21 @@ the server never guesses it. Model-supplied "caller id" arguments are data, neve
 - **Disconnect/restart**: resume with persisted `since=<cursor>`; Hermes replays `id > since`
   in 200-row batches; consumers dedup by `eventId` (at-least-once).
 - **Board reset** (delete+recreate): ids restart; a stale cursor may exceed the new tail.
-  Detection: the board-scoped dashboard snapshot `GET /board` exposes the
-  board-wide `latest_event_id`. Compare this authoritative value before
-  reconnect and during bounded idle checks; a lower value triggers an atomic
-  generation reset and re-baseline, plus one `kanban.board.resynced` notice.
-  A known zero is valid. Missing/invalid snapshots and request failures are
-  unknown, never evidence of reset. The query uses a compact, empty tenant
-  filter with a unique probe key, keeping card payloads small and avoiding
-  joining an older in-flight snapshot. WebSocket replay silence and partial
-  pages are not authoritative. There is no upstream board identity marker, so
-  a reset that catches up beyond the old cursor between checks cannot be
-  identified by the cursor alone. Consumers reconcile current tasks on a gap.
+  The dashboard snapshot `GET /board` exposes `latest_event_id`, the maximum
+  retained row ID, not the allocation high-water. Ordinary retention can decrease
+  it, including to zero. A lower value flags `reset_probe_status: reconciliation_required`
+  without changing the generation or cursor; this status stays visible for the
+  lifetime of the tail. A valid non-regressing snapshot is `retained_only`, not
+  proof of unchanged identity. Missing/invalid snapshots and failures are unknown.
+  An injected authoritative allocation high-water may prove a reset, including
+  known zero; the present dashboard adapter never asserts that authority.
+  The compact, unique tenant probe is used before reconnect and on bounded idle
+  checks. A fast recreation that catches up may remain undetectable.
+  When reconciliation is required, consumers must inspect canonical task state
+  using board-scoped list/show before taking action. If an administrator independently
+  confirms recreation, coordinate a controlled offline rebaseline; no public tool
+  performs this automatically. Do not delete event state merely because retention
+  lowered the returned maximum.
 - **Create-vs-subscribe race**: `kanban_create`/`kanban_create_task` responses include the
   board's persisted tail cursor **before** the create POST (along with `events_generation`
   and `events_board`), not a snapshot after the response. For a configured event board,
@@ -248,7 +252,7 @@ the server never guesses it. Model-supplied "caller id" arguments are data, neve
   immediate creation/completion, subject to retention and generation limits. Poll clients
   also pass the generation; reconcile canonical task state on a gap. Specify the board
   explicitly (or configure the Hermes default to match the event board). These fields
-  may be omitted for an unmonitored board; they are not an atomic upstream transaction
+  are omitted for an unmonitored board or an unproved implicit board; they are not an atomic upstream transaction
   or a guarantee of historic events for an idempotently reused task. Never rely on
   omitted-`since` (tail) semantics for a just-created card.
 - **Poll `maxAgeMs`-style window**: poll results may carry `truncated: true` when the cursor
@@ -612,12 +616,11 @@ each RED on the baseline). No provider integration, no live-system change.
   unverified delivery). The verified grant and its bounded replay commit in
   ONE atomic batch, so a commit failure propagates before the RPC reports
   success and nothing lands half-way.
-- **N2 source reset detection.** The production probe reads the board-wide
-  authoritative cursor from `GET /board`, never a partial stream. It observes
-  idle established sockets as well as reconnects. Missing or invalid
-  values stay unknown (visible as `reset_probe_status` in event state).
-  The accepted observation is passed directly into the atomic reset, including
-  a known zero. Older gateways without this field remain conservative.
+- **N2 source reset evidence.** The production probe reads the retained-row
+  maximum from `GET /board`, not an allocation high-water. A decrease flags
+  reconciliation without mutating the cursor or generation. Missing or invalid
+  values stay unknown. Only an authoritative injected allocation provider can
+  trigger automatic rebaseline. See §5.4 for reconciliation.
 - **N3 client generation recovery.** Save and pass the returned `generation`
   with `next_cursor`. A generation mismatch or dead-generation cursor above
   the current tail reports a gap and resumes the retained current-generation
@@ -634,10 +637,14 @@ each RED on the baseline). No provider integration, no live-system change.
   An over-capacity replay is never claimed complete; `resumeCursor` is a
   usable bounded continuation (re-subscribe from it after draining). The
   finite live outbox bound (`OUTBOX_MAX` drop-and-audit backstop) is
-  preserved.
+  preserved. A retained terminal drop counts toward `remaining`, adds
+  `unrecoverable` and `reconciliationRequired: true`, and prevents the continuation
+  cursor advancing past the gap; inspect canonical task state rather than treating
+  retry exhaustion as successful delivery. `complete` means represented by active
+  or acknowledged delivery state, not that all queued events have been acknowledged.
 
 Known limitations (unchanged scope): single-server-process store (no
 multi-writer coordination, no crash-fsync proof across machine loss);
 overlapping same-identity refreshes receive an explicit retryable conflict;
-board reset detection requires the authoritative snapshot to show a lower
-cursor (no upstream identity marker); at-least-once delivery within retention, not exactly-once.
+the current upstream adapter cannot prove board recreation from a retained-row
+maximum (no upstream identity marker); at-least-once delivery within retention, not exactly-once.

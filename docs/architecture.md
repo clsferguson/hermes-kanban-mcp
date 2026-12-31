@@ -27,7 +27,8 @@ disabled-by-default subsystem.
 - Dashboard requests and task projection remain separate. All status transitions retain
   their individual tool and documented semantics.
 - Event identity survives retry. A board generation separates reused row IDs; source
-  reset detection is limited by the upstream authoritative cursor.
+  reset detection requires an authoritative allocation cursor or board identity;
+  the current upstream retained-row maximum is only a reconciliation hint.
 - Durable event delivery is at least once. Reconcile canonical task state after a
   truncated replay or reset. Neither events nor a successful review grant authority
   to perform a separate action.

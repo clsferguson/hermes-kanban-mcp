@@ -639,16 +639,17 @@ class SubscriberStore:
         self.save()
         return True
 
-    def replay_inventory(self, sid: str) -> tuple[int, set[str]]:
-        """Remaining physical slots and event ids already represented in delivery state.
+    def replay_inventory(self, sid: str) -> tuple[int, set[str], set[str]]:
+        """Physical slots, active/acknowledged ids, and terminal undelivered ids.
 
-        Dropped entries remain represented until normal queue eviction; replay
-        must not evict an active item just because a dropped slot is present.
+        A dropped entry occupies a slot until normal eviction, but it does not
+        represent delivery. Never evict an active item to make space for replay.
         """
         queue = self._outbox.get(sid, [])
-        known = {item["event_id"] for item in queue}
+        known = {item["event_id"] for item in queue if not item["dropped"]}
         known.update(self._delivered.get(sid, ()))
-        return max(0, OUTBOX_MAX - len(queue)), known
+        dropped = {item["event_id"] for item in queue if item["dropped"]} - known
+        return max(0, OUTBOX_MAX - len(queue)), known, dropped
 
     def outbox_pending_count(self, sid: str) -> int:
         """Undelivered queue size (including retry-scheduled items): the

@@ -84,4 +84,4 @@ def register_event_tools(tool: Callable, client: HermesClient, events: Optional[
             scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
                                                  "categories": categories})
             result = events.store.poll(resolved, since, scope, limit, generation)
-            return {"ok": True, "board": resolved, **result}
+            return {"ok": True, "board": resolved, "reset_probe_status": events.reset_probe_status(resolved), **result}
