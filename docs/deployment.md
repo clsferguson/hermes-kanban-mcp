@@ -10,7 +10,7 @@ Use the [configuration reference](../README.md#configuration) and
 | --- | --- | --- |
 | Stable | `ghcr.io/clsferguson/hermes-kanban-mcp:latest` | Stable main builds |
 | Development | `ghcr.io/clsferguson/hermes-kanban-mcp:dev` | Tested development prereleases |
-| Pinned | Version tag or image digest from a release | Reproducible deployment and rollback |
+| Pinned | Commit-SHA image tag or image digest from a release | Reproducible deployment and rollback |
 
 Development is not production promotion. See [release channels](release-channels.md).
 Use the development channel in a separate test deployment before changing stable.

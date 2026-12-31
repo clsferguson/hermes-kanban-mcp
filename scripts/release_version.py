@@ -3,9 +3,9 @@
 
 The repository publishes two channels (docs/release-channels.md):
 
-* **stable** — ``main`` pushes and strict-semver ``v*`` tags (ci.yml, release.yml).
-  Package metadata stays ``0.3.0`` until a separately approved CalVer stable
-  promotion; this tool never rewrites it.
+* **stable** — reviewed ``main`` pushes (ci.yml) and separately published stable
+  CalVer tags/releases. Stable metadata uses the normalized CalVer release core.
+  This dev-only tool never rewrites it on main.
 * **dev** — the long-lived ``dev`` branch. Each qualifying integration is
   stamped with a CalVer development prerelease ``vYYYY.MM.NN-dev.N`` (padded
   human-facing tag) whose normalized PEP 440 form (e.g. ``2026.12.0.dev1``) is

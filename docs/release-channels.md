@@ -1,20 +1,24 @@
 # Release channels: stable and dev
 
-This repository publishes through two independent channels. The **stable** channel is the
-original, unchanged path; the **dev** channel is a continuously integrated development prerelease lane
+This repository publishes through two independent channels. The **stable** channel publishes verified main commits; the **dev** channel is a continuously integrated development prerelease lane
 for eligible completed work. Nothing in the dev channel touches stable
 publication semantics or production.
 
-## Stable channel (unchanged)
+## Stable channel
 
 - **Source of truth:** `main`.
 - **Workflow:** `.github/workflows/ci.yml` (push to `main`) is the existing stable path.
   No alternate stable tag-triggered publishing workflow is enabled on dev.
-- **Package metadata:** `pyproject.toml` / `src/hermes_kanban_mcp/__init__.py` stay
-  truthfully at the existing `0.x` version (`0.3.0`) until a separately approved CalVer
-  stable promotion. The dev channel never relabels them on `main`.
-- **Images:** `ghcr.io/<owner>/<repo>:latest` tracks `main`; `:<commit-sha>` and
-  `sha-<commit>` are immutable release points. `:latest` moves only from `main`.
+- **Package metadata:** the stable candidate uses the normalized CalVer package version
+  in `pyproject.toml`, `src/hermes_kanban_mcp/__init__.py` and `uv.lock` (e.g.
+  `2026.12.0` for `v2026.12.00`). No `.devN` suffix on stable. The dev workflow
+  never relabels `main`.
+- **Release record:** after review of the exact stable candidate and successful main CI,
+  create the corresponding immutable Git tag and non-prerelease GitHub release. Confirm
+  the tag targets the reviewed commit and record the published image digest and commit-SHA
+  image tag in release notes. The main workflow does not create version tags or GitHub
+  releases automatically.
+- **Images:** `ghcr.io/<owner>/<repo>:latest` tracks `main`; `:<commit-sha>` is the stable immutable image tag. `:latest` moves only from `main`.
 - **Production:** Watchtower consumes `:latest` (stable) only — it must never consume
   `:dev`. No production deploy happens from this document's changes.
 - **Gates:** stable publication keeps its full independent review and separate publication approval gates. A Done card alone never
