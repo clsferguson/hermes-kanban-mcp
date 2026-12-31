@@ -405,6 +405,20 @@ def build_server(
             return None
         return {f: f in props for f in CREATE_GAP_FIELDS}
 
+    def _create_event_checkpoint(board: Optional[str]) -> dict[str, Any]:
+        """Capture the local replay position before creating, never after the POST."""
+        if events is None:
+            return {}
+        configured = tuple(events.boards)
+        resolved = board or client.default_board
+        if resolved is None and len(configured) == 1:
+            resolved = configured[0]
+        if resolved not in configured:
+            return {}
+        return {"events_cursor": events.store.board_cursor(resolved),
+                "events_generation": events.store.board_generation(resolved),
+                "events_board": resolved}
+
     def tool(*routes: tuple[str, str], read_only: bool = False, destructive: bool = False,
              idempotent: bool = False, llm: bool = False) -> Callable:
         def deco(fn: Callable) -> Callable:
@@ -560,16 +574,13 @@ def build_server(
             payload["tenant"] = tenant
         if idempotency_key:
             payload["idempotency_key"] = idempotency_key
+        checkpoint = _create_event_checkpoint(board)
         data = await api("POST", "/tasks", board=board, json=payload)
         task = data.get("task") or {}
-        out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"), "task": task}
+        out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"),
+                               "task": task, **checkpoint}
         if data.get("warning"):
             out["warning"] = data["warning"]
-        if events is not None:
-            # Race-safe subscribe (design §5.4): the board tail cursor at creation
-            # time, so a later events/subscribe or poll with since=<this> replays
-            # `created` and everything after it.
-            out["events_cursor"] = events.store.board_cursor(board or client.default_board or "")
         return out
 
     @tool(("POST", "/tasks/{task_id}/comments"))
@@ -678,16 +689,13 @@ def build_server(
             "project_id": project_id, "idempotency_key": idempotency_key,
             "completion_contract": completion_contract, "initial_status": initial_status,
             "max_retries": max_retries, "branch_name": branch_name})
+        checkpoint = _create_event_checkpoint(board)
         data = await api("POST", "/tasks", board=board, json=payload)
         task = data.get("task") or {}
-        out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"), "task": task}
+        out: dict[str, Any] = {"task_id": task.get("id"), "status": task.get("status"),
+                               "task": task, **checkpoint}
         if data.get("warning"):
             out["warning"] = data["warning"]
-        if events is not None:
-            # Race-safe subscribe (design §5.4): the board tail cursor at creation
-            # time, so a later events/subscribe or poll with since=<this> replays
-            # `created` and everything after it.
-            out["events_cursor"] = events.store.board_cursor(board or client.default_board or "")
         return out
 
     @tool(("PATCH", "/tasks/{task_id}"), idempotent=True)

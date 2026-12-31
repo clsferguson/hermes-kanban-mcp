@@ -239,11 +239,15 @@ the server never guesses it. Model-supplied "caller id" arguments are data, neve
   a reset that catches up beyond the old cursor between checks cannot be
   identified by the cursor alone. Consumers reconcile current tasks on a gap.
 - **Create-vs-subscribe race**: `kanban_create`/`kanban_create_task` responses include the
-  board tail cursor at creation time (sourced MCP-side from the live EventTail's last
-  persisted cursor — no Hermes route change, so no conflict with the CreateTaskBody fork
-  branch `feat/createtask-body-fields`); a subsequent `events/subscribe` (or poll) with
-  `since=<that cursor>` replays `created` and everything after. Never rely on omitted-`since`
-  (tail) semantics for a just-created card.
+  board's persisted tail cursor **before** the create POST (along with `events_generation`
+  and `events_board`), not a snapshot after the response. For a configured event board,
+  a subsequent task-scoped subscription or poll with `since=events_cursor` can replay
+  immediate creation/completion, subject to retention and generation limits. Poll clients
+  also pass the generation; reconcile canonical task state on a gap. Specify the board
+  explicitly (or configure the Hermes default to match the event board). These fields
+  may be omitted for an unmonitored board; they are not an atomic upstream transaction
+  or a guarantee of historic events for an idempotently reused task. Never rely on
+  omitted-`since` (tail) semantics for a just-created card.
 - **Poll `maxAgeMs`-style window**: poll results may carry `truncated: true` when the cursor
   fell outside retention/available history, mirroring SEP-3415 semantics.
 

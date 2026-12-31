@@ -104,3 +104,40 @@ async def test_create_response_carries_events_cursor(hermes, hub):
         async with Client(plain) as client2:
             is_err, created2 = await call(client2, "kanban_create", {"title": "plain"})
             assert not is_err and "events_cursor" not in created2
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_name", ["kanban_create", "kanban_create_task"])
+async def test_create_checkpoint_precedes_immediate_completion(hermes, hub, tool_name):
+    import httpx
+    from mcp import Client
+
+    hub.feed_rows("default", [{"id": 5, "task_id": "previous", "kind": "created",
+                               "created_at": 1, "payload": None, "run_id": None}])
+
+    def handle(request):
+        response = hermes._handle(request)
+        if request.method == "POST" and request.url.path.endswith("/tasks"):
+            tid = response.json()["task"]["id"]
+            hub.feed_rows("default", [
+                {"id": 6, "task_id": tid, "kind": "created", "created_at": 2,
+                 "payload": None, "run_id": None},
+                {"id": 7, "task_id": tid, "kind": "completed", "created_at": 3,
+                 "payload": None, "run_id": None},
+            ])
+        return response
+
+    http = HermesClient("http://hermes.test", token="secret",
+                        transport=httpx.MockTransport(handle))
+    async with Client(build_server(http, events=hub)) as client:
+        err, created = await call(client, tool_name, {"title": "fast"})
+        assert not err, created
+        assert created["events_cursor"] == 5
+        assert created["events_generation"] == 1
+        assert created["events_board"] == "default"
+        err, polled = await call(client, "kanban_events_poll", {
+            "board": created["events_board"], "since": created["events_cursor"],
+            "generation": created["events_generation"], "task_id": created["task_id"],
+        })
+        assert not err, polled
+        assert [e["name"] for e in polled["events"]] == [
+            "kanban.task.created", "kanban.task.completed"]
