@@ -9,6 +9,7 @@ dev-tag exclusion, and run actionlint when installed.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -82,7 +83,7 @@ def test_gate_ordering():
     assert re.search(r"^    needs: classify$", _job_block(DEV, "pytest"), re.M)
     assert re.search(r"^    needs: \[classify, pytest\]$", _job_block(DEV, "build-smoke"), re.M)
     assert re.search(r"^    needs: \[classify, build-smoke\]$", _job_block(DEV, "promote"), re.M)
-    # Promotion is idempotent: skipped when the tag already exists at this SHA.
+    # Only stale runs skip; exact release retries verify and repair matching state.
     assert "needs.classify.outputs.skip != 'true'" in _job_block(DEV, "promote")
 
 
@@ -168,3 +169,60 @@ def test_actionlint_passes():
         result = subprocess.run([actionlint, str(path)], cwd=REPO,
                                 capture_output=True, text=True)
         assert result.returncode == 0, f"{path}: {result.stdout + result.stderr}"
+
+def test_exact_stamped_candidate_is_recreated_in_every_gate():
+    for job in ("pytest", "build-smoke", "promote"):
+        block = _job_block(DEV, job)
+        assert "scripts/release_version.py prepare" in block
+        assert 'test "${ACTUAL}" = "${CANDIDATE}"' in block
+    classify = _job_block(DEV, "classify")
+    assert "git ls-remote --refs origin" in classify
+    assert "scripts/release_version.py auto-plan" in classify
+    assert "cancel-in-progress: false" in DEV
+    assert "uv lock --check" in _job_block(DEV, "pytest")
+
+
+def test_candidate_image_is_reused_and_smoked_by_digest():
+    block = _job_block(DEV, "build-smoke")
+    assert "steps.existing.outputs.digest == 'missing'" in block
+    assert "OCI_VCS_REF=${{ needs.classify.outputs.candidate-sha }}" in block
+    assert block.count("org.opencontainers.image.revision") == 2
+    assert block.count('version("hermes-kanban-mcp")') == 2
+    assert block.count("@${{ steps.candidate.outputs.digest }}") >= 4
+
+
+def test_promotion_refuses_collision_and_verifies_exact_state():
+    block = _job_block(DEV, "promote")
+    assert "git push --atomic" in block
+    assert "git push --force" not in block
+    assert "Version image collision" in block
+    assert "Tag collision" in block
+    assert '--verify-tag --prerelease --latest=false' in block
+    assert "gh api" in block and "--paginate" in block
+    assert block.index("Pin immutable image version") < block.index("Create or verify the GitHub prerelease")
+    assert block.index("Create or verify the GitHub prerelease") < block.index("Advance the mutable dev image")
+
+
+@pytest.mark.parametrize("status,message,expected", [
+    (0, "sha256:" + "a" * 64, "sha256:" + "a" * 64),
+    (1, "manifest unknown", "missing"),
+    (1, "ghcr.io/example/project:dev: not found", "missing"),
+    (1, "unauthorized: authentication required", None),
+    (1, "network unavailable", None),
+    (0, "unexpected output", None),
+])
+def test_registry_digest_distinguishes_missing_from_errors(tmp_path, status, message, expected):
+    fake = tmp_path / "docker"
+    fake.write_text("#!/bin/sh\nprintf '%s\\n' \"$FAKE_MESSAGE\" >&2\nexit \"$FAKE_STATUS\"\n")
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+               FAKE_MESSAGE=message, FAKE_STATUS=str(status))
+    result = subprocess.run(["bash", str(REPO / "scripts/ci_registry_digest.sh"),
+                             "ghcr.io/example/project:dev"], env=env,
+                            capture_output=True, text=True)
+    if expected is None:
+        assert result.returncode != 0
+        assert result.stdout == ""
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected

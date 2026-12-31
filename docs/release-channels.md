@@ -31,17 +31,17 @@ publication semantics or production.
   target version begins at `2026.12.00` if unused. A dev prerelease is tagged
   `vYYYY.MM.NN-dev.N` and its normalized PEP 440 Python version is `YYYY.MM.N.devN`
   (for example `v2026.12.00-dev.1` → `2026.12.0.dev1`), which is the version stamped into
-  `pyproject.toml`, `__init__.py` and the built wheel on the dev branch.
+  `pyproject.toml`, `__init__.py`, `uv.lock` and the built wheel on the dev branch.
 - **Workflow:** `.github/workflows/dev-release.yml` — push to `dev` (plus an optional
   manual dispatch that must name `dev` exactly). Owned-fork + exact-ref guarded, minimal
   per-job permissions, all actions SHA-pinned, `GITHUB_TOKEN` the only credential.
-- **Gate order:** `classify` (derive + validate the CalVer dev tag from the committed
-  version, collision/idempotency check) → `pytest` (suite, wheel build, wheel-version
+- **Gate order:** `classify` (choose a dev version from authoritative remote tags,
+  prepare a deterministic metadata-only commit; skip stale triggers) → `pytest` (suite, wheel build, wheel-version
   metadata check, suite re-run against the installed wheel) → `build-smoke` (dual-arch
   candidate under the immutable `sha-<commit>` tag; surface-manifest smoke on both
   architectures; events contract; synthetic-data CRUD + bearer auth-gate smoke) →
-  `promote` (copy the exact tested digest to `:dev` and the version tag; create the
-  idempotent git tag and the GitHub **prerelease** with digest + version metadata).
+  `promote` (atomically advance the dev ref and pin the tested git tag; pin the tested image
+  version, verify the GitHub **prerelease**, then update `:dev`).
 - **Never:** the dev channel never updates `:latest`, never publishes a stable tag, never
   moves production, and no dev tag is reclassified or promoted as stable.
 
@@ -49,13 +49,16 @@ publication semantics or production.
 
 `scripts/release_version.py resolve --month YYYY.MM` computes the next unused dev tag
 deterministically: it walks `NN` slots from `00` upward, skips any slot occupied by a
-stable `vYYYY.MM.NN` tag, and within the first free slot walks `dev.N` from `1` upward,
-returning the first unused `vYYYY.MM.NN-dev.N`. Tags are **never reused**:
+stable `vYYYY.MM.NN` tag, and within the first free slot increments above the highest
+existing `dev.N`, never filling gaps. Tags are **never reused**:
 
-- If the committed version's tag already exists at the **same** commit SHA, the publish
-  step is idempotent and skipped (a re-run publishes nothing new).
-- If it exists at a **different** SHA, `classify` fails with an instruction to advance the
-  dev version (`resolve`, then `stamp`) before merging — no silent tag reuse.
+- A new dev push selects the next version automatically. Each job recreates the same
+  metadata-only commit from the trigger SHA; the test and build gates use that commit.
+- An exact existing tag on the current SHA is reused on retry. The existing candidate
+  image is verified and tested by digest, missing matching publication pieces are
+  completed, and conflicting image tags or release metadata are rejected.
+- Ref lookup failures do not mean a release is absent. A stale dev trigger is skipped;
+  promotion checks the current dev ref again before moving tags.
 - **Month rollover:** when the calendar month changes, the next release starts a fresh
   `YYYY.MM` series and `NN` begins again at `00` (the existing month's tags are untouched).
 - The **immutable SHA** is carried twice: the `sha-<commit>` candidate image tag and the
@@ -69,12 +72,14 @@ returning the first unused `vYYYY.MM.NN-dev.N`. Tags are **never reused**:
 2. Serialize integration of eligible, reviewed, clean candidates against current dev.
    If dev moved, verify the combined tree with scoped tests and smoke checks.
    Never force-push or merge unrelated or materially unsafe branches.
-3. Stamp the CalVer dev version: `python3 scripts/release_version.py resolve` for the next
-   unused tag, then `stamp --version <normalized>` (updates `pyproject.toml`,
-   `__init__.py` and refreshes `uv.lock`). Commit on the feature branch before merging.
-4. Push `dev` to the owned origin; the dev-release workflow publishes the prerelease
-   after all gates pass. Verify the remote SHA, the `:dev`/version tags and the
-   prerelease digest.
+3. Push the eligible source commit to the owned `dev` branch. No manual version
+   bump is needed. The workflow prepares a deterministic stamp, runs its gates,
+   then uses an atomic non-force push to advance dev and create the git version tag.
+4. Verify the remote stamped SHA, `:dev`/version image digests and the prerelease.
+   A failed publication can be retried from the current dev branch without consuming
+   another version after the git tag has been created. Do not delete or overwrite
+   existing candidate/version tags. A stale trigger may leave an unpromoted
+   candidate image; it never advances the mutable channel.
 
 ### Rollback notes
 

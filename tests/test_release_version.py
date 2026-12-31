@@ -303,3 +303,47 @@ def test_read_tag_refs_rejects_bad_and_duplicate_rows(tmp_path):
     path.write_text(f"{sha}\trefs/tags/a\n{sha}\trefs/tags/a\n")
     with pytest.raises(ValueError):
         mod.read_tag_refs(path)
+
+
+def test_prepare_candidate_deterministic_metadata_only(tmp_path):
+    import subprocess
+    import shutil
+
+    def git(root, *args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    mod = _load_script()
+    first = tmp_path / "first"
+    first.mkdir()
+    for name in ("pyproject.toml", "src/hermes_kanban_mcp/__init__.py", "uv.lock"):
+        target = first / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / name, target)
+    git(first, "init", "-q")
+    git(first, "add", ".")
+    git(first, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "base")
+    base = git(first, "rev-parse", "HEAD")
+    second = tmp_path / "second"
+    git(tmp_path, "clone", "--quiet", str(first), str(second))
+    version = "2030.1.0.dev9"
+    sha = mod.prepare_candidate(version, "2030-01-01", first)
+    assert sha == mod.prepare_candidate(version, "2030-01-01", second)
+    assert mod.prepare_candidate(version, "2030-01-02", first) == sha
+    assert git(first, "rev-parse", "HEAD^") == base
+    assert set(git(first, "diff", "--name-only", base, sha).splitlines()) == {
+        "pyproject.toml", "src/hermes_kanban_mcp/__init__.py", "uv.lock"
+    }
+    assert git(first, "status", "--porcelain") == ""
+    assert mod.plan(first / "pyproject.toml", first / "src/hermes_kanban_mcp/__init__.py",
+                    [], sha)["normalized"] == version
+
+
+def test_lock_stamp_refuses_drift(tmp_path):
+    mod = _load_script()
+    lock = tmp_path / "uv.lock"
+    lock.write_text('[[package]]\nname = "hermes-kanban-mcp"\nversion = "1.0.0"\n'
+                    'source = { editable = "." }\n')
+    with pytest.raises(ValueError, match="drifted"):
+        mod._stamp_lockfile(lock, "2.0.0", "3.0.0")
+    assert 'version = "1.0.0"' in lock.read_text()

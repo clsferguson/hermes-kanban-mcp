@@ -43,6 +43,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 #: CalVer development prerelease tag: vYYYY.MM.NN-dev.N (padded NN, dev sequence).
@@ -238,6 +239,81 @@ def automatic_tag(pyproject: Path, init: Path, refs: dict[str, str],
     return resolve(day.strftime("%Y.%m"), list(refs))
 
 
+def _stamp_lockfile(path: Path, current: str, target: str) -> None:
+    """Update only the version of the editable project in the frozen lockfile."""
+    text = path.read_text()
+    packages = tomllib.loads(text)["package"]
+    matches = [p for p in packages if p["name"] == "hermes-kanban-mcp"]
+    if len(matches) != 1 or matches[0].get("source") != {"editable": "."}:
+        raise ValueError("expected one editable project in uv.lock")
+    if matches[0]["version"] != current:
+        raise ValueError("uv.lock project version drifted")
+    if current == target:
+        return
+    blocks = re.split(r"(?m)(?=^\[\[package\]\]$)", text)
+    count = 0
+    for index, block in enumerate(blocks):
+        if re.search(r'(?m)^name = "hermes-kanban-mcp"$', block):
+            old = f'version = "{current}"'
+            new = f'version = "{target}"'
+            if block.count(old) != 1:
+                raise ValueError("ambiguous lockfile version")
+            blocks[index] = block.replace(old, new, 1)
+            count += 1
+    if count != 1:
+        raise ValueError("ambiguous editable project lockfile block")
+    updated = "".join(blocks)
+    expected = [dict(p, version=target) if p is matches[0] else p for p in packages]
+    if tomllib.loads(updated)["package"] != expected:
+        raise ValueError("lockfile stamp changed unexpected package metadata")
+    path.write_text(updated)
+
+
+def prepare_candidate(version: str, date: str, root: Path) -> str:
+    """Create a deterministic metadata-only commit in a clean CI checkout."""
+    if _dt.date.fromisoformat(date).isoformat() != date:
+        raise ValueError("date must be YYYY-MM-DD")
+
+    def git(*args: str, env: dict[str, str] | None = None) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=root, env=env, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    base = git("rev-parse", "HEAD")
+    if git("status", "--porcelain"):
+        raise ValueError("release candidate checkout is not clean")
+    pyproject = root / "pyproject.toml"
+    init = root / "src/hermes_kanban_mcp/__init__.py"
+    lockfile = root / "uv.lock"
+    current = plan(pyproject, init, [], base)["normalized"]
+    normalized = normalize(version)
+    _stamp_lockfile(lockfile, current, normalized)
+    if current == normalized:
+        return base
+    stamp(normalized, pyproject, init, lock=False)
+    if plan(pyproject, init, [], base)["normalized"] != normalized:
+        raise ValueError("candidate version does not match metadata")
+    allowed = {"pyproject.toml", "src/hermes_kanban_mcp/__init__.py", "uv.lock"}
+    changed = set(git("diff", "--name-only").splitlines())
+    if changed != allowed:
+        raise ValueError(f"unexpected candidate changes: {changed}")
+    git("add", "--", *sorted(allowed))
+    timestamp = git("show", "-s", "--format=%ct", base)
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME="github-actions[bot]",
+        GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com",
+        GIT_COMMITTER_NAME="github-actions[bot]",
+        GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com",
+        GIT_AUTHOR_DATE=f"@{timestamp} +0000",
+        GIT_COMMITTER_DATE=f"@{timestamp} +0000",
+    )
+    git("-c", "commit.gpgsign=false", "commit", "-m",
+        f"chore(dev): stamp {normalized}", env=env)
+    return git("rev-parse", "HEAD")
+
+
 def _read_version(path: Path, prefix: str, suffix: str) -> str:
     """Read the single ``prefix<value>suffix`` line from a file."""
     text = path.read_text()
@@ -295,10 +371,18 @@ def main(argv: list[str] | None = None) -> int:
     p_auto.add_argument("--refs-file", required=True)
     p_auto.add_argument("--date", required=True)
 
+
+    p_prepare = sub.add_parser("prepare", help="stamp a deterministic candidate commit")
+    p_prepare.add_argument("--version", required=True)
+    p_prepare.add_argument("--date", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.mode is None or args.mode == "classify":
             return _main_classify()
+        if args.mode == "prepare":
+            print(prepare_candidate(args.version, args.date, Path.cwd()))
+            return 0
         if args.mode == "auto-plan":
             print(automatic_tag(
                 Path("pyproject.toml"), Path("src/hermes_kanban_mcp/__init__.py"),
