@@ -12,8 +12,8 @@ The repository publishes two channels (docs/release-channels.md):
   the Python package version carried by the wheel and the image metadata.
 
 Sequencing is deterministic and collision-safe: ``resolve`` walks month slots
-from ``NN=00`` upward and, within a slot, ``dev.N`` from ``1`` upward, skipping
-any tag that already exists. Month rollover starts a fresh ``YYYY.MM`` series
+from ``NN=00`` upward and, within a slot, ``dev.N`` above the highest existing sequence,
+never filling gaps in the published sequence. Month rollover starts a fresh ``YYYY.MM`` series
 (``NN`` again begins at ``00``). Tags are never reused: a tag that exists at a
 different commit means the stamp must be advanced before publishing.
 
@@ -96,25 +96,30 @@ def resolve(month: str | None = None, tags: list[str] | None = None) -> str:
     """Next unused dev tag for ``month`` (default: current UTC month).
 
     Deterministic collision-safe sequencing: walk ``NN`` slots from ``00``
-    upward; within the first slot that has no stable tag, walk ``dev.N`` from
-    ``1`` upward; return the first ``(NN, N)`` pair whose tag is unused. A slot
+    upward; within the first slot that has no stable tag, advance above the highest
+    existing ``dev.N`` sequence; never fill gaps in the published sequence. A slot
     already carrying dev prereleases keeps advancing ``dev.N`` (the upcoming
     stable release shares the slot); once the stable tag exists, the next slot
     starts. Raises ``ValueError`` if every probed slot is taken (defensive).
     """
     month = month or _dt.datetime.now(_dt.timezone.utc).strftime("%Y.%m")
-    if not re.fullmatch(r"\d{4}\.\d{2}", month):
+    if not re.fullmatch(r"\d{4}\.(0[1-9]|1[0-2])", month):
         raise ValueError(f"month must be YYYY.MM: {month!r}")
     existing = {t.strip() for t in (tags or []) if t.strip()}
     for nn in range(100):  # NN slots 00..99 within the month
         slot = f"v{month}.{nn:02d}"
         if slot in existing:
             continue  # stable release occupies the slot; advance to the next NN
-        for n in range(1, 1000):
-            tag = f"{slot}-dev.{n}"
-            if tag not in existing:
-                return tag
-        raise ValueError(f"slot {slot} exhausted dev sequence")
+        prefix = f"{slot}-dev."
+        sequences = [
+            int(tag.removeprefix(prefix))
+            for tag in existing
+            if tag.startswith(prefix) and tag.removeprefix(prefix).isdigit()
+        ]
+        n = max(sequences, default=0) + 1
+        if n >= 1000:
+            raise ValueError(f"slot {slot} exhausted dev sequence")
+        return f"{prefix}{n}"
     raise ValueError(f"month {month} exhausted all NN slots")
 
 
@@ -201,6 +206,38 @@ def plan(pyproject: Path, init: Path, tags: list[str], sha: str) -> dict[str, st
     }
 
 
+
+def read_tag_refs(path: Path) -> dict[str, str]:
+    """Parse a complete, successful remote tag-ref listing."""
+    refs: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            raise ValueError("malformed remote tag reference")
+        sha, ref = fields
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or not ref.startswith("refs/tags/"):
+            raise ValueError("unexpected remote tag reference")
+        name = ref.removeprefix("refs/tags/")
+        if not name or name in refs:
+            raise ValueError(f"duplicate or empty remote tag {name!r}")
+        refs[name] = sha
+    return refs
+
+
+def automatic_tag(pyproject: Path, init: Path, refs: dict[str, str],
+                  sha: str, date: str) -> str:
+    """Choose a monotonically advancing tag, or reuse the exact released SHA."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("automatic release planning requires a full commit SHA")
+    day = _dt.date.fromisoformat(date)
+    if day.isoformat() != date:
+        raise ValueError("date must be YYYY-MM-DD")
+    current = plan(pyproject, init, list(refs), sha)["tag"]
+    if refs.get(current) == sha:
+        return current
+    return resolve(day.strftime("%Y.%m"), list(refs))
+
+
 def _read_version(path: Path, prefix: str, suffix: str) -> str:
     """Read the single ``prefix<value>suffix`` line from a file."""
     text = path.read_text()
@@ -254,10 +291,21 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--tags-file", default=None,
                         help="file with existing tags, one per line (default: stdin)")
 
+    p_auto = sub.add_parser("auto-plan", help="choose a dev tag from remote tag targets")
+    p_auto.add_argument("--refs-file", required=True)
+    p_auto.add_argument("--date", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.mode is None or args.mode == "classify":
             return _main_classify()
+        if args.mode == "auto-plan":
+            print(automatic_tag(
+                Path("pyproject.toml"), Path("src/hermes_kanban_mcp/__init__.py"),
+                read_tag_refs(Path(args.refs_file)), os.environ.get("COMMIT_SHA", ""),
+                args.date,
+            ))
+            return 0
         if args.mode == "resolve":
             tags = (Path(args.tags).read_text().splitlines() if args.tags
                     else sys.stdin.read().splitlines())
@@ -283,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
             for key, value in fields.items():
                 print(f"{key}={value}")
             return 0
-    except ValueError as exc:
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
     parser.error(f"unknown mode: {args.mode}")

@@ -270,3 +270,36 @@ def test_plan_rejects_bad_sha(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("COMMIT_SHA", "not-a-sha")
     assert mod.main(["plan", "--pyproject", pyproject, "--init", init,
                      "--tags-file", empty]) == 2
+
+
+
+def test_resolve_does_not_fill_old_sequence_gaps():
+    mod = _load_script()
+    assert mod.resolve("2026.12", ["v2026.12.00-dev.1", "v2026.12.00-dev.4"]) == "v2026.12.00-dev.5"
+    for month in ("2026.00", "2026.13"):
+        with pytest.raises(ValueError):
+            mod.resolve(month, [])
+
+
+def test_automatic_tag_uses_exact_sha_for_retry(tmp_path):
+    mod = _load_script()
+    p, i, _ = _plan_files(tmp_path, "2026.12.0.dev3", "2026.12.0.dev3")
+    sha = "a" * 40
+    refs = {"v2026.12.00-dev.3": sha}
+    assert mod.automatic_tag(Path(p), Path(i), refs, sha, "2027-01-01") == "v2026.12.00-dev.3"
+    assert mod.automatic_tag(Path(p), Path(i), refs, "b" * 40, "2026-12-30") == "v2026.12.00-dev.4"
+    assert mod.automatic_tag(Path(p), Path(i), refs, "b" * 40, "2027-01-01") == "v2027.01.00-dev.1"
+
+
+def test_read_tag_refs_rejects_bad_and_duplicate_rows(tmp_path):
+    mod = _load_script()
+    path = tmp_path / "refs"
+    sha = "a" * 40
+    path.write_text(f"{sha}\trefs/tags/v2026.12.00-dev.3\n")
+    assert mod.read_tag_refs(path) == {"v2026.12.00-dev.3": sha}
+    path.write_text("not a valid row")
+    with pytest.raises(ValueError):
+        mod.read_tag_refs(path)
+    path.write_text(f"{sha}\trefs/tags/a\n{sha}\trefs/tags/a\n")
+    with pytest.raises(ValueError):
+        mod.read_tag_refs(path)
