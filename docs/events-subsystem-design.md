@@ -232,10 +232,13 @@ the server never guesses it. Model-supplied "caller id" arguments are data, neve
 - **Board reset** (delete+recreate): ids restart; a stale cursor may exceed the new tail.
   The dashboard snapshot `GET /board` exposes `latest_event_id`, the maximum
   retained row ID, not the allocation high-water. Ordinary retention can decrease
-  it, including to zero. A lower value flags `reset_probe_status: reconciliation_required`
-  without changing the generation or cursor; this status stays visible for the
-  lifetime of the tail. A valid non-regressing snapshot is `retained_only`, not
-  proof of unchanged identity. Missing/invalid snapshots and failures are unknown.
+  it, including to zero. A retained maximum below the saved event cursor (not
+  merely below the previous probe's maximum) flags
+  `reset_probe_status: reconciliation_required` without changing the generation
+  or cursor; this status stays visible for the lifetime of the tail. A valid
+  maximum at or above the cursor is `retained_only` absent a prior reconciliation
+  flag, not proof of unchanged identity. Missing/invalid snapshots and failures
+  are unknown unless reconciliation was already flagged for that tail.
   An injected authoritative allocation high-water may prove a reset, including
   known zero; the present dashboard adapter never asserts that authority.
   The compact, unique tenant probe is used before reconnect and on bounded idle
@@ -617,9 +620,10 @@ each RED on the baseline). No provider integration, no live-system change.
   ONE atomic batch, so a commit failure propagates before the RPC reports
   success and nothing lands half-way.
 - **N2 source reset evidence.** The production probe reads the retained-row
-  maximum from `GET /board`, not an allocation high-water. A decrease flags
-  reconciliation without mutating the cursor or generation. Missing or invalid
-  values stay unknown. Only an authoritative injected allocation provider can
+  maximum from `GET /board`, not an allocation high-water. A maximum below the
+  saved event cursor flags reconciliation without mutating the cursor or generation.
+  A decline relative only to the previous probe is not itself a reset signal.
+  Missing or invalid values stay unknown absent a prior reconciliation flag. Only an authoritative injected allocation provider can
   trigger automatic rebaseline. See §5.4 for reconciliation.
 - **N3 client generation recovery.** Save and pass the returned `generation`
   with `next_cursor`. A generation mismatch or dead-generation cursor above
@@ -650,7 +654,12 @@ each RED on the baseline). No provider integration, no live-system change.
   (revocation discards queued items, so account for any active deliveries).
   A retention gap must be reconciled against current state. `complete` describes
   the requested replay window, not confirmed delivery or absence of earlier
-  loss. The top-level `cursor` is the current source tail, not the continuation.
+  loss. The top-level `cursor` is the current source tail for a single-board grant,
+  not the continuation; it is null for a multi-board grant. Terminal loss accounting
+  covers the entire subscription, whereas `remaining`, `unrecoverable`, `complete`
+  and `resumeCursor` describe the requested board's replay. After accounting for
+  losses and active deliveries, keep a confirmed checkpoint per affected board
+  and replay each board separately on the same authorized grant.
 
 Known limitations (unchanged scope): single-server-process store (no
 multi-writer coordination, no crash-fsync proof across machine loss);
