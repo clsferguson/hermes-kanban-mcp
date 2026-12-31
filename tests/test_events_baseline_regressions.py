@@ -739,4 +739,71 @@ async def test_retry_exhausted_retained_event_not_complete(tmp_path):
     assert retry["truncated"] is False
     assert retry["replay"] == {"queued": 0, "remaining": 1, "complete": False,
                                "resumeCursor": "default:250", "unrecoverable": 1,
-                               "reconciliationRequired": True}
+                               "terminalSlots": 1, "reconciliationRequired": True}
+
+
+@pytest.mark.anyio
+async def test_native_continuation_terminal_full_queue_reconciliation(tmp_path):
+    """Real bounded drain, returned continuation, persisted stall, and owner recovery."""
+    class ScriptedSender(FakeSender):
+        max_attempts = 1
+        failing = True
+
+        async def deliver(self, subscriber, envelope):
+            return ("retry", 503) if self.failing else ("delivered", 200)
+
+    path = str(tmp_path / "terminal.json")
+    sender = ScriptedSender()
+    store = SubscriberStore(path)
+    hub = _hub(store, sender=sender)
+    end = 250 + OUTBOX_MAX + 1
+    hub._on_batch("default", [_row(i) for i in range(250, end + 1)], end)
+    ext = _ext(hub, sender=sender)
+    first = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                        cursor="default:250", **_doc())
+    sid = first["id"]
+    checkpoint = first["replay"]["resumeCursor"]
+    assert checkpoint == f"default:{end-1}"
+    assert first["cursor"] == f"default:{end}"
+    # Before exhaustion the same continuation is drainable, not terminal.
+    waiting = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                          cursor=checkpoint, **_doc())
+    assert waiting["replay"] == {
+        "queued": 0, "remaining": 1, "complete": False, "resumeCursor": checkpoint}
+    await hub.drain()
+    assert store.outbox_pending_count(sid) == 0
+    # Verify durable loss accounting without new source traffic.
+    store = SubscriberStore(path)
+    hub = _hub(store, sender=sender)
+    ext = _ext(hub, sender=sender)
+    for _ in range(2):
+        stalled = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                              cursor=checkpoint, **_doc())
+        assert stalled["truncated"] is False
+        assert stalled["replay"] == {
+            "queued": 0, "remaining": 1, "complete": False,
+            "resumeCursor": checkpoint, "terminalSlots": OUTBOX_MAX,
+            "reconciliationRequired": True, "terminalCapacityBlocked": True}
+    # Even a tail cursor cannot hide the earlier retained terminal loss.
+    tail = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                       cursor=f"default:{end}", **_doc())
+    assert tail["replay"]["complete"] is True
+    assert tail["replay"]["reconciliationRequired"] is True
+    # After canonical-state reconciliation and receiver repair, the owning
+    # principal can explicitly revoke and replay from the last confirmed
+    # position. No automatic eviction or retry-budget reset occurs.
+    await _call(ext, "events/unsubscribe", credential=OPS_CRED, name=NAME,
+                arguments={}, delivery={"mode": "webhook", "url": URL_A})
+    sender.failing = False
+    recovered = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                            cursor="default:250", **_doc())
+    assert recovered["id"] == sid
+    assert recovered["replay"]["queued"] == OUTBOX_MAX
+    assert "reconciliationRequired" not in recovered["replay"]
+    await hub.drain()
+    final = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                        cursor=recovered["replay"]["resumeCursor"], **_doc())
+    assert final["replay"]["queued"] == 1
+    assert final["replay"]["complete"] is True
+    await hub.drain()
+    assert store.outbox_pending_count(sid) == 0
