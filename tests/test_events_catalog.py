@@ -175,3 +175,12 @@ def test_event_types_filter_with_globs():
 def test_scope_boards_intersects_and_rejects():
     assert scope_boards(SubscriptionScope(boards=("alpha", "gamma")), ("alpha", "beta")) == ("alpha",)
     assert scope_boards(SubscriptionScope(), ("alpha",)) == ("alpha",)
+
+def test_preview_is_single_line_but_not_semantic_redaction():
+    from hermes_kanban_mcp.events.envelope import redact_summary
+
+    payload = {"title": "Line one\nLine two\tprivate example", "password": "omit"}
+    assert redact_summary(payload, "created") == "created"
+    assert redact_summary(payload, "created", preview=True) == (
+        "created title=Line one Line two private example"
+    )

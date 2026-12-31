@@ -114,9 +114,8 @@ class HermesClient:
     async def root_json(self, method: str, path: str) -> Any:
         """JSON request to ``{hermes_url}{path}`` — OUTSIDE ``API_PREFIX``, for root-mounted
         routes such as the FastAPI ``/openapi.json`` capability probe."""
-        mounted = self.base_url[: -len(API_PREFIX)] if self.base_url.endswith(API_PREFIX) \
-            else self.base_url
-        url = str(httpx.URL(mounted).copy_with(path=path))
+        base = httpx.URL(self.base_url)
+        url = str(base.copy_with(path=base.path.rstrip("/") + "/" + path.lstrip("/")))
         try:
             resp = await self._http.request(method, url)
         except httpx.HTTPError as exc:

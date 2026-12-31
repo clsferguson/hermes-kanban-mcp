@@ -392,7 +392,6 @@ def build_server(
     reg = _Registry()
     catalog: dict[str, dict[str, Any]] = {}
     selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check
-    _gap_support: Optional[dict[str, bool]] = None  # create gap-field probe cache; None = unprobed
 
     async def _probe_gap_support() -> Optional[dict[str, bool]]:
         """Which CreateTaskBody gap fields this Hermes accepts, per its OpenAPI schema.
@@ -660,10 +659,10 @@ def build_server(
             ("completion_contract", completion_contract), ("initial_status", initial_status),
             ("max_retries", max_retries), ("branch_name", branch_name)) if value is not None}
         if gap_requested:
-            nonlocal _gap_support
-            if _gap_support is None:
-                _gap_support = await _probe_gap_support()
-            unsupported = sorted(f for f in gap_requested if not (_gap_support or {}).get(f))
+            # Recheck each guarded create: the backend may restart or downgrade.
+            # This is a capability preflight, not an atomic cross-backend guarantee.
+            gap_support = await _probe_gap_support()
+            unsupported = sorted(f for f in gap_requested if not (gap_support or {}).get(f))
             if unsupported:
                 raise ToolError(
                     f"this Hermes' CreateTaskBody does not support {', '.join(unsupported)} on "

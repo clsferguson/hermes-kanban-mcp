@@ -230,9 +230,10 @@ documented bypass.
 without allowing dispatch. `kanban_create_task` has every option; an assigned, ungated task
 lands in `ready` and can be picked up by a worker immediately. Its four newer options
 (`completion_contract`, `initial_status`, `max_retries`, `branch_name`) are refused before
-creation unless the Hermes OpenAPI probe positively establishes that this core's
-`CreateTaskBody` accepts them — never create-then-detect, which would let the dispatcher race
-a silently dropped field.
+creation unless a fresh Hermes OpenAPI probe at the configured mount establishes that
+this core's `CreateTaskBody` accepts them. Plain creates do not probe. This is a preflight,
+not an atomic guarantee across mixed-version backends or a backend changing between
+requests; use a homogeneous Hermes deployment. Never create-then-detect.
 
 ## Workflow guides (bundled skills)
 

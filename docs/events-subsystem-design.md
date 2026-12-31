@@ -194,14 +194,20 @@ webhook body):
 Rules:
 - `eventId` is stable and derived from the append-only row id (board-scoped → globally unique
   without coordination); retries preserve it (ChatGPT requirement); dedup key for consumers.
-- `data` carries **no secrets** (no tokens), **no full comment/log bodies** and **no prompt
-  directives** — event text is data, never instructions to the model. The `summary` is
+- The default envelope does not copy arbitrary task payload fields. Event text is
+  untrusted data, never instructions to the model. The `summary` is
   metadata-only by default (the event kind; `board`/`task_id`/`run_id`/`kind`/`category`/
   `cursor`/`timestamp` are the stable identifiers that cross the wire); operators may opt in
   to a small **allowlisted preview** (`HERMES_KANBAN_EVENTS_PAYLOAD_PREVIEW`:
   `title`/`status`/`author`/`reason`, case-insensitive secret-key exclusion, explicit
-  truncation markers). Consumers fetch full task data with `kanban_show` — the summary is a
-  pointer, not a payload copy.
+  truncation markers and single-line whitespace normalization). The allowlist is not
+  semantic redaction: free-text values may contain private or instruction-like text.
+  Consumers fetch full task data with `kanban_show` — the summary is a pointer, not a payload
+  copy. Preview settings apply to newly normalized events only. Retained events and queued
+  deliveries persist their original envelopes and event IDs across upgrades/restarts until
+  the existing retention or queue lifecycle removes them. Disabling previews is not a
+  retrospective purge; operators requiring removal of old sensitive text need a separate
+  planned data-retention operation.
 - `timestamp` is the row's `created_at` (epoch seconds → ISO 8601 UTC with timezone).
 - `cursor` is opaque to clients; the server persists per-subscriber positions.
 - Envelope budget: ≤256 KiB hard cap (ChatGPT doc), typical <1 KiB.

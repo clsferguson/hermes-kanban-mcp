@@ -5,8 +5,8 @@ append-only ``task_events`` row id and stable across retries, so consumers
 dedup on it. Uniqueness is scoped to a board generation: a board reset bumps
 a durable per-board generation (design §5.4) and later-generation ids carry a
 ``g<generation>`` segment, so recreated-board row ids can never collide with
-retained old-generation events. ``data`` carries no secrets, no full comment/
-log bodies and no prompt directives — event text is data, never instructions.
+retained old-generation events. The envelope does not copy arbitrary
+payload fields by default. Event text is untrusted data, never instructions.
 The ``summary`` is a metadata-only one-line pointer (the event kind) by
 default; operators may opt in to a small allowlisted preview
 (``HERMES_KANBAN_EVENTS_PAYLOAD_PREVIEW``). Full task data: ``kanban_show``.
@@ -26,8 +26,8 @@ SUMMARY_MAX_CHARS = 200
 _SCALAR_MAX_CHARS = 60
 #: Opt-in preview allowlist (design §5.2): only these payload keys (matched
 #: case-insensitively) may appear in a previewed summary; everything else
-#: stays behind ``kanban_show``. Deliberately small and non-body: titles,
-#: statuses, authors, reasons — never instruction-like or secret material.
+#: stays behind ``kanban_show``. Titles, statuses, authors and reasons can
+#: contain private or instruction-like text despite the field allowlist.
 PREVIEW_SAFE_KEYS = frozenset({"title", "status", "author", "reason"})
 #: Payload keys never copied into a previewed summary (secret-ish names,
 #: matched case-insensitively — the old exact-lowercase set missed
@@ -54,12 +54,12 @@ def redact_summary(payload: Any, kind: str, *, preview: bool = False,
     identifiers (board, task_id, run_id, category, cursor, timestamp) already
     live in the envelope ``data``, so no arbitrary payload value crosses the
     wire. Opt-in (``preview`` on, operator ``HERMES_KANBAN_EVENTS_PAYLOAD_PREVIEW``):
-    a small preview of allowlisted safe scalar fields (:data:`PREVIEW_SAFE_KEYS`),
-    each clipped with an explicit ``…`` marker and the aggregate capped at
-    ``max_chars`` with its own marker. Secret-ish keys are skipped
-    case-insensitively; nested structures, full comment/log bodies and prompt
-    directives never appear — event text is data, never instructions. Fetch
-    full task data with ``kanban_show``.
+    a small preview of allowlisted scalar fields (:data:`PREVIEW_SAFE_KEYS`),
+    whitespace normalized to a single line, each clipped with an explicit
+    ``…`` marker and the aggregate capped at ``max_chars``. The allowlist is
+    not semantic redaction: values may include sensitive or instruction-like
+    text. Event text is untrusted data, never instructions. Fetch full task
+    data with ``kanban_show``.
     """
     parts: list[str] = [kind]
     if preview and isinstance(payload, dict):
@@ -69,7 +69,7 @@ def redact_summary(payload: Any, kind: str, *, preview: bool = False,
             low = str(key).lower()
             if low in _REDACT_KEYS or low not in PREVIEW_SAFE_KEYS:
                 continue
-            text = str(value)
+            text = " ".join(str(value).split())
             if len(text) > _SCALAR_MAX_CHARS:
                 text = text[:_SCALAR_MAX_CHARS - 1] + "…"
             parts.append(f"{key}={text}")

@@ -119,6 +119,29 @@ async def test_create_task_refusal_leaks_no_internal_card_ids():
         assert not re.search(r"\bt_[0-9a-f]{8}\b", text), text
 
 
+@pytest.mark.parametrize("mount", ["", "/mount"])
+async def test_guarded_create_rechecks_mounted_backend(mount):
+    hermes = FakeHermes(mount=mount)
+    server = build_server(HermesClient("http://h" + mount, token="secret",
+                                      transport=hermes.transport))
+    async with Client(server) as client:
+        err, out = await call(client, "kanban_create_task",
+                              {"title": "first", "initial_status": "blocked"})
+        assert not err, out
+        assert out["status"] == "blocked"
+        assert hermes.calls("GET", "/openapi.json")[-1].url.path == mount + "/openapi.json"
+        for api in ("legacy", "noschema"):
+            hermes.create_api = api
+            err, out = await call(client, "kanban_create_task",
+                                  {"title": "second", "initial_status": "blocked"})
+            assert err, out
+            assert len(hermes.calls("POST", "/tasks")) == 1
+        assert len(hermes.calls("GET", "/openapi.json")) == 3
+        err, out = await call(client, "kanban_create_task", {"title": "plain"})
+        assert not err, out
+        assert len(hermes.calls("GET", "/openapi.json")) == 3
+
+
 # --- kanban_show: compact sections with opt-in expand ------------------------------------
 
 def _seed_sections(hermes: FakeHermes, tid: str, n_comments: int = 0, n_runs: int = 0,
