@@ -141,3 +141,27 @@ async def test_create_checkpoint_precedes_immediate_completion(hermes, hub, tool
         assert not err, polled
         assert [e["name"] for e in polled["events"]] == [
             "kanban.task.created", "kanban.task.completed"]
+
+
+@pytest.mark.anyio
+async def test_meta_discovery_covers_optional_event_tools(hermes, hub):
+    from mcp import Client
+
+    http = HermesClient("http://hermes.test", token="secret", transport=hermes.transport)
+    async with Client(build_server(http, events=hub, meta_tools=True)) as client:
+        err, index = await call(client, "kanban_discover", {})
+        assert not err and index["ok"], index
+        assert index["categories"]["events"]["tools"] == [
+            "kanban_events_list", "kanban_events_poll"]
+        err, matches = await call(client, "kanban_discover", {"category": "events"})
+        assert not err and matches["ok"], matches
+        assert {t["name"] for t in matches["tools"]} == {
+            "kanban_events_list", "kanban_events_poll"}
+        err, result = await call(client, "kanban_call", {"tool": "kanban_events_poll"})
+        assert not err and result["ok"], result
+
+    restricted = build_server(HermesClient("http://hermes.test"),
+                              events=hub, meta_tools=True, disabled=["kanban_events_*"])
+    async with Client(restricted) as client:
+        err, index = await call(client, "kanban_discover", {})
+        assert not err and "events" not in index["categories"]

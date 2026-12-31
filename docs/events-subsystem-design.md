@@ -1,6 +1,9 @@
 # Event Subsystem Design — optional wake-ups for subscribed client conversations
 
-Status: PR-ready design (research deliverable for the implementation card).
+Status: historical design and implementation decision record (not an installation guide).
+For current usage, see the [README](../README.md#optional-event-subscriptions-disabled-by-default)
+and [architecture](architecture.md). Sections 1–10 record the original proposal; later
+sections document implementation corrections. Provider-specific adapters remain unimplemented.
 Target: `hermes-kanban-mcp` (upstream `ljohnson20/hermes-kanban-mcp`, v0.2.0 base).
 Sources of truth audited: upstream `main @ e2e0574`; installed Hermes `v1.1.0 @ 064c0c9`
 (`plugins/kanban/dashboard/plugin_api.py`, `hermes_cli/kanban_db*.py`, `hermes_cli/kanban_db_notify.py`,

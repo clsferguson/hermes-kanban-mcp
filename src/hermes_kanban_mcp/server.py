@@ -17,9 +17,6 @@ typed tools remain the default.
 from __future__ import annotations
 
 import argparse
-import base64
-import difflib
-import fnmatch
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -30,14 +27,29 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools.base import Tool
 from mcp.types import ToolAnnotations
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from hermes_kanban_mcp import __version__
 from hermes_kanban_mcp.auth import McpAuthConfig
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
-from hermes_kanban_mcp.events.filters import SubscriptionScope, scope_boards
 from hermes_kanban_mcp.events.hub import EventHub
 from hermes_kanban_mcp.guides import GUIDES_VERSION, guide_topics, read_guide, register_guide_resources
+from hermes_kanban_mcp.board_views import (
+    LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, SHOW_MAX_EVENTS, SHOW_MAX_SECTION, SHOW_EXPANDABLE,
+    _compact, project_board, project_task,
+)
+from hermes_kanban_mcp.events.tools import register_event_tools
+from hermes_kanban_mcp.tool_attachments import (
+    ATTACHMENT_DEFAULT_MAX_BYTES, ATTACHMENT_MAX_BYTES, _as_text, _filename_from,
+    register_attachment_tools,
+)
+from hermes_kanban_mcp.tool_discovery import register_meta_tools
+from hermes_kanban_mcp.tool_policy import (
+    CORE_TOOLS, TOOL_NAMES, META_TOOL_NAMES, DISCOVER_MAX_RESULTS, TOOL_CATEGORIES,
+    ToolSpec, _bulk_policy_gaps, _bulk_policy_violations, _meta_bulk_violations, _expand,
+    select_tools,
+)
+from hermes_kanban_mcp.tool_types import BoardArg, TaskId, _drop_none
 
 # Mirrors hermes_cli.kanban_workflow.DEFAULT_WORKFLOW column keys + ARCHIVED.
 TaskStatus = Literal["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"]
@@ -45,15 +57,6 @@ MoveTarget = Literal["triage", "todo", "ready"]
 BulkStatus = Literal["triage", "todo", "scheduled", "ready", "blocked", "review", "done"]
 Severity = Literal["warning", "error", "critical"]
 
-LIST_DEFAULT_LIMIT = 50
-LIST_MAX_LIMIT = 200
-SHOW_MAX_EVENTS = 50
-# Compact-by-default caps for the show payload's bulky sections (comments, runs, child
-# results, linked tasks). Opt-in `expand` returns a section uncapped. Mirrors SHOW_MAX_EVENTS.
-SHOW_MAX_SECTION = 50
-SHOW_EXPANDABLE = ("comments", "runs", "child_results", "link_tasks")
-ATTACHMENT_DEFAULT_MAX_BYTES = 1_000_000
-ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 DEFAULT_LLM_TIMEOUT = 180.0
 # Statuses kanban_db.unblock_task accepts. PATCH status=ready from any OTHER status
 # does something else entirely (review -> reopen verdict, running -> kill the worker),
@@ -61,11 +64,6 @@ DEFAULT_LLM_TIMEOUT = 180.0
 UNBLOCKABLE = frozenset({"blocked", "scheduled"})
 # Reopening these re-gates descendants and can stop their workers: kanban_reopen only.
 REOPENABLE = frozenset({"done", "archived"})
-
-# The original v0.1 surface: discover, read, file into triage, comment, unblock.
-CORE_TOOLS = ("kanban_list", "kanban_show", "kanban_create", "kanban_comment", "kanban_unblock")
-# Kept for backwards compatibility with code that imported it.
-TOOL_NAMES = CORE_TOOLS
 
 # Routes deliberately not wrapped by any tool, with the reason (checked by tests/test_coverage.py).
 _ADMIN = "Hermes administration, not agent work: use the dashboard (or the hermes CLI)"
@@ -84,58 +82,6 @@ EXCLUDED_ROUTES: dict[tuple[str, str], str] = {
     ("PUT", "/orchestration"): _ADMIN + "; rewrites config.yaml",
 }
 
-BoardArg = Annotated[Optional[str], Field(
-    description="Kanban board slug. Omit to use the server's configured default board "
-                "(HERMES_BOARD) or, failing that, Hermes' active board.")]
-TaskId = Annotated[str, Field(description="Task id (use kanban_list to discover ids).")]
-
-
-# Bulk-operation policy: which per-verb tools each bulk feature duplicates, resolved
-# state-sensitively against the real Hermes bulk dispatch (plugins/kanban/dashboard/
-# plugin_api.py: _STATUS_HANDLERS, _drag_to, _set_status_direct, _bulk_apply_one).
-#
-# Each target status maps to EVERY per-verb tool the bulk endpoint can invoke for it,
-# depending on each task's current status at apply time:
-#   ready:  blocked/scheduled -> unblock, review -> reopen_review, done/archived -> reopen,
-#           running -> reclaim (the direct write ends the run), else move
-#   todo:   review -> reopen_review, done/archived -> reopen, running -> reclaim, else move
-#   triage: done/archived -> reopen, running -> reclaim, else move (the core never queries
-#           the current status for triage, but the direct write still duplicates those verbs)
-# BulkTaskBody carries no per-id expected-status guard, so strict mode cannot authorize from
-# a pre-read without racing the dispatcher: it fails closed and requires ALL candidate verbs
-# of the target status to be enabled. A companion API extension (an expected-status guard on
-# BulkTaskBody) would allow narrower per-call authorization later.
-_BULK_STATUS_TOOLS: dict[str, tuple[str, ...]] = {
-    "done": ("kanban_complete",),
-    "review": ("kanban_request_review",),
-    "blocked": ("kanban_block",),
-    "scheduled": ("kanban_schedule",),
-    "triage": ("kanban_move", "kanban_reopen", "kanban_reclaim"),
-    "todo": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim"),
-    "ready": ("kanban_move", "kanban_reopen", "kanban_reopen_review", "kanban_reclaim",
-              "kanban_unblock"),
-}
-# result/summary/metadata are consumed only by the done (complete_task) and review
-# (request_review) handlers, so their requirement resolves against the payload's own status
-# — known at policy time, no race. Any other status (or archive precedence) makes the core
-# ignore them; nothing is bypassed, so no verb is required.
-_BULK_HANDOFF_VERBS = {"done": "kanban_complete", "review": "kanban_request_review"}
-_BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
-    "archive": ("kanban_archive",),
-    "assignee": ("kanban_assign",),
-    # core reassign_task(reclaim_first=True) -> reclaim_task + assign_task: the task-scoped
-    # reclaim verb, not terminate (run-scoped — bulk never addresses a run id). Consumed only
-    # when assignee is also set; otherwise the core ignores the flag.
-    "reclaim_first": ("kanban_reclaim",),
-    "priority": ("kanban_edit",),
-    "model_override": ("kanban_edit",),
-    "provider_override": ("kanban_edit",),
-    "reasoning_effort": ("kanban_edit",),
-    "clear_model_override": ("kanban_edit",),
-    "clear_reasoning_effort": ("kanban_edit",),
-}
-
-
 # CreateTaskBody fields newer Hermes cores may lack. Capability is positively established
 # from the core's OpenAPI schema before POST — never create-then-detect, because the
 # dispatcher can claim the task on derived status while a silently dropped field was meant
@@ -143,84 +89,9 @@ _BULK_FIELD_TOOLS: dict[str, tuple[str, ...]] = {
 CREATE_GAP_FIELDS = ("completion_contract", "initial_status", "max_retries", "branch_name")
 
 
-def _bulk_policy_gaps(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """State-sensitive verb requirements implied by a bulk payload.
-
-    Each gap is ``{"feature", "required": tuple[str, ...]}``; an empty ``required`` marks an
-    unmapped (unknown) status, which callers report as a fail-closed violation. Shared by the
-    strict and meta formatters so both enforce one policy.
-    """
-    gaps: list[dict[str, Any]] = []
-    status = payload.get("status")
-    archive = bool(payload.get("archive"))
-    if status is not None and not archive:  # core precedence: archive skips the status verb
-        gaps.append({"feature": f"status={status}",
-                     "required": _BULK_STATUS_TOOLS.get(str(status), ())})
-    for field, required in _BULK_FIELD_TOOLS.items():
-        value = payload.get(field)
-        if value is None or value is False:
-            continue
-        if field == "reclaim_first" and payload.get("assignee") is None:
-            continue  # core consumes reclaim_first only inside the assignee branch
-        gaps.append({"feature": field, "required": required})
-    for field in ("result", "summary", "metadata"):
-        if payload.get(field) is None or archive:
-            continue  # the core ignores handoff fields without a done/review status
-        consumer = _BULK_HANDOFF_VERBS.get(str(status) if status is not None else "")
-        if consumer is not None:
-            gaps.append({"feature": field, "required": (consumer,)})
-    return gaps
-
-
-def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[str]:
-    """Per-verb tools a bulk payload needs that are not in ``selected`` (strict mode)."""
-    chosen = set(selected)
-    violations: list[str] = []
-    for gap in _bulk_policy_gaps(payload):
-        required = gap["required"]
-        if not required:
-            violations.append(f"{gap['feature']} has no per-verb mapping — refused fail-closed")
-            continue
-        missing = [t for t in required if t not in chosen]
-        if missing:
-            violations.append(f"{gap['feature']} needs all of {', '.join(required)} "
-                              f"(missing: {', '.join(missing)})")
-    return violations
-
-
-@dataclass(frozen=True)
-class ToolSpec:
-    name: str
-    read_only: bool
-    destructive: bool
-    idempotent: bool
-    routes: tuple[tuple[str, str], ...]
-    llm: bool = False
-
-
 @dataclass
 class _Registry:
     specs: dict[str, ToolSpec] = field(default_factory=dict)
-
-
-def _compact(task: dict[str, Any]) -> dict[str, Any]:
-    """Row shape for list results: enough to route on, nothing bulky."""
-    row = {k: task.get(k) for k in (
-        "id", "title", "status", "assignee", "priority", "tenant", "created_by",
-        "created_at", "started_at", "completed_at", "block_kind", "scheduled_until")}
-    if "link_counts" in task:
-        row["link_counts"] = task["link_counts"]
-    if "comment_count" in task:
-        row["comment_count"] = task["comment_count"]
-    if task.get("progress"):
-        row["progress"] = task["progress"]
-    if task.get("warnings"):
-        row["warnings"] = task["warnings"]
-    return row
-
-
-def _drop_none(d: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in d.items() if v is not None}
 
 
 _TOOL_GROUPS = (
@@ -256,68 +127,6 @@ META_INSTRUCTIONS = (
     "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
     "domain; the same guides are MCP resources under kanban://guides/*."
 )
-
-# The two meta-tool names: they stay registered under an allow list of catalogued names; only an
-# explicit deny (name or glob) removes them. They are never catalogued, so kanban_call cannot
-# recurse into itself.
-META_TOOL_NAMES = ("kanban_discover", "kanban_call")
-# Bound on kanban_discover results (total_matching/truncated report what was cut).
-DISCOVER_MAX_RESULTS = 20
-
-# Discovery categories, one per README tool group. Checked by tests/test_meta.py against the
-# catalogued tool names so it cannot drift.
-TOOL_CATEGORIES: dict[str, str] = {
-    "kanban_list": "core", "kanban_show": "core", "kanban_create": "core",
-    "kanban_comment": "core", "kanban_unblock": "core",
-    "kanban_create_task": "create-edit", "kanban_edit": "create-edit",
-    "kanban_assign": "create-edit", "kanban_delete": "create-edit",
-    "kanban_complete": "status", "kanban_request_review": "status",
-    "kanban_reopen_review": "status", "kanban_block": "status", "kanban_schedule": "status",
-    "kanban_move": "status", "kanban_reopen": "status", "kanban_archive": "status",
-    "kanban_bulk_update": "status",
-    "kanban_link": "dependencies", "kanban_unlink": "dependencies",
-    "kanban_reclaim": "workers-runs", "kanban_active_workers": "workers-runs",
-    "kanban_get_run": "workers-runs", "kanban_inspect_run": "workers-runs",
-    "kanban_terminate_run": "workers-runs", "kanban_task_log": "workers-runs",
-    "kanban_dispatch": "workers-runs",
-    "kanban_stats": "board-reads", "kanban_assignees": "board-reads",
-    "kanban_diagnostics": "board-reads", "kanban_workflow": "board-reads",
-    "kanban_config": "board-reads", "kanban_model_options": "board-reads",
-    "kanban_projects": "board-reads", "kanban_list_boards": "board-reads",
-    "kanban_list_profiles": "board-reads", "kanban_get_orchestration": "board-reads",
-    "kanban_specify": "llm", "kanban_decompose": "llm", "kanban_estimate": "llm",
-    "kanban_list_attachments": "attachments", "kanban_get_attachment": "attachments",
-    "kanban_upload_attachment": "attachments", "kanban_delete_attachment": "attachments",
-    "kanban_home_channels": "notifications", "kanban_home_subscribe": "notifications",
-    "kanban_home_unsubscribe": "notifications",
-    # Bundled workflow-guide tools (guides feature branch): categorised here so
-    # discovery covers them once merged; inert on their own.
-    "kanban_guide_list": "guides", "kanban_guide_get": "guides",
-}
-
-# Meta-dispatch bulk policy: the per-verb tools each kanban_bulk_update feature stands in
-# for, resolved state-sensitively against the real Hermes bulk dispatch (plugin_api.py
-# _STATUS_HANDLERS/_drag_to/_set_status_direct/_bulk_apply_one), so a disabled verb cannot
-# be reached through the bulk bypass. Typed mode keeps the documented upstream bypass; only
-# kanban_call enforces this. Shares the state-sensitive table, _BULK_HANDOFF_VERBS and
-# _bulk_policy_gaps with the strict bulk policy above — one policy, two report formats.
-
-def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> list[dict[str, Any]]:
-    """Bulk features whose per-verb tools are not all in ``selected`` (meta dispatch only).
-
-    Reported as ``{"feature", "disabled_tool"}`` dicts whose ``disabled_tool`` is the first
-    missing per-verb tool for the feature; unknown statuses fail closed.
-    """
-    chosen = set(selected)
-    violations: list[dict[str, Any]] = []
-    for gap in _bulk_policy_gaps(payload):
-        required = gap["required"]
-        missing = [t for t in required if t not in chosen] if required else ["(no per-verb mapping)"]
-        if missing:
-            violations.append({"feature": gap["feature"], "disabled_tool": missing[0]})
-    return violations
-    return violations
-
 
 def _event_extensions(events: Optional[EventHub],
                       credentials: Optional[dict[str, str]]) -> list:
@@ -494,24 +303,8 @@ def build_server(
         if include_archived or status == "archived":
             params["include_archived"] = "true"
         data = await api("GET", "/board", board=board, params=params)
-        needle = (search or "").strip().lower()
-        rows: list[dict[str, Any]] = []
-        for column in data.get("columns", []):
-            col = column.get("name")
-            if status and col != status:
-                continue
-            for task in column.get("tasks", []):
-                if assignee and task.get("assignee") != assignee:
-                    continue
-                if needle and needle not in (task.get("title") or "").lower():
-                    continue
-                row = _compact(task)
-                row["status"] = task.get("status") or col
-                rows.append(row)
-        total = len(rows)
-        page = rows[skip:skip + limit]
-        return {"tasks": page, "returned": len(page), "total_matching": total,
-                "truncated": total > skip + len(page), "limit": limit, "skip": skip}
+        return project_board(data, status=status, assignee=assignee, search=search,
+                             skip=skip, limit=limit)
 
     @tool(("GET", "/tasks/{task_id}"), read_only=True)
     async def kanban_show(
@@ -534,21 +327,7 @@ def build_server(
             raise ToolError("run_state_type and run_state_name must be passed together")
         data = await api("GET", f"/tasks/{seg(task_id, 'task_id')}", board=board,
                          params={"run_state_type": run_state_type, "run_state_name": run_state_name})
-        events = data.get("events") or []
-        if not include_heartbeats:
-            events = [e for e in events if e.get("kind") != "heartbeat"]
-        dropped = max(0, len(events) - SHOW_MAX_EVENTS)
-        data["events"] = events[-SHOW_MAX_EVENTS:]
-        if dropped:
-            data["events_truncated"] = dropped
-        for section in SHOW_EXPANDABLE:
-            items = data.get(section)
-            if not isinstance(items, list) or section in (expand or ()):
-                continue
-            if len(items) > SHOW_MAX_SECTION:
-                data[section] = items[-SHOW_MAX_SECTION:]  # keep the most recent entries
-                data[f"{section}_truncated"] = len(items) - SHOW_MAX_SECTION
-        return data
+        return project_task(data, include_heartbeats=include_heartbeats, expand=expand)
 
     @tool(("POST", "/tasks"))
     async def kanban_create(
@@ -1073,79 +852,7 @@ def build_server(
         return await api("POST", "/estimate", scoped=False, json={"title": title, "body": body},
                          timeout=llm_timeout)
 
-    # ===================================================================================
-    # Attachments
-    # ===================================================================================
-
-    @tool(("GET", "/tasks/{task_id}/attachments"), read_only=True)
-    async def kanban_list_attachments(task_id: TaskId, board: BoardArg = None) -> dict[str, Any]:
-        """List a task's attachments (id, filename, content type, size, uploader)."""
-        return await api("GET", f"/tasks/{seg(task_id, 'task_id')}/attachments", board=board)
-
-    @tool(("GET", "/attachments/{attachment_id}"), read_only=True)
-    async def kanban_get_attachment(
-        attachment_id: Annotated[int, Field(description="Attachment id (from kanban_list_attachments).")],
-        max_bytes: Annotated[int, Field(ge=1, le=ATTACHMENT_MAX_BYTES,
-                                        description="Size cap for the returned content.")] = ATTACHMENT_DEFAULT_MAX_BYTES,
-        board: BoardArg = None,
-    ) -> dict[str, Any]:
-        """Download an attachment. Text comes back as `text` (truncated to max_bytes); binary files
-        come back as `content_base64` (refused if larger than max_bytes)."""
-        try:
-            resp = await client.request_raw("GET", f"/attachments/{seg(attachment_id, 'attachment_id')}",
-                                            board=board)
-        except HermesError as exc:
-            raise ToolError(str(exc))
-        raw = resp.content
-        ctype = resp.headers.get("content-type", "application/octet-stream")
-        filename = _filename_from(resp.headers.get("content-disposition"))
-        out: dict[str, Any] = {"attachment_id": attachment_id, "filename": filename,
-                               "content_type": ctype, "size": len(raw)}
-        text = _as_text(raw, ctype)
-        if text is not None:
-            clipped = raw[:max_bytes].decode("utf-8", errors="ignore") if len(raw) > max_bytes else text
-            out.update(text=clipped, truncated=len(raw) > max_bytes)
-            return out
-        if len(raw) > max_bytes:
-            raise ToolError(f"attachment is {len(raw)} bytes of binary data, over max_bytes={max_bytes}")
-        out["content_base64"] = base64.b64encode(raw).decode("ascii")
-        return out
-
-    @tool(("POST", "/tasks/{task_id}/attachments"))
-    async def kanban_upload_attachment(
-        task_id: TaskId,
-        filename: Annotated[str, Field(min_length=1, description="File name to store it under.")],
-        text: Annotated[Optional[str], Field(description="File content as text (UTF-8)...")] = None,
-        content_base64: Annotated[Optional[str], Field(description="...or as base64 for binary files.")] = None,
-        content_type: Annotated[Optional[str], Field(description="MIME type, e.g. text/markdown.")] = None,
-        uploaded_by: Annotated[Optional[str], Field(description="Recorded as the uploader.")] = None,
-        board: BoardArg = None,
-    ) -> dict[str, Any]:
-        """Attach a file to a task (workers can read it). Pass exactly one of text / content_base64."""
-        if (text is None) == (content_base64 is None):
-            raise ToolError("pass exactly one of text or content_base64")
-        if text is not None:
-            content = text.encode("utf-8")
-            content_type = content_type or "text/plain; charset=utf-8"
-        else:
-            try:
-                content = base64.b64decode(content_base64, validate=True)
-            except (ValueError, TypeError) as exc:
-                raise ToolError(f"content_base64 is not valid base64: {exc}")
-        try:
-            return await client.upload(
-                f"/tasks/{seg(task_id, 'task_id')}/attachments", filename=filename, content=content,
-                content_type=content_type, form=_drop_none({"uploaded_by": uploaded_by or default_author}),
-                board=board)
-        except HermesError as exc:
-            raise ToolError(str(exc))
-
-    @tool(("DELETE", "/attachments/{attachment_id}"), destructive=True)
-    async def kanban_delete_attachment(
-        attachment_id: Annotated[int, Field(description="Attachment id.")], board: BoardArg = None,
-    ) -> dict[str, Any]:
-        """Delete an attachment (file and record)."""
-        return await api("DELETE", f"/attachments/{seg(attachment_id, 'attachment_id')}", board=board)
+    register_attachment_tools(tool, api, client, default_author)
 
     # ===================================================================================
     # Home-channel notifications
@@ -1204,78 +911,7 @@ def build_server(
 
     # ===================================================================================
 
-    # ===================================================================================
-    # Event subsystem (optional: only registered when an EventHub is wired in)
-    # ===================================================================================
-
-    def _events_board(board: Optional[str]) -> str:
-        configured = tuple(events.boards)
-        chosen = board or (configured[0] if len(configured) == 1 else client.default_board)
-        if not chosen or chosen not in configured:
-            raise ToolError(f"board {chosen!r} is not among this server's configured event boards "
-                            f"({', '.join(configured) or 'none'})")
-        return chosen
-
-    if events is not None:
-        @tool(("WEBSOCKET", "/events"), read_only=True, idempotent=True)
-        async def kanban_events_list(
-            board: BoardArg = None,
-            task_id: Annotated[Optional[str], Field(description="Only report events for this task.")] = None,
-            event_types: Annotated[Optional[list[str]], Field(
-                description="Glob patterns of event names to scope the report (e.g. kanban.task.review_*).")] = None,
-            categories: Annotated[Optional[list[str]], Field(
-                description="Scope to these categories: lifecycle, attention, state, info, run.")] = None,
-        ) -> dict[str, Any]:
-            """Catalog of normalized Kanban event types plus the feed's state: configured board,
-            current tail cursor, redacted subscriptions and delivery stats. Read-only; safe to
-            call any time the subsystem is enabled."""
-            resolved = _events_board(board)
-            scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
-                                                 "categories": categories})
-            from hermes_kanban_mcp.events.catalog import KIND_CATALOG
-
-            subscriptions = [{
-                "id": s.id, "delivery": s.delivery, "boards": sorted(s.scope.boards),
-                "task_id": s.scope.task_id, "event_types": sorted(s.scope.event_types),
-                "categories": sorted(s.scope.categories), "expires_at": s.expires_at,
-                "revoked": s.revoked, "last_cursor": s.last_cursor,
-            } for s in events.store.list()]
-            return {"ok": True, "board": resolved, "boards": [resolved],
-                    "cursor": events.store.board_cursor(resolved),
-                    "generation": events.store.board_generation(resolved),
-                    "reset_probe_status": events.reset_probe_status(resolved),
-                    "event_types": sorted({r.event_type for r in KIND_CATALOG.values()}),
-                    "categories": sorted({r.category for r in KIND_CATALOG.values()}),
-                    "subscriptions": subscriptions, "stats": events.store.stats()}
-
-        @tool(("WEBSOCKET", "/events"), read_only=True, idempotent=True)
-        async def kanban_events_poll(
-            board: BoardArg = None,
-            since: Annotated[Optional[int], Field(
-                description="Return only events with a row id greater than this cursor "
-                            "(from a previous poll's next_cursor, or a create response's events_cursor).")] = None,
-            limit: Annotated[int, Field(ge=1, le=200, description="Maximum ordinary rows, plus at most one resync notice.")] = 50,
-            task_id: Annotated[Optional[str], Field(description="Only events for this task.")] = None,
-            event_types: Annotated[Optional[list[str]], Field(
-                description="Glob patterns of event names (e.g. kanban.task.completed).")] = None,
-            categories: Annotated[Optional[list[str]], Field(
-                description="Scope to these categories: lifecycle, attention, state, info, run.")] = None,
-            generation: Annotated[Optional[int], Field(ge=1,
-                description="Board generation from the previous poll; detects stale cursors even if row ids overlap.")] = None,
-        ) -> dict[str, Any]:
-            """Poll normalized Kanban lifecycle events (cursor-based, at-least-once). The
-            universal fallback for clients without native MCP events: same envelopes as
-            webhook delivery, dedup on ``eventId``, advance with ``next_cursor``; space
-            polls >= 1s (``nextPollMs``). ``truncated: true`` means your cursor fell
-            outside the retained window — including a stale cursor above the current
-            tail after a board reset. Save and pass the returned ``generation``
-            with ``next_cursor``. A resync control notice never advances the row
-            cursor; legacy callers may see the notice repeatedly."""
-            resolved = _events_board(board)
-            scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
-                                                 "categories": categories})
-            result = events.store.poll(resolved, since, scope, limit, generation)
-            return {"ok": True, "board": resolved, **result}
+    register_event_tools(tool, client, events)
 
     # ===================================================================================
     # Workflow guides (bundled skills): callable fallback for clients without MCP resources.
@@ -1301,129 +937,8 @@ def build_server(
             raise ToolError(str(exc))
         return {"topic": topic, "guides_version": GUIDES_VERSION, "content": content}
 
-    # ===================================================================================
-    # Discovery mode: the collapsed kanban_discover / kanban_call surface (meta mode only)
-    # ===================================================================================
-
-    if meta_tools:
-        universe = set(reg.specs) | set(META_TOOL_NAMES)
-        deny_tokens = [t for t in (disabled or []) if t.strip()]
-        allow_tokens = [t for t in (enabled or []) if t.strip()]
-        denied = _expand(deny_tokens, reg.specs, universe)
-        typed_selected = (_expand(allow_tokens, reg.specs, universe) if allow_tokens
-                          else set(reg.specs)) - denied
-        if not typed_selected:
-            raise ValueError("tool selection is empty: check HERMES_KANBAN_TOOLS / HERMES_KANBAN_EXCLUDE_TOOLS")
-        catalog = {n: e for n, e in catalog.items() if n in typed_selected}
-        policy_excluded = set(reg.specs) - typed_selected
-
-        def _meta_error(message: str, **extra: Any) -> dict[str, Any]:
-            return {"ok": False, "message": message, **extra}
-
-        @mcp.tool(
-            description=("Search the Kanban tool catalog by keyword and/or category. Returns matching tool "
-                         "names, descriptions, input schemas and annotation hints. Invoke a tool with "
-                         "kanban_call(tool=<name>, args=<arguments>). An empty query lists the categories."),
-            annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
-                                        idempotent_hint=True, open_world_hint=False),
-        )
-        async def kanban_discover(query: str = "", category: Optional[str] = None) -> dict[str, Any]:
-            """Catalog lookup only; never touches the board, so it works before any Hermes call."""
-            needle = (query or "").strip().lower()
-            cat = (category or "").strip()
-            names = sorted(catalog)
-            if cat:
-                valid = sorted(set(TOOL_CATEGORIES.values()))
-                exact = [c for c in valid if c.lower() == cat.lower()]
-                if not exact:
-                    return _meta_error(f"Unknown category '{cat}'.", error_type="unknown_category",
-                                       valid_categories=valid)
-                cat = exact[0]
-                names = [n for n in names if TOOL_CATEGORIES[n] == cat]
-            if not needle and not cat:
-                index: dict[str, list[str]] = {}
-                for n in names:
-                    index.setdefault(TOOL_CATEGORIES[n], []).append(n)
-                return {"ok": True, "mode": "categories", "total": len(names),
-                        "categories": {c: {"count": len(v), "tools": sorted(v)}
-                                       for c, v in sorted(index.items())},
-                        "hint": "Search with kanban_discover(query=<keyword>) or "
-                                "kanban_discover(category=<group>) for input schemas."}
-            matches: list[dict[str, Any]] = []
-            for n in names:
-                entry = catalog[n]
-                description = entry["tool"].description or ""
-                if needle and needle not in n.lower() and needle not in description.lower():
-                    continue
-                ann = entry["tool"].annotations
-                matches.append({"name": n, "category": TOOL_CATEGORIES[n], "description": description,
-                                "input_schema": entry["tool"].parameters,
-                                "annotations": (ann.model_dump(by_alias=True, exclude_none=True)
-                                                if ann is not None else None)})
-            capped = matches[:DISCOVER_MAX_RESULTS]
-            return {"ok": True, "count": len(capped), "total_matching": len(matches),
-                    "truncated": len(matches) > DISCOVER_MAX_RESULTS, "tools": capped,
-                    "hint": "Invoke with kanban_call(tool=<name>, args={...}) using the tool's "
-                            "input_schema fields."}
-
-        @mcp.tool(
-            description=("Run a catalogued Kanban tool by name. Args are validated against the tool's input "
-                         "schema (see kanban_discover) before dispatch; unknown tool names return close "
-                         "matches. kanban_bulk_update is checked against the tool policy so disabled "
-                         "per-verb operations cannot be reached through the bulk bypass."),
-            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
-                                        idempotent_hint=False, open_world_hint=False),
-        )
-        async def kanban_call(tool: str, args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-            name = (tool or "").strip()
-            entry = catalog.get(name)
-            if entry is None:
-                if name in policy_excluded:
-                    return _meta_error(f"Tool '{name}' is excluded by the current tool policy "
-                                       "(HERMES_KANBAN_TOOLS / HERMES_KANBAN_EXCLUDE_TOOLS).",
-                                       error_type="tool_not_allowed", tool=name)
-                close = difflib.get_close_matches(name, sorted(catalog), n=5, cutoff=0.2)
-                return _meta_error(f"Unknown tool '{name}'.", error_type="unknown_tool",
-                                   close_matches=close, known_tool_count=len(catalog))
-            if args is None:
-                args = {}
-            if not isinstance(args, dict):
-                return _meta_error("args must be a JSON object mapping the tool's parameter names to values.",
-                                   error_type="validation_error", tool=name)
-            sdk_tool = entry["tool"]
-            try:
-                validated = sdk_tool.fn_metadata.validate_arguments(dict(args))
-            except ValidationError as exc:
-                issues = [{"field": ".".join(str(part) for part in issue.get("loc", ())),
-                           "error": issue.get("msg"), "type": issue.get("type")}
-                          for issue in exc.errors()]
-                return _meta_error(f"Arguments failed validation for '{name}'.",
-                                   error_type="validation_error", tool=name, issues=issues)
-            if name == "kanban_bulk_update":
-                violations = _meta_bulk_violations(validated, typed_selected)
-                if violations:
-                    return _meta_error("Bulk update would bypass disabled per-verb tools.",
-                                       error_type="bulk_policy", tool=name, violations=violations)
-            try:
-                return await entry["fn"](**validated)
-            except ToolError as exc:
-                return _meta_error(str(exc), error_type="tool_error", tool=name)
-            except Exception as exc:  # keep diagnostics, but the bearer token never appears in them
-                return _meta_error(f"Unexpected {type(exc).__name__}: {exc}",
-                                   error_type=type(exc).__name__, tool=name)
-
-        print(f"hermes-kanban-mcp: meta-tool mode active: exposing kanban_discover + kanban_call only "
-              f"({len(catalog)} tools catalogued, {len(policy_excluded)} excluded by policy).",
-              file=sys.stderr)
-        mcp.kanban_catalog = catalog  # type: ignore[attr-defined]
-        mcp.kanban_policy_excluded = policy_excluded  # type: ignore[attr-defined]
-        # Meta names survive an allow list (like the npm pattern); only an explicit
-        # deny — name or glob — removes them from the surface.
-        for n in META_TOOL_NAMES:
-            if n in denied:
-                mcp.remove_tool(n)
-
-    selected = typed_selected if meta_tools else select_tools(reg.specs, enabled, disabled)
+    selected = (register_meta_tools(mcp, reg.specs, catalog, enabled, disabled)
+                if meta_tools else select_tools(reg.specs, enabled, disabled))
     selected_holder.update(selected)
     if not meta_tools:
         for name in list(reg.specs):
@@ -1436,44 +951,6 @@ def build_server(
     return mcp
 
 
-# --- tool selection ------------------------------------------------------------------
-
-def _expand(tokens: Iterable[str], specs: dict[str, ToolSpec],
-            universe: Optional[Iterable[str]] = None) -> set[str]:
-    """Resolve selection tokens against ``specs``; globs match ``universe`` (specs plus, in
-    discovery mode, the meta-tool names) so a deny rule naming a meta tool validates."""
-    names = set(specs) if universe is None else set(universe)
-    out: set[str] = set()
-    for raw in tokens:
-        tok = raw.strip()
-        if not tok:
-            continue
-        if tok == "@all":
-            matched = set(specs)
-        elif tok == "@core":
-            matched = set(CORE_TOOLS)
-        elif tok == "@readonly":
-            matched = {n for n, s in specs.items() if s.read_only}
-        elif tok.startswith("@"):
-            raise ValueError(f"unknown tool preset {tok!r} (use @all, @core or @readonly)")
-        else:
-            matched = {n for n in names if fnmatch.fnmatchcase(n, tok)}
-            if not matched:
-                raise ValueError(f"{tok!r} matches no tool")
-        out |= matched
-    return out
-
-
-def select_tools(specs: dict[str, ToolSpec], enabled: Optional[Iterable[str]],
-                 disabled: Optional[Iterable[str]]) -> set[str]:
-    enabled = [t for t in (enabled or []) if t.strip()]
-    chosen = _expand(enabled, specs) if enabled else set(specs)
-    chosen -= _expand(disabled or [], specs)
-    if not chosen:
-        raise ValueError("tool selection is empty: check HERMES_KANBAN_TOOLS / HERMES_KANBAN_EXCLUDE_TOOLS")
-    return chosen
-
-
 def _split(value: Optional[str]) -> list[str]:
     return [t for t in (value or "").replace(";", ",").split(",") if t.strip()]
 
@@ -1482,35 +959,6 @@ def _env_bool(value: Optional[str], default: bool = False) -> bool:
     if value is None or not value.strip():
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
-
-
-# --- attachment helpers -----------------------------------------------------------------
-
-_TEXT_TYPES = ("text/", "application/json", "application/xml", "application/yaml", "application/x-yaml",
-               "application/javascript", "application/toml", "application/x-sh")
-
-
-def _as_text(raw: bytes, content_type: str) -> Optional[str]:
-    ctype = content_type.split(";")[0].strip().lower()
-    looks_text = ctype.startswith(_TEXT_TYPES) or ctype.endswith(("+json", "+xml"))
-    if not looks_text and ctype not in ("application/octet-stream", ""):
-        return None
-    if b"\x00" in raw[:8192]:
-        return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
-
-def _filename_from(disposition: Optional[str]) -> Optional[str]:
-    if not disposition:
-        return None
-    from email.message import Message
-
-    msg = Message()
-    msg["content-disposition"] = disposition
-    return msg.get_filename()
 
 
 # --- entry point ------------------------------------------------------------------------

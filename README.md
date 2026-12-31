@@ -3,9 +3,17 @@
 An MCP server for a self-hosted [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 Kanban board, through the dashboard's HTTP API (`/api/plugins/kanban/*`).
 
-It wraps every **agent-facing** route of Hermes' Kanban plugin API in 47 tools, enough for
-creating, working and debugging tickets. `tests/test_coverage.py` checks this against Hermes
-v0.23.6. A few routes are left out on purpose:
+This fork focuses on reliable Kanban coordination: task management, workflow guidance,
+and optional durable event delivery for subscribed client conversations. It exposes 49
+typed tools by default (including two workflow guides), or 51 with events enabled.
+A two-tool discovery mode is available for clients with constrained tool lists.
+`tests/test_coverage.py` can compare the declared route coverage to an installed Hermes router.
+
+**Start here:** [deployment](docs/deployment.md) ·
+[configuration](#configuration) · [event delivery](#optional-event-subscriptions-disabled-by-default) ·
+[release channels](docs/release-channels.md) · [architecture](docs/architecture.md)
+
+A few routes are intentionally not exposed as ordinary tools:
 
 - **Admin writes:** creating, updating, deleting, switching, exporting and importing boards;
   editing or auto-generating profile descriptions; changing orchestration settings. These are
@@ -14,23 +22,20 @@ v0.23.6. A few routes are left out on purpose:
   read-only counterparts (`kanban_list_boards`, `kanban_list_profiles`,
   `kanban_get_orchestration`) are included for debugging.
 - **The `/events` WebSocket:** MCP tools are request/response, and `kanban_show` already
-  returns a task's events.
+  returns a task's events. The optional event subsystem consumes the stream internally.
 
-The full list with reasons is `EXCLUDED_ROUTES` in `server.py`.
+The full list with reasons is `EXCLUDED_ROUTES` in `src/hermes_kanban_mcp/server.py`.
 
 ## Choosing which tools are on
 
 Agents get only the tools you enable. Each tool is one capability: status changes are split one
 per verb (complete, request review, reopen review, block, schedule, move, reopen, archive), with no
 generic "set status" tool. So you can, for example, allow filing and commenting but never
-completion. There are three places to switch tools off:
+completion. Tools can be restricted at the client or at the server. MCP annotations describe read-only,
+destructive and idempotent operations for clients that support annotation-based filtering.
 
-1. **MCPHub:** toggle tools on the server's Tools list, or pick them per group. Every tool
-   carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`), so MCPHub's
-   group filters for read-only or destructive tools work.
-2. **Claude / the agent's own MCP config:** allow or deny individual tool names.
-3. **This server:** `HERMES_KANBAN_TOOLS` (allowlist) and `HERMES_KANBAN_EXCLUDE_TOOLS`
-   (denylist). Both are comma-separated and take tool names, globs, or a preset:
+The server supports `HERMES_KANBAN_TOOLS` (allowlist) and
+`HERMES_KANBAN_EXCLUDE_TOOLS` (denylist), both comma-separated names, globs or presets:
    - `@core`: the original five (list, show, create-to-triage, comment, unblock);
    - `@readonly`: every tool that changes nothing;
    - `@all`.
@@ -45,7 +50,7 @@ toggles. Only enable it for agents you'd also trust with `kanban_complete` and `
 
 ## Discovery mode (optional)
 
-`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 49-tool typed surface to two meta
+`HERMES_KANBAN_META_TOOLS=true` (or `--meta-tools`) collapses the 49-tool default (51 with events) typed surface to two meta
 tools, for clients that struggle with a large tool list:
 
 - `kanban_discover(query, category)` — searches the tool catalog: names, descriptions, input
@@ -247,7 +252,7 @@ clients without MCP resources support are not left out:
   `resources/read`.
 - **Callable fallback** — `kanban_guide_list` / `kanban_guide_get` return the same content for
   clients that only speak tools. They are ordinary tools: `HERMES_KANBAN_TOOLS` /
-  `HERMES_KANBAN_EXCLUDE_TOOLS` (and MCPHub/Claude toggles) switch them off like anything else.
+  `HERMES_KANBAN_EXCLUDE_TOOLS` (and client-side filters) switch them off like anything else.
 
 Resources are registered regardless of tool policy — they change nothing, and clients that do
 not support resources ignore them. Guides are documentation only; no board state changes.
@@ -310,8 +315,7 @@ not support resources ignore them. Guides are documentation only; no board state
    - On a specific-interface bind (e.g. `--host 192.168.1.50`), the hostname in `HERMES_URL`
      must be that bind address or the host from `dashboard.public_url`.
    - On a `0.0.0.0` bind, any host is accepted.
-   - On a loopback bind, only `localhost` and `127.0.0.1` are accepted. That means MCPHub in
-     another container or pod cannot reach Hermes; bind Hermes to `0.0.0.0` or set
+   - On a loopback bind, only `localhost` and `127.0.0.1` are accepted. That means a server in another container or pod cannot reach Hermes; bind Hermes to `0.0.0.0` or set
      `public_url`.
 3. **Comment authors.** With a personal login (OIDC or basic auth) Hermes ignores the `author`
    you send and uses the signed-in identity. With the session token, it keeps your `author`.
@@ -405,7 +409,8 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   the same URL+scope; each stops its own). `ttlMs` zero/negative/oversized (>30 days) is an
   explicit `-32602`; `cursor` replays the retained window strictly newer than the position
   (deduplicated), returns the current tail, and sets `truncated: true` for any position
-  outside the retained window — nothing is silently lost.
+  outside the retained window. Replay is capacity-bounded; continue partial replay with
+  the returned `replay.resumeCursor` after draining, and reconcile current state on a gap.
   Delivery is webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only
   callbacks, fresh single-use challenge verification (`msg_verification_*` webhook ids,
   `X-MCP-Subscription-Id` correlation header), Standard Webhooks HMAC-SHA256 signatures with
@@ -420,12 +425,19 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   categories (owner kind, lifecycle state, delivery health, counters — no URLs, secrets or
   auth values).
 - **Poll (universal fallback):** `kanban_events_poll` for tool-only clients (Claude
-  connectors, Qwen Code, generic MCP clients), with the same envelopes and cursor semantics.
-- Bridges for Claude Code channels, Codex app-server and OpenCode are separate opt-in
-  adapters (see the manifest); none is claimed as tested live compatibility yet.
+  connectors, Qwen Code, generic MCP clients), with the same envelopes. Persist the
+  returned `next_cursor` and `generation`; reconcile card state on a gap. Create responses
+  on monitored boards include a pre-POST `events_cursor`, `events_generation` and
+  `events_board` so immediate completion can be replayed within the retained window.
+- Provider-specific bridges are roadmap items, not bundled production adapters. The
+  in-process bridge protocol has a recording implementation for tests; use the generic
+  webhook or polling interface for interoperability today.
 
-Event payloads carry no secrets, no full comment/log bodies and no prompt instructions —
-only a redacted <=200-char summary plus board/task/run/kind/category/cursor fields.
+New envelopes default to a metadata-only summary (the event kind). Optional previews
+include allowlisted scalar fields, normalized to one line and clipped to 200 characters;
+the allowlist is not semantic redaction. Treat all event text as untrusted data. Existing
+stored events and queued deliveries keep their original envelopes across restarts and
+configuration changes; disabling previews is not a retrospective purge.
 `heartbeat` and run-management events are suppressed by default; `commented` is off by
 default (self-trigger loop risk). The server never acts on its own events: no auto-claim,
 no auto-approve — a wake is a notification the harness decides on.
@@ -437,8 +449,9 @@ writes, corrupt-store-safe); run as any non-root UID that owns it. `kanban_event
 returns delivery stats; the store keeps an append-only redacted audit trail of every
 delivery attempt (delivered / retry / dropped). Board resets (delete + recreate restarts
 event ids) are detected when the authoritative board snapshot reports a regressed cursor, then re-baselined with a `kanban.board.resynced` notice — there is
-no upstream gap/reset control event, so this is the only reconciliation available through
-supported APIs.
+no upstream board identity marker. A recreation that catches up beyond the old cursor
+between probes may be undetectable. Older gateways without an authoritative cursor report
+unknown reset-probe status.
 
 ## Development
 
@@ -454,8 +467,8 @@ HERMES_KANBAN_MCP_DOCKER_IMAGE=hermes-kanban-mcp:test uv run pytest -k docker -v
 ### Continuous integration
 
 GitHub Actions, GitHub-hosted runners only, all action revisions pinned by commit SHA.
-Actions run on pushes to `main` only (no pull-request, tag, schedule or dispatch triggers);
-the optional dev channel adds a push to `dev` plus a dev-scoped manual dispatch
+The stable workflow runs on pushes to `main`; the independent dev workflow runs on pushes
+to `dev` plus a dev-scoped manual dispatch
 (`.github/workflows/dev-release.yml`, documented in `docs/release-channels.md`):
 
 - **CI** (push to `main`): runs the pytest suite in a frozen `uv` environment, builds the
@@ -470,10 +483,11 @@ the optional dev channel adds a push to `dev` plus a dev-scoped manual dispatch
   covers the checkout); the CI jobs hold `contents: read` only.
 - **Dev release** (`.github/workflows/dev-release.yml`, push to `dev`): the optional
   development prerelease channel (docs/release-channels.md). Same gate order — classify
-  the CalVer dev tag from the committed package version, run the suite plus the
+  the next CalVer dev tag from remote tags and prepare a metadata-only stamp, run the suite plus the
   installed-wheel suite, build and smoke the `sha-<commit>` candidate on BOTH
   architectures (events contract plus a synthetic-data CRUD and bearer auth-gate smoke),
-  then promote that exact tested digest to `:dev` and the version tag. It never moves
+  then pin that tested commit and image digest to the version, verify the prerelease
+  and advance `:dev`. It never moves
   `:latest` or publishes a stable tag. GITHUB_TOKEN is the only credential used.
 
 The suite runs against a fake Hermes (`tests/fake_hermes.py`) whose routes, response shapes and
@@ -544,131 +558,7 @@ HERMES_AGENT_SRC=/tmp/hermes-agent /tmp/contract-venv/bin/pytest tests/test_cont
 Interactive poking: `npx @modelcontextprotocol/inspector uv run hermes-kanban-mcp` (with `HERMES_URL`
 and `HERMES_TOKEN` exported).
 
-## Getting it into MCPHub (without publishing to PyPI/npm)
+## Deployment
 
-MCPHub supports two kinds of server. A *stdio* server is a `command` plus `args` that MCPHub
-spawns itself, the way you've used `npx`/`uvx`. A *remote* server is one MCPHub reaches by URL
-(`type: streamable-http`). The official `samanhappy/mcphub` image already includes `uv`/`uvx`,
-Python and git. Pick one of the four options below.
-
-### Option A: `uvx` straight from a git repo (closest to what you already do)
-
-`uvx` can install from any git URL, so nothing goes to PyPI. This repo is public at
-<https://github.com/ljohnson20/hermes-kanban-mcp>, so MCPHub needs no credentials to fetch it.
-Always pin a tag (`@v0.2.0`), not `main`: MCPHub runs whatever the ref points to, with your
-Hermes token in its environment. (A private fork also works, but then MCPHub needs a GitHub
-token in the URL.)
-
-Add this to `mcp_settings.json`, or add it in the MCPHub UI as a stdio server:
-
-```json
-{
-  "mcpServers": {
-    "hermes-kanban": {
-      "command": "uvx",
-      "args": ["--from", "git+https://github.com/ljohnson20/hermes-kanban-mcp@v0.2.0", "hermes-kanban-mcp"],
-      "env": {
-        "HERMES_URL": "http://hermes.lan:9120",
-        "HERMES_TOKEN": "${HERMES_TOKEN}",
-        "HERMES_BOARD": "eng-pipeline"
-      }
-    }
-  }
-}
-```
-
-`${HERMES_TOKEN}` is expanded from MCPHub's own environment, so set it on the MCPHub
-container or pod (e.g. from a k8s Secret) instead of writing it into the JSON.
-
-If you enable the LLM tools (`kanban_specify`, `kanban_decompose`, `kanban_estimate`), raise the server's **Timeout** in MCPHub (Runtime & Advanced;
-default 60000 ms) to at least `HERMES_LLM_TIMEOUT` (180 s), e.g. `200000`. Otherwise MCPHub
-gives up before Hermes answers. To limit tools at the source, add `HERMES_KANBAN_TOOLS` or
-`HERMES_KANBAN_EXCLUDE_TOOLS` to the same `env` block.
-
-**Upgrading:** change the tag in the `--from` argument (e.g. `@v0.1.0` → `@v0.2.0`) and save;
-MCPHub restarts the server with the new version. **v0.2.0 adds 42 tools** (complete, delete,
-reclaim, terminate, bulk update, ...). Every agent with a key for this server gets
-them unless you restrict them in the same edit. Either add
-`HERMES_KANBAN_TOOLS=@core` (plus whatever you want to add), or toggle the tools off in MCPHub
-before agents reconnect.
-
-For a **private** repo, the MCPHub container needs git credentials. Use
-`git+https://<token>@github.com/...` with a read-only fine-grained PAT, or `git+ssh://` with a
-mounted deploy key. Mount the uv cache (`/root/.cache/uv`) as a volume so restarts don't
-reinstall the server.
-
-### Option B: mount the source into the MCPHub container (no git remote at all)
-
-Copy or bind-mount this folder into the MCPHub container, e.g. `-v /srv/hermes-kanban-mcp:/opt/hermes-kanban-mcp:ro`
-or a k8s `hostPath`/PVC. Then:
-
-```json
-"hermes-kanban": {
-  "command": "uvx",
-  "args": ["--from", "/opt/hermes-kanban-mcp", "hermes-kanban-mcp"],
-  "env": { "HERMES_URL": "http://hermes.lan:9120", "HERMES_TOKEN": "${HERMES_TOKEN}" }
-}
-```
-
-This is the simplest option, but every update means re-copying files and restarting the server
-in MCPHub. uv caches local-path installs, so add `"--reinstall"` to `args` (or clear the cache)
-after changing the code.
-
-### Option C: run it as its own service and register it by URL (recommended for k3s)
-
-Build the image, push it to your registry, and run it next to MCPHub:
-
-```sh
-docker build -t registry.lan/hermes-kanban-mcp:0.1.0 .
-docker push registry.lan/hermes-kanban-mcp:0.1.0
-docker run -d --name hermes-kanban-mcp -p 8000:8000 \
-  -e HERMES_URL=http://hermes.lan:9120 -e HERMES_TOKEN=... registry.lan/hermes-kanban-mcp:0.1.0
-```
-
-In k3s, use a Deployment with that image, `HERMES_TOKEN` from a Secret, and a ClusterIP Service
-on port 8000. Then register it in MCPHub:
-
-```json
-"hermes-kanban": {
-  "type": "streamable-http",
-  "url": "http://hermes-kanban-mcp.<namespace>.svc.cluster.local:8000/mcp"
-}
-```
-
-With this option the code and its dependencies live in an immutable, versioned image. MCPHub
-doesn't need git credentials or a uv cache, and a crash in this server can't affect MCPHub's
-process.
-
-**Security note:** in streamable-http mode the server has no auth of its own by default: anyone
-who can reach port 8000 can use every enabled tool, including destructive ones. Set
-`HERMES_KANBAN_MCP_ACCESS_TOKEN` (see "Optional MCP-level bearer auth" above) to require a
-bearer on every request. Otherwise keep it on a ClusterIP Service (or a
-private Docker network), don't expose it through an ingress, and let agents connect through
-MCPHub, which enforces bearer auth on `/mcp`.
-
-### Option D: run the prebuilt image from GHCR (no build of your own)
-
-Release tags publish a multi-arch image (`linux/amd64`, `linux/arm64`) to
-`ghcr.io/clsferguson/hermes-kanban-mcp` — `:<version>` per tag and `:latest` for stable
-releases. Pull it and run it next to MCPHub:
-
-```sh
-docker pull ghcr.io/clsferguson/hermes-kanban-mcp:latest
-docker run -d --name hermes-kanban-mcp -p 8000:8000 \
-  -e HERMES_URL=http://hermes.lan:9120 -e HERMES_TOKEN=... \
-  ghcr.io/clsferguson/hermes-kanban-mcp:latest
-```
-
-The image already sets `MCP_TRANSPORT=streamable-http`, `MCP_HOST=0.0.0.0` and
-`MCP_PORT=8000`, so no extra transport flags are needed. Pin a version tag instead of
-`:latest` for reproducible upgrades. Then register it in MCPHub exactly as in Option C;
-the security note above applies here too.
-
-### Connecting agents
-
-Agents connect to MCPHub, not to this server directly:
-
-- `http://<mcphub>:3000/mcp/hermes-kanban` for just this server, or
-- `/mcp/<group>` if you put it in a group,
-
-using an MCPHub bearer key.
+See [deployment](docs/deployment.md) for installation choices, container
+configuration, version pinning and client setup.
