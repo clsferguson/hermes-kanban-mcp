@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.store import SubscriberStore
-from hermes_kanban_mcp.events.tailer import EventTail
+from hermes_kanban_mcp.events.tailer import EventTail, RetainedTail
 
 
 class EventHub:
@@ -29,7 +29,7 @@ class EventHub:
         sender: Optional[Any] = None,
         bridges: Sequence[Any] = (),
         ws_factory: Optional[Callable[[str], Any]] = None,
-        latest_event_fetcher: Optional[Callable[[str], Awaitable[int] | int]] = None,
+        latest_event_fetcher: Optional[Callable[[str], Awaitable[int | RetainedTail | None] | int | RetainedTail | None]] = None,
         default_ttl: float = 3600.0,
         refresh_window: float = 300.0,
         drain_interval: float = 1.0,
@@ -65,7 +65,7 @@ class EventHub:
         self.counters[name] = self.counters.get(name, 0) + amount
 
     def reset_probe_status(self, board: str) -> str:
-        """Operational status of the last authoritative cursor check."""
+        """Operational status of the last cursor evidence check."""
         if self.latest_event_fetcher is None:
             return "not_configured"
         tail = self._tails.get(board)

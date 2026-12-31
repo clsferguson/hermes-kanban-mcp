@@ -698,3 +698,45 @@ async def test_n1_same_subscription_attempt_conflict_is_explicit(tmp_path):
     retry = await _call(_ext(hub, sender=FakeSender()), "events/subscribe",
                         credential=OPS_CRED, **_doc())
     assert retry["id"] == result["id"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retained_max", [0, 2])
+async def test_retention_regression_is_ambiguous_not_a_reset(tmp_path, retained_max):
+    import httpx
+    from hermes_kanban_mcp.client import HermesClient
+    from hermes_kanban_mcp.server import _make_latest_event_fetcher
+    client = HermesClient("http://fixture.invalid", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"latest_event_id": retained_max})))
+    try:
+        store = SubscriberStore(str(tmp_path / "s.json"))
+        hub = _hub(store, latest_event_fetcher=_make_latest_event_fetcher(client))
+        hub._on_batch("default", [_row(250)], 250)
+        tail = hub._tail_for("default")
+        tail._ws_factory = _closing_factory()
+        await asyncio.wait_for(tail.run(_stop_on_sleep(tail)), timeout=3)
+        assert store.board_generation("default") == 1
+        assert store.board_cursor("default") == 250
+        assert hub.reset_probe_status("default") == "reconciliation_required"
+        hub._on_batch("default", [_row(251)], 251)
+        assert store.board_cursor("default") == 251
+        assert store.board_generation("default") == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_retry_exhausted_retained_event_not_complete(tmp_path):
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    hub = _hub(store)
+    hub._on_batch("default", [_row(250), _row(251), _row(252)], 252)
+    ext = _ext(hub, sender=FakeSender())
+    initial = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                          cursor="default:250", **_doc())
+    store.drop(initial["id"], store.pending(initial["id"])[0]["event_id"], 503)
+    retry = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                        cursor="default:250", **_doc())
+    assert retry["truncated"] is False
+    assert retry["replay"] == {"queued": 0, "remaining": 1, "complete": False,
+                               "resumeCursor": "default:250", "unrecoverable": 1,
+                               "reconciliationRequired": True}

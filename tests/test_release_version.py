@@ -307,7 +307,6 @@ def test_read_tag_refs_rejects_bad_and_duplicate_rows(tmp_path):
 
 def test_prepare_candidate_deterministic_metadata_only(tmp_path):
     import subprocess
-    import shutil
 
     def git(root, *args):
         return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
@@ -315,10 +314,17 @@ def test_prepare_candidate_deterministic_metadata_only(tmp_path):
     mod = _load_script()
     first = tmp_path / "first"
     first.mkdir()
-    for name in ("pyproject.toml", "src/hermes_kanban_mcp/__init__.py", "uv.lock"):
-        target = first / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(REPO / name, target)
+    # The dev-only helper must be tested against explicit dev metadata,
+    # independent of the release channel of the checkout running pytest.
+    initial = "2026.12.0.dev1"
+    init = first / "src/hermes_kanban_mcp/__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text(f'__version__ = "{initial}"\n')
+    (first / "pyproject.toml").write_text(
+        f'[project]\nname = "hermes-kanban-mcp"\nversion = "{initial}"\n')
+    (first / "uv.lock").write_text(
+        f'[[package]]\nname = "hermes-kanban-mcp"\nversion = "{initial}"\n'
+        'source = { editable = "." }\n')
     git(first, "init", "-q")
     git(first, "add", ".")
     git(first, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",

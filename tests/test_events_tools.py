@@ -95,7 +95,7 @@ async def test_create_response_carries_events_cursor(hermes, hub):
     from mcp import Client
 
     async with Client(server) as client:
-        is_err, created = await call(client, "kanban_create", {"title": "race-safe"})
+        is_err, created = await call(client, "kanban_create", {"title": "race-safe", "board": "default"})
         assert not is_err
         assert created["events_cursor"] == 0  # empty board log
         # Default build: no events_cursor key at all.
@@ -129,7 +129,7 @@ async def test_create_checkpoint_precedes_immediate_completion(hermes, hub, tool
     http = HermesClient("http://hermes.test", token="secret",
                         transport=httpx.MockTransport(handle))
     async with Client(build_server(http, events=hub)) as client:
-        err, created = await call(client, tool_name, {"title": "fast"})
+        err, created = await call(client, tool_name, {"title": "fast", "board": "default"})
         assert not err, created
         assert created["events_cursor"] == 5
         assert created["events_generation"] == 1
@@ -165,3 +165,31 @@ async def test_meta_discovery_covers_optional_event_tools(hermes, hub):
     async with Client(restricted) as client:
         err, index = await call(client, "kanban_discover", {})
         assert not err and "events" not in index["categories"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_name", ["kanban_create", "kanban_create_task"])
+async def test_implicit_create_never_guesses_monitored_board(hermes, hub, tool_name):
+    import httpx
+    from mcp import Client
+
+    posts = []
+    def handle(request):
+        if request.method == "POST" and request.url.path.endswith("/tasks"):
+            posts.append(request.url.params.get("board"))
+        return hermes._handle(request)
+
+    http = HermesClient("http://hermes.test", token=hermes.token, transport=httpx.MockTransport(handle))
+    async with Client(build_server(http, events=hub)) as client:
+        err, result = await call(client, tool_name, {"title": "implicit"})
+        assert not err, result
+        assert posts == [None]
+        assert not {"events_cursor", "events_board", "events_generation"} & result.keys()
+
+    http = HermesClient("http://hermes.test", token=hermes.token, default_board="default",
+                        transport=httpx.MockTransport(handle))
+    async with Client(build_server(http, events=hub)) as client:
+        err, result = await call(client, tool_name, {"title": "configured"})
+        assert not err, result
+        assert posts == [None, "default"]
+        assert result["events_board"] == "default"

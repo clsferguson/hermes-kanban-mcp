@@ -375,8 +375,8 @@ async def test_fetcher_reads_authoritative_board_snapshot():
     client = HermesClient("http://fixture.invalid/prefix", transport=httpx.MockTransport(handler))
     try:
         fetch = _make_latest_event_fetcher(client)
-        assert await fetch("alpha") == 0
-        assert await fetch("beta") == 250
+        assert (await fetch("alpha")).cursor == 0
+        assert (await fetch("beta")).cursor == 250
         assert len(set(probes)) == 2
     finally:
         await client.aclose()
@@ -429,4 +429,4 @@ def test_main_wires_board_specific_fetcher(monkeypatch, capsys, tmp_path):
     fetcher = captured.get("latest_event_fetcher")
     assert fetcher is not None                  # not dormant in live
     assert list(inspect.signature(fetcher).parameters) == ["board"]
-    assert "reset detection: on" in capsys.readouterr().err
+    assert "retained-tail reconciliation probe: on" in capsys.readouterr().err

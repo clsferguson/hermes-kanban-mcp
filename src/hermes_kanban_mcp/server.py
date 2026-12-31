@@ -33,6 +33,7 @@ from hermes_kanban_mcp import __version__
 from hermes_kanban_mcp.auth import McpAuthConfig
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
 from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.tailer import RetainedTail
 from hermes_kanban_mcp.guides import GUIDES_VERSION, guide_topics, read_guide, register_guide_resources
 from hermes_kanban_mcp.board_views import (
     LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT, SHOW_MAX_EVENTS, SHOW_MAX_SECTION, SHOW_EXPANDABLE,
@@ -220,8 +221,7 @@ def build_server(
             return {}
         configured = tuple(events.boards)
         resolved = board or client.default_board
-        if resolved is None and len(configured) == 1:
-            resolved = configured[0]
+        # Match the actual POST target; an omitted board is resolved by Hermes.
         if resolved not in configured:
             return {}
         return {"events_cursor": events.store.board_cursor(resolved),
@@ -964,17 +964,15 @@ def _env_bool(value: Optional[str], default: bool = False) -> bool:
 # --- entry point ------------------------------------------------------------------------
 
 def _make_latest_event_fetcher(client: HermesClient) -> Callable[[str], Any]:
-    """Read the authoritative, board-wide latest_event_id from GET /board.
+    """Read the retained-row maximum from GET /board, not an allocation high-water.
 
-    The dashboard exposes MAX(task_events.id), including a known zero, even
-    when the board response is tenant-filtered. A unique empty tenant keeps
-    the payload small and avoids joining an older in-flight coalesced board
-    snapshot. Never derive a high-water from a partial WebSocket replay.
-    Older gateways without the field, failures and invalid values are unknown.
+    Retention can decrease MAX(task_events.id), even to zero, without a board
+    reset. Keep this observation distinct from an authoritative allocation
+    cursor so a regression can flag reconciliation without mutating state.
     """
     from uuid import uuid4
 
-    async def fetch_latest(board: str) -> Optional[int]:
+    async def fetch_latest(board: str) -> Optional[RetainedTail]:
         try:
             snapshot = await client.request(
                 "GET", "/board", board=board,
@@ -984,7 +982,7 @@ def _make_latest_event_fetcher(client: HermesClient) -> Callable[[str], Any]:
         except HermesError:
             return None
         value = snapshot.get("latest_event_id") if isinstance(snapshot, dict) else None
-        return value if type(value) is int and value >= 0 else None
+        return RetainedTail(value) if type(value) is int and value >= 0 else None
 
     return fetch_latest
 
@@ -1078,7 +1076,7 @@ def main(argv: Optional[list[str]] = None) -> None:
               file=sys.stderr)
     if events is not None:
         print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}"
-              + ("; reset detection: on" if events.latest_event_fetcher is not None
+              + ("; retained-tail reconciliation probe: on" if events.latest_event_fetcher is not None
                  else "; reset detection: off (no authoritative board cursor provider)"),
               file=sys.stderr)
     if mcp_auth.enabled:

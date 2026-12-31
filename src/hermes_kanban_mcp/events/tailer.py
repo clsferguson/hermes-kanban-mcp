@@ -21,10 +21,18 @@ import asyncio
 import json
 import random
 import urllib.parse
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
 #: Hermes rejects an unknown/archived board slug with close code 1008.
 CLOSE_BOARD_GONE = 1008
+
+
+@dataclass(frozen=True)
+class RetainedTail:
+    """MAX of retained rows; never authoritative evidence of board identity."""
+
+    cursor: int
 
 
 class BoardGone(Exception):
@@ -63,7 +71,7 @@ class EventTail:
         token: Optional[str] = None,
         on_batch: Callable[[list[dict[str, Any]], Optional[int]], Awaitable[None] | None],
         on_reset: Optional[Callable[[int, Optional[int]], Awaitable[None] | None]] = None,
-        latest_event_fetcher: Optional[Callable[[], Awaitable[int] | int]] = None,
+        latest_event_fetcher: Optional[Callable[[], Awaitable[int | RetainedTail | None] | int | RetainedTail | None]] = None,
         ws_factory: Optional[Callable[[str], Any]] = None,
         reset_probe_interval: float = 30.0,
         backoff_base: float = 1.0,
@@ -102,14 +110,10 @@ class EventTail:
 
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            # Live board-reset detection against the real dashboard API
-            # (design §5.4, finding N2): the board's tail query
-            # (latest_event_fetcher) reports ids restarted below the persisted
-            # cursor. Bounded — one query per connection attempt, no polling
-            # loop; an unavailable or incomplete query is "unknown" and the
-            # tail resumes normally. The accepted observation is passed to
-            # ``on_reset`` as the re-baseline evidence: one observation per
-            # committed operation, never discarded and re-fetched.
+            # Bounded source probe. A retained maximum is an advisory hint
+            # only (ordinary GC can decrease it); an injected authoritative
+            # allocation high-water may prove a reset. Unknown or ambiguous
+            # evidence preserves the existing cursor and generation.
             if self.since and self.latest_event_fetcher is not None:
                 latest = await self._fetch_latest()
                 if latest is not None and latest >= 0 and self.since > latest:
@@ -126,8 +130,7 @@ class EventTail:
                         try:
                             if self.since and self.latest_event_fetcher is not None:
                                 # The real router sends no empty batches. A bounded
-                                # idle receive is the opportunity to check whether
-                                # an established board's high-water has regressed.
+                                # idle receive is an opportunity to check source evidence.
                                 raw = await asyncio.wait_for(
                                     ws.recv(), timeout=self.reset_probe_interval)
                             else:
@@ -193,12 +196,21 @@ class EventTail:
             latest = self.latest_event_fetcher()
             if asyncio.iscoroutine(latest):
                 latest = await latest
+            if isinstance(latest, RetainedTail):
+                if self.since is not None and latest.cursor < self.since:
+                    self.last_probe = "reconciliation_required"
+                elif self.last_probe != "reconciliation_required":
+                    self.last_probe = "retained_only"
+                return None
+            # An injected integer provider must supply an allocation high-water,
+            # not MAX(retained rows). Zero is a valid authoritative observation.
             if type(latest) is int and latest >= 0:
                 self.last_probe = "known"
                 return latest
         except Exception:
             pass
-        self.last_probe = "unknown"
+        if self.last_probe != "reconciliation_required":
+            self.last_probe = "unknown"
         return None
 
     async def _reset_evidence(self) -> Optional[int]:
