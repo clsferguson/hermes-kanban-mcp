@@ -635,13 +635,22 @@ each RED on the baseline). No provider integration, no live-system change.
   and acknowledged deliveries accounted for; deduplicated) and reports an
   explicit `replay` summary `{queued, remaining, complete, resumeCursor}`.
   An over-capacity replay is never claimed complete; `resumeCursor` is a
-  usable bounded continuation (re-subscribe from it after draining). The
-  finite live outbox bound (`OUTBOX_MAX` drop-and-audit backstop) is
-  preserved. A retained terminal drop counts toward `remaining`, adds
-  `unrecoverable` and `reconciliationRequired: true`, and prevents the continuation
-  cursor advancing past the gap; inspect canonical task state rather than treating
-  retry exhaustion as successful delivery. `complete` means represented by active
-  or acknowledged delivery state, not that all queued events have been acknowledged.
+  bounded continuation when capacity is drainable. The finite live outbox
+  bound (`OUTBOX_MAX` drop-and-audit backstop) is preserved. Terminal records
+  keep their physical slots until eviction or authorized revocation; replay
+  neither evicts active items nor resets terminal retry budgets automatically.
+  Retained terminal losses anywhere in the subscription add `terminalSlots`
+  and `reconciliationRequired: true`, even before the requested continuation.
+  A dropped match within the requested page also counts toward `remaining`
+  and `unrecoverable`, blocking cursor advancement past that gap.
+  `terminalCapacityBlocked: true` identifies a full terminal-only queue with
+  unresolved matches; waiting cannot free slots. Repair the receiver, reconcile
+  canonical task state and retain the last confirmed cursor. The authorized
+  owner can then explicitly unsubscribe/re-subscribe from that checkpoint
+  (revocation discards queued items, so account for any active deliveries).
+  A retention gap must be reconciled against current state. `complete` describes
+  the requested replay window, not confirmed delivery or absence of earlier
+  loss. The top-level `cursor` is the current source tail, not the continuation.
 
 Known limitations (unchanged scope): single-server-process store (no
 multi-writer coordination, no crash-fsync proof across machine loss);

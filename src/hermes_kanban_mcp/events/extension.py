@@ -32,9 +32,9 @@ Wire methods (documented contract):
   from a ``board:row`` position: the retained window strictly newer than the
   cursor replays into the outbox (deduplicated) within the finite remaining
   capacity; ``replay`` reports ``{queued, remaining, complete, resumeCursor}``
-  so an over-capacity replay is explicitly partial with a usable continuation
-  (finding N4), never claimed complete. The returned ``cursor`` is the current
-  tail, and ``truncated`` explicitly flags a requested position outside the
+  so an over-capacity replay is explicitly partial (finding N4).
+  Retained terminal drops require reconciliation, including when they precede
+  the requested continuation. The returned ``cursor`` is the current tail, and ``truncated`` explicitly flags a requested position outside the
   retained window (evicted history, ahead of the tail — board-reset aware — or
   another board); a malformed cursor is INVALID_PARAMS. Nothing is silently
   lost.
@@ -585,13 +585,20 @@ class KanbanEventsExtension(Extension):
         pending rows, retry state and acknowledged deliveries accounted for,
         deduplicated. A replay exceeding capacity is explicitly PARTIAL: the
         ``complete`` flag is never claimed true while matches remain, and
-        ``resumeCursor`` is a usable bounded continuation (re-subscribe from it
-        to replay the deferred backlog). Out-of-window positions are flagged
+        ``resumeCursor`` is the continuation for drainable backlog, not an
+        acknowledgement. Retained terminal loss anywhere in the outbox is
+        reported separately; a terminal-only full queue cannot be drained.
+        Out-of-window positions are flagged
         ``truncated`` by :meth:`_resume_position`."""
         board, row = resume
         page = self.hub.store.poll(board, since=row, scope=record.scope,
                                    limit=POLL_LOG_MAX)
         capacity, known, dropped = self.hub.store.replay_inventory(record.id)
+        # Terminal entries intentionally retain their finite slots until
+        # eviction or an authorized subscription reset. Their loss is relevant
+        # even when the caller's continuation already advanced past them.
+        terminal_slots = len(dropped)
+        terminal_only_full = capacity == 0 and self.hub.store.outbox_pending_count(record.id) == 0
         queued = 0
         remaining = 0
         unrecoverable = 0
@@ -627,8 +634,11 @@ class KanbanEventsExtension(Extension):
             "remaining": remaining,
             "complete": remaining == 0,
             "resumeCursor": f"{board}:{resume_cursor}",
-            **({"unrecoverable": unrecoverable,
-                "reconciliationRequired": True} if unrecoverable else {}),
+            **({"unrecoverable": unrecoverable} if unrecoverable else {}),
+            **({"terminalSlots": terminal_slots,
+                "reconciliationRequired": True} if terminal_slots else {}),
+            **({"terminalCapacityBlocked": True}
+               if remaining and terminal_only_full else {}),
         }
 
 

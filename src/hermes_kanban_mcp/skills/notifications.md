@@ -56,11 +56,20 @@ callable Kanban tools.
 6. Re-register with the saved native subscription cursor when recovering a
    delivery gap. The server can replay matching events newer than a retained
    cursor within the finite outbox capacity. The refresh result's `replay`
-   block reports `queued`, `remaining`, `complete` and `resumeCursor`: a
-   `complete: false` replay is explicitly partial — continue by
-   re-subscribing from `resumeCursor` after draining deliveries. If the
-   returned grant says `truncated`, reconcile against current card state and
-   resume from the returned position. A successful refresh verifies the
+   block reports `queued`, `remaining`, `complete` and `resumeCursor`.
+   The top-level `cursor` is the source tail, not an acknowledgement; a replay
+   continuation accounts for queued or acknowledged matches, not confirmed
+   delivery. For a drainable partial replay, re-subscribe from
+   `replay.resumeCursor` after draining. Check `reconciliationRequired` even
+   if `complete: true` or `truncated: false`: `terminalSlots` counts retained
+   terminal losses, and `unrecoverable` counts those in the requested page.
+   `terminalCapacityBlocked: true` means waiting to drain cannot free capacity.
+   Repair the receiver, reconcile canonical card state and retain the last
+   confirmed cursor. For a terminal-only stall, the authorized owner may
+   explicitly unsubscribe and re-subscribe from that confirmed cursor; revoke
+   discards queued items, so account for active deliveries before resetting.
+   If history is truncated, reconcile canonical state before selecting a new
+   baseline; do not jump to the top-level tail blindly. A successful refresh verifies the
    endpoint before replacing the grant; an unsubscribe landing during
    verification stays revoked. Failed or cancelled verification changes
    nothing: a previously valid grant and secret are preserved and concurrent
@@ -74,8 +83,14 @@ callable Kanban tools.
   returns the same envelope shape. Save both `next_cursor` and `generation` per board and pass them on the next poll; deduplicate
   on `eventId` and respect `nextPollMs`. A create response can include
   `events_cursor` when events are enabled.
-- If `truncated` is true or `kanban.board.resynced` arrives, reconcile against
-  the current board and resume from the new baseline. Every poll result also
+- Check `reset_probe_status` in event list and poll responses even when
+  `truncated` is false. `reconciliation_required` means the dashboard retained
+  maximum decreased, not that recreation is proven. Inspect canonical board
+  and card state; have an administrator independently confirm board identity
+  before coordinating an offline rebaseline. Do not wait for automatic
+  production resync or discard state based on retention alone.
+- If `truncated` is true or an authoritative `kanban.board.resynced` arrives,
+  reconcile against the current board and resume from the confirmed baseline. Every poll result also
   carries the board `generation`: a stale cursor above the current tail after
   a reset or a mismatched generation is reported `truncated` independently of your filters, and each
   committed reset has a distinct generation-scoped notice id, so deduplicating

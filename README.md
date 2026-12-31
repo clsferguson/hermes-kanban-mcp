@@ -409,8 +409,16 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   the same URL+scope; each stops its own). `ttlMs` zero/negative/oversized (>30 days) is an
   explicit `-32602`; `cursor` replays the retained window strictly newer than the position
   (deduplicated), returns the current tail, and sets `truncated: true` for any position
-  outside the retained window. Replay is capacity-bounded; continue partial replay with
-  the returned `replay.resumeCursor` after draining, and reconcile current state on a gap.
+  outside the retained window. The top-level `cursor` is the source tail, not proof
+  of delivery. Use `replay.resumeCursor` for drainable partial replay; do not advance
+  past unresolved losses. `replay.reconciliationRequired` flags retained terminal
+  losses (including before the requested cursor); `terminalSlots` counts them,
+  `unrecoverable` counts losses within the requested page, and
+  `terminalCapacityBlocked` means draining cannot free the full terminal-only queue.
+  For that stall, repair the receiver, reconcile canonical card state, preserve the last
+  confirmed cursor, and have the authorized owner explicitly unsubscribe/re-subscribe
+  from that cursor. Revocation discards queued items; do not reset a subscription with
+  still-active deliveries without accounting for them. Reconcile retention gaps directly.
   Delivery is webhook-only (ChatGPT supports no poll/stream control events): HTTPS-only
   callbacks, fresh single-use challenge verification (`msg_verification_*` webhook ids,
   `X-MCP-Subscription-Id` correlation header), Standard Webhooks HMAC-SHA256 signatures with
@@ -433,8 +441,9 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   guessed. The dashboard retained-row maximum cannot prove recreation; if event state
   reports `reset_probe_status: reconciliation_required`, verify affected cards directly
   through Kanban and have an administrator confirm the board identity before rebasing.
-  Native replay with `reconciliationRequired: true` contains terminal undelivered rows;
-  reconcile those tasks directly rather than advancing past them.
+  Native replay with `reconciliationRequired: true` reports retained terminal
+  undelivered rows, even if the current page is complete; reconcile those tasks
+  directly rather than treating a cursor as proof of delivery.
 - Provider-specific bridges are roadmap items, not bundled production adapters. The
   in-process bridge protocol has a recording implementation for tests; use the generic
   webhook or polling interface for interoperability today.
@@ -453,11 +462,14 @@ no auto-approve — a wake is a notification the harness decides on.
 Mount one volume at `HERMES_KANBAN_EVENTS_STATE_DIR` (single JSON store, mode 0600, atomic
 writes, corrupt-store-safe); run as any non-root UID that owns it. `kanban_events_list`
 returns delivery stats; the store keeps an append-only redacted audit trail of every
-delivery attempt (delivered / retry / dropped). Board resets (delete + recreate restarts
-event ids) are detected when the authoritative board snapshot reports a regressed cursor, then re-baselined with a `kanban.board.resynced` notice — there is
-no upstream board identity marker. A recreation that catches up beyond the old cursor
-between probes may be undetectable. Older gateways without an authoritative cursor report
-unknown reset-probe status.
+delivery attempt (delivered / retry / dropped). The production dashboard snapshot
+reports the retained-row maximum, not an authoritative allocation cursor or board
+identity. A decrease (including zero) sets `reset_probe_status: reconciliation_required`
+without changing the cursor or generation, even if polling reports `truncated: false`.
+Check canonical board/card state and have an administrator confirm recreation before
+a controlled offline rebaseline; do not wait for an automatic resync notice.
+Only authoritative evidence can trigger automatic rebaseline. A recreation that catches
+up between probes may be undetectable; missing/invalid snapshots report unknown.
 
 ## Development
 
