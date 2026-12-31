@@ -221,11 +221,17 @@ the server never guesses it. Model-supplied "caller id" arguments are data, neve
 - **Disconnect/restart**: resume with persisted `since=<cursor>`; Hermes replays `id > since`
   in 200-row batches; consumers dedup by `eventId` (at-least-once).
 - **Board reset** (delete+recreate): ids restart; a stale cursor may exceed the new tail.
-  Detection: if a replay returns zero rows while `cursor > 0` and the tail query says the table
-  is empty/smaller, treat as reset → re-baseline: snapshot current tasks via the existing read
-  tools, then subscribe at tail, and emit one `kanban.board.resynced` notice to webhook
-  subscribers. There is **no upstream gap/reset control event** — documented as an upstream gap;
-  this is the only safe reconciliation available through supported APIs.
+  Detection: the board-scoped dashboard snapshot `GET /board` exposes the
+  board-wide `latest_event_id`. Compare this authoritative value before
+  reconnect and during bounded idle checks; a lower value triggers an atomic
+  generation reset and re-baseline, plus one `kanban.board.resynced` notice.
+  A known zero is valid. Missing/invalid snapshots and request failures are
+  unknown, never evidence of reset. The query uses a compact, empty tenant
+  filter with a unique probe key, keeping card payloads small and avoiding
+  joining an older in-flight snapshot. WebSocket replay silence and partial
+  pages are not authoritative. There is no upstream board identity marker, so
+  a reset that catches up beyond the old cursor between checks cannot be
+  identified by the cursor alone. Consumers reconcile current tasks on a gap.
 - **Create-vs-subscribe race**: `kanban_create`/`kanban_create_task` responses include the
   board tail cursor at creation time (sourced MCP-side from the live EventTail's last
   persisted cursor — no Hermes route change, so no conflict with the CreateTaskBody fork
@@ -583,7 +589,9 @@ each RED on the baseline). No provider integration, no live-system change.
   stage_upsert`/`commit_staged`/`discard_staged`) instead of opening a
   store-wide batch across the awaited HTTPS challenge. Concurrent independent
   writes (other grants, revokes, ingest batches, drains) commit immediately
-  and are never rolled back by a failed refresh. A rejected or cancelled
+  and are never rolled back by a failed refresh. One reservation per subscription
+  identity permits an exact-attempt commit/discard; an overlapping refresh returns
+  a retryable subscription-in-progress error instead of replacing the reservation. A rejected or cancelled
   verification discards only the staged copy: no active record, the previous
   good grant/secret intact, the prospective credential never exposed.
   Documented revoke ordering: an unsubscribe landing during verification marks
@@ -591,22 +599,21 @@ each RED on the baseline). No provider integration, no live-system change.
   unverified delivery). The verified grant and its bounded replay commit in
   ONE atomic batch, so a commit failure propagates before the RPC reports
   success and nothing lands half-way.
-- **N2 source reset detection.** The production tail probe
-  (`_make_latest_event_fetcher`) returns a tail only when it observed at
-  least one batch: socket silence before the first batch is an unknown tail
-  (`None`), never an authoritative zero, so a quiet feed cannot rebase an
-  unchanged board. The tail passes its single accepted observation to
-  `on_reset(previous_cursor, observed_tail)`; the hub re-bases at that
-  observation instead of discarding it and re-fetching. A committed reset to
-  zero is a KNOWN zero: `SubscriberStore.resume_cursor` resumes at `0`
-  (replay every restarted id) instead of tail-only `None`.
-- **N3 client generation recovery.** Every poll result carries the board
-  `generation`; a cursor above the current tail (dead generation after a
-  reset) is reported `truncated` independently of the application event
-  filter. Resync notices get generation-scoped identities
-  (`hbkmcp:<board>:g<gen>:resync:<cursor>`), so successive genuine resets from
-  the same row id are distinct stable events and a deduplicating consumer
-  sees every reset.
+- **N2 source reset detection.** The production probe reads the board-wide
+  authoritative cursor from `GET /board`, never a partial stream. It observes
+  idle established sockets as well as reconnects. Missing or invalid
+  values stay unknown (visible as `reset_probe_status` in event state).
+  The accepted observation is passed directly into the atomic reset, including
+  a known zero. Older gateways without this field remain conservative.
+- **N3 client generation recovery.** Save and pass the returned `generation`
+  with `next_cursor`. A generation mismatch or dead-generation cursor above
+  the current tail reports a gap and resumes the retained current-generation
+  rows. A resync notice has a stable generation-specific event identity,
+  a previous cursor and a new baseline, and never advances ordinary row
+  pagination. Each poll can return up to the requested row limit plus one
+  matching control notice. Legacy pollers that omit generation may see that
+  notice repeatedly; deduplicate by `eventId`. Old stored resync records are
+  recognized by their event type, not their obsolete numeric cursor.
 - **N4 native bounded replay.** The retained-window replay enqueues within
   the finite remaining outbox capacity (existing pending rows, retry state
   and acknowledged deliveries accounted for; deduplicated) and reports an
@@ -618,7 +625,6 @@ each RED on the baseline). No provider integration, no live-system change.
 
 Known limitations (unchanged scope): single-server-process store (no
 multi-writer coordination, no crash-fsync proof across machine loss);
-concurrent refreshes of one subscription are last-stage-wins at commit;
-reset-to-empty detection stays conservative (no upstream identity marker —
-the poll `truncated`/`generation` contract is the explicit reconciliation
-signal); at-least-once delivery within retention, not exactly-once.
+overlapping same-identity refreshes receive an explicit retryable conflict;
+board reset detection requires the authoritative snapshot to show a lower
+cursor (no upstream identity marker); at-least-once delivery within retention, not exactly-once.

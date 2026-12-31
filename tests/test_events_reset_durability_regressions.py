@@ -171,21 +171,28 @@ def test_board_reset_generation_ids_collision_free(tmp_path):
 
 
 def test_board_reset_poll_has_no_stale_history_ambiguity(tmp_path):
-    """After a reset, poll returns exactly the new generation: a stale
-    old-generation cursor matches only the resync boundary, and the full
-    window walks the new generation ascending."""
-    path = str(tmp_path / "s.json")
-    store = SubscriberStore(path)
+    """A stale cursor signals a gap and walks current retained rows."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
     hub = _hub(store, latest_event_fetcher=lambda _board: 5)
     hub.feed_rows("default", [_row(i) for i in range(1, 12)])
     asyncio.run(hub._on_reset("default", 11))
-    hub.feed_rows("default", [_row(i) for i in range(1, 6)])
-    res = store.poll("default", 7, SubscriptionScope(), limit=50)
-    assert [e["data"]["cursor"] for e in res["events"]] == [11]  # only the resync notice
-    assert res["next_cursor"] == 11                # stable: never moves backwards
-    res0 = store.poll("default", 0, SubscriptionScope(), limit=50)
-    assert [e["data"]["cursor"] for e in res0["events"]] == [1, 2, 3, 4, 5, 11]
-    assert res0["retained"] == 6
+    hub.feed_rows("default", [_row(i) for i in range(6, 9)])
+    res = store.poll("default", 11, SubscriptionScope(), limit=1, generation=1)
+    assert res["truncated"] is True
+    assert res["generation"] == 2
+    assert res["events"][0]["name"] == "kanban.board.resynced"
+    assert res["events"][0]["data"]["previous_cursor"] == 11
+    assert res["events"][0]["data"]["cursor"] == 5
+    assert res["events"][1]["data"]["cursor"] == 6
+    assert res["next_cursor"] == 6
+    res2 = store.poll("default", res["next_cursor"], SubscriptionScope(), limit=1,
+                      generation=res["generation"])
+    assert [e["data"]["cursor"] for e in res2["events"]] == [7]
+    assert res2["next_cursor"] == 7
+    res3 = store.poll("default", 2, SubscriptionScope(), limit=1, generation=1)
+    assert res3["truncated"] is True  # overlapping dead-generation row ids
+    assert res3["next_cursor"] == 6
+    assert store.oldest_cursor("default") == 6
 
 
 def test_reset_batch_is_atomic(tmp_path):
@@ -353,56 +360,45 @@ async def test_live_reset_recovery_recreated_board(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_fetcher_tail_query_over_real_ws():
-    """The production fetcher: replay the board from id 0 over the real
-    websockets protocol until the stream goes idle; the last batch cursor is
-    the board's current tail."""
-    websockets = pytest.importorskip("websockets")
+async def test_fetcher_reads_authoritative_board_snapshot():
+    import httpx
+    from hermes_kanban_mcp.client import HermesClient
     from hermes_kanban_mcp.server import _make_latest_event_fetcher
 
-    async def handler(ws):
-        for i in (1, 2, 3, 4):
-            await ws.send(json.dumps({"events": [{"id": i}], "cursor": i}))
-        try:
-            async for _ in ws:      # hold open until the client disconnects
-                pass
-        except Exception:
-            pass
+    probes = []
+    async def handler(request):
+        assert request.url.path == "/prefix/api/plugins/kanban/board"
+        assert request.url.params["cards"] == "compact"
+        probes.append(request.url.params["tenant"])
+        return httpx.Response(200, json={"latest_event_id": 0 if request.url.params["board"] == "alpha" else 250})
 
-    server = await websockets.serve(handler, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    fetch = _make_latest_event_fetcher(f"http://127.0.0.1:{port}", None,
-                                      idle_seconds=0.6, max_seconds=3.0)
-    assert fetch is not None
-    assert await fetch("default") == 4
-    server.close()
-    await asyncio.wait_for(server.wait_closed(), timeout=3)
+    client = HermesClient("http://fixture.invalid/prefix", transport=httpx.MockTransport(handler))
+    try:
+        fetch = _make_latest_event_fetcher(client)
+        assert await fetch("alpha") == 0
+        assert await fetch("beta") == 250
+        assert len(set(probes)) == 2
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.anyio
-async def test_fetcher_incomplete_replay_is_unknown():
-    """A replay that never goes idle within the cap returns None (unknown
-    tail) — it must never force a false reset from a partial high-water."""
-    websockets = pytest.importorskip("websockets")
+@pytest.mark.parametrize("status,payload", [
+    (200, {}), (200, {"latest_event_id": True}),
+    (200, {"latest_event_id": "200"}), (200, {"latest_event_id": -1}),
+    (503, {"detail": "unavailable"}),
+])
+async def test_fetcher_missing_or_invalid_snapshot_is_unknown(status, payload):
+    import httpx
+    from hermes_kanban_mcp.client import HermesClient
     from hermes_kanban_mcp.server import _make_latest_event_fetcher
 
-    async def handler(ws):
-        i = 0
-        try:
-            while True:
-                i += 1
-                await ws.send(json.dumps({"events": [{"id": i}], "cursor": i}))
-                await asyncio.sleep(0.05)
-        except Exception:
-            pass
-
-    server = await websockets.serve(handler, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    fetch = _make_latest_event_fetcher(f"http://127.0.0.1:{port}", None,
-                                      idle_seconds=1.0, max_seconds=0.4)
-    assert await fetch("default") is None
-    server.close()
-    await asyncio.wait_for(server.wait_closed(), timeout=3)
+    client = HermesClient("http://fixture.invalid", transport=httpx.MockTransport(
+        lambda request: httpx.Response(status, json=payload)))
+    try:
+        assert await _make_latest_event_fetcher(client)("default") is None
+    finally:
+        await client.aclose()
 
 
 # --- production wiring ----------------------------------------------------------

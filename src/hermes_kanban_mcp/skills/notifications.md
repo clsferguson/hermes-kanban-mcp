@@ -71,14 +71,16 @@ callable Kanban tools.
 - `kanban_events_list` reports the event catalog, feed cursor, redacted
   subscriptions and delivery counters.
 - `kanban_events_poll(board=..., since=..., task_id=..., event_types=...)`
-  returns the same envelope shape. Save `next_cursor` per board, deduplicate
+  returns the same envelope shape. Save both `next_cursor` and `generation` per board and pass them on the next poll; deduplicate
   on `eventId` and respect `nextPollMs`. A create response can include
   `events_cursor` when events are enabled.
 - If `truncated` is true or `kanban.board.resynced` arrives, reconcile against
   the current board and resume from the new baseline. Every poll result also
   carries the board `generation`: a stale cursor above the current tail after
-  a reset is reported `truncated` independently of your filters, and each
+  a reset or a mismatched generation is reported `truncated` independently of your filters, and each
   committed reset has a distinct generation-scoped notice id, so deduplicating
-  consumers see every reset.
+  consumers see every reset. Resync notices do not advance the ordinary row cursor;
+  a page may include one control notice beyond its row limit. Older clients
+  omitting generation may receive duplicate notices; deduplication is required.
 Events are off by default. Home-channel notifications and canonical card reads
 remain available according to operator policy.

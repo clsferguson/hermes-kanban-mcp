@@ -140,6 +140,10 @@ class Subscriber:
         return secrets
 
 
+class SubscriptionBusy(Exception):
+    """Another grant attempt owns this subscription's pending reservation."""
+
+
 class SubscriberStore:
     """Durable JSON state. All methods are synchronous; the file is small and
     writes are atomic, which is sufficient for one MCP server process."""
@@ -283,6 +287,8 @@ class SubscriberStore:
         scope = scope or SubscriptionScope()
         now = time.time()
         sid = self.subscriber_id(principal, delivery, callback_url, scope)
+        if sid in self._provisional:
+            raise SubscriptionBusy("subscription refresh already in progress")
         existing = self._subscribers.get(sid)
         if existing is not None:
             # Idempotent re-subscribe: refresh the grant, keep the record.
@@ -331,6 +337,8 @@ class SubscriberStore:
         scope = scope or SubscriptionScope()
         now = time.time()
         sid = self.subscriber_id(principal, delivery, callback_url, scope)
+        if sid in self._provisional:
+            raise SubscriptionBusy("subscription refresh already in progress")
         existing = self._subscribers.get(sid)
         if existing is not None:
             candidate = copy.deepcopy(existing)
@@ -359,19 +367,13 @@ class SubscriberStore:
         self._provisional[sid] = candidate
         return candidate
 
-    def commit_staged(self, sid: str) -> Subscriber:
-        """Promote a verified staged record (the N1 commit boundary): apply the
-        intended grant to the live record. Revision check — documented revoke
-        ordering: an unsubscribe that landed during the await marked the staged
-        copy revoked and commits revoked (no unverified delivery); secret
-        rotation is re-derived against the live record's current secret so a
-        concurrent rotation is preserved."""
-        candidate = self._provisional.pop(sid, None)
+    def commit_staged(self, candidate: Subscriber) -> Subscriber:
+        """Commit precisely the reserved attempt that passed its challenge."""
+        sid = candidate.id
+        if self._provisional.get(sid) is not candidate:
+            raise SubscriptionBusy("subscription grant reservation no longer matches")
+        del self._provisional[sid]
         live = self._subscribers.get(sid)
-        if candidate is None:
-            if live is None:
-                raise KeyError(sid)
-            return live  # superseded by a concurrent refresh of the same id
         if live is None:
             self._subscribers[sid] = candidate
             return candidate
@@ -387,10 +389,10 @@ class SubscriberStore:
         live.callback_url = candidate.callback_url or live.callback_url
         return live
 
-    def discard_staged(self, sid: str) -> None:
-        """Drop a staged record after a rejected or cancelled verification:
-        live state was never touched, so nothing else rolls back."""
-        self._provisional.pop(sid, None)
+    def discard_staged(self, candidate: Subscriber) -> None:
+        """Release only the reservation owned by this exact attempt."""
+        if self._provisional.get(candidate.id) is candidate:
+            del self._provisional[candidate.id]
 
     def find(self, *, delivery: str, callback_url: Optional[str],
              scope: Optional[SubscriptionScope] = None) -> Optional[Subscriber]:
@@ -430,6 +432,8 @@ class SubscriberStore:
         return True
 
     def rotate_secret(self, sid: str) -> Optional[str]:
+        if sid in self._provisional:
+            raise SubscriptionBusy("subscription refresh already in progress")
         record = self._subscribers.get(sid)
         if record is None or record.delivery != "webhook":
             return None
@@ -468,11 +472,19 @@ class SubscriberStore:
     def board_generation(self, board: str) -> int:
         """Durable per-board reset generation: bumped on every reset so
         recreated-board row ids produce collision-free event ids."""
-        return int(self._board_entry(board).get("generation", 1))
+        return int(self._boards.get(board, {}).get("generation", 1))
+
+    @staticmethod
+    def _row_cursor(envelope: dict[str, Any]) -> Optional[int]:
+        """A resync is control metadata, never an ordinary upstream row."""
+        if envelope.get("name") == "kanban.board.resynced":
+            return None
+        cursor = (envelope.get("data") or {}).get("cursor")
+        return cursor if type(cursor) is int else None
 
     def record_board_event(self, board: str, envelope: dict[str, Any]) -> int:
         entry = self._board_entry(board)
-        row_cursor = (envelope.get("data") or {}).get("cursor")
+        row_cursor = self._row_cursor(envelope)
         if any(item.get("eventId") == envelope["eventId"] for item in entry["events"]):
             # Replay idempotence (at-least-once): an identical row is already
             # retained; only the high-water cursor may still move forward.
@@ -527,50 +539,53 @@ class SubscriberStore:
         return entry["cursor"]
 
     def poll(self, board: str, since: Optional[int], scope: SubscriptionScope,
-             limit: int = 50) -> dict[str, Any]:
-        """Cursor-based read for poll clients. Returns matching envelopes with
-        ``next_cursor`` and ``truncated`` when the cursor fell outside the
-        retained window (SEP-3415-style semantics, design §5.4).
+             limit: int = 50, generation: Optional[int] = None) -> dict[str, Any]:
+        """Page ordinary upstream rows, plus at most one resync control notice.
 
-        Paging contract: ascending resume. ``next_cursor`` is the cursor of
-        the last returned event, so repeated polls with ``since=next_cursor``
-        walk every match exactly once — scope-filtered pages never skip
-        later matches and never jump to the board high-water. An empty page
-        advances past already-scanned (filtered) candidates. ``truncated`` is
-        informational: the cursor fell before the retained window, so rows
-        older than ``oldest`` may have been evicted; resume still walks the
-        retained window ascending (nothing retained is skipped)."""
+        A control notice is retained and delivered, but never advances a row
+        cursor or consumes a row slot. On a generation mismatch or a cursor
+        ahead of the tail, restart from the retained current generation and
+        explicitly flag the gap. Legacy callers can omit generation; they
+        may receive the same control notice on successive pages and should
+        deduplicate by eventId. Pass the returned generation on later polls.
+        """
         from hermes_kanban_mcp.events.filters import matches
 
         entry = self._boards.get(board, {"events": [], "cursor": 0})
         events = entry["events"]
-        row_cursors = [(e.get("data") or {}).get("cursor") for e in events]
-        int_cursors = [c for c in row_cursors if isinstance(c, int)]
-        oldest = min(int_cursors) if int_cursors else None
-        truncated = bool(since is not None and oldest is not None and since < oldest)
-        if not truncated and since is not None:
-            # Finding N3: a cursor above the current tail (a dead generation
-            # after a committed reset) is an explicit gap signal, reported
-            # independently of the application event filter.
-            tail = entry.get("cursor", 0)
-            truncated = bool(isinstance(tail, int) and since > tail)
-        candidates = [e for e in events
-                      if isinstance((e.get("data") or {}).get("cursor"), int)
-                      and (since is None or e["data"]["cursor"] > since)]
-        candidates.sort(key=lambda e: e["data"]["cursor"])
-        matched = [e for e in candidates if matches(scope, e)]
+        current_generation = int(entry.get("generation", 1))
+        tail = entry["cursor"]
+        rows = [(cursor, event) for event in events
+                if (cursor := self._row_cursor(event)) is not None]
+        oldest = min((cursor for cursor, _ in rows), default=None)
+        generation_changed = generation is not None and generation != current_generation
+        ahead = since is not None and since > tail
+        reset_gap = generation_changed or (ahead and generation is None and current_generation > 1)
+        effective_since = None if reset_gap else since
+        truncated = ahead or reset_gap or (
+            since is not None and oldest is not None and since < oldest
+        )
+        candidates = sorted(
+            ((cursor, event) for cursor, event in rows
+             if effective_since is None or cursor > effective_since),
+            key=lambda pair: pair[0],
+        )
+        matched = [(cursor, event) for cursor, event in candidates if matches(scope, event)]
         page = matched[:limit]
         if page:
-            next_cursor = page[-1]["data"]["cursor"]
+            next_cursor = page[-1][0]
         elif candidates:
-            next_cursor = max(e["data"]["cursor"] for e in candidates)  # filtered rows scanned
-        elif since is not None:
-            next_cursor = max(since, entry["cursor"])  # stable: never move backwards
+            next_cursor = candidates[-1][0]
         else:
-            next_cursor = entry["cursor"]
-        return {"events": page, "next_cursor": next_cursor, "truncated": truncated,
-                "generation": int(entry.get("generation", 1)),
-                "matched_total": len(matched),
+            next_cursor = tail
+        controls = []
+        if generation is None or reset_gap or since is None:
+            controls = [event for event in events
+                        if event.get("name") == "kanban.board.resynced" and matches(scope, event)][-1:]
+        return {"events": controls + [event for _, event in page],
+                "next_cursor": next_cursor, "truncated": truncated,
+                "generation": current_generation,
+                "matched_total": len(matched) + len(controls),
                 "retained": len(events), "nextPollMs": 1000}
 
     def board_cursor(self, board: str) -> int:
@@ -594,9 +609,9 @@ class SubscriberStore:
 
     def oldest_cursor(self, board: str) -> Optional[int]:
         """Oldest retained row id for ``board`` (None when the log is empty)."""
-        cursors = [(entry.get("data") or {}).get("cursor")
+        cursors = [self._row_cursor(entry)
                    for entry in (self._boards.get(board, {}).get("events") or [])]
-        ints = [c for c in cursors if isinstance(c, int)]
+        ints = [c for c in cursors if c is not None]
         return min(ints) if ints else None
 
     # --- outbox (webhook delivery) -----------------------------------------
@@ -623,6 +638,17 @@ class SubscriberStore:
             self.audit(sid, dropped["event_id"], "dropped_overflow", None, dropped["attempts"])
         self.save()
         return True
+
+    def replay_inventory(self, sid: str) -> tuple[int, set[str]]:
+        """Remaining physical slots and event ids already represented in delivery state.
+
+        Dropped entries remain represented until normal queue eviction; replay
+        must not evict an active item just because a dropped slot is present.
+        """
+        queue = self._outbox.get(sid, [])
+        known = {item["event_id"] for item in queue}
+        known.update(self._delivered.get(sid, ()))
+        return max(0, OUTBOX_MAX - len(queue)), known
 
     def outbox_pending_count(self, sid: str) -> int:
         """Undelivered queue size (including retry-scheduled items): the

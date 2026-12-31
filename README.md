@@ -172,7 +172,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 | Tool | Hermes route | Kind | What it does |
 | --- | --- | --- | --- |
 | `kanban_events_list` | `WS /events` (internal tail) | read-only | Catalog of normalized event types plus feed state: configured boards, tail cursor, redacted subscriptions, delivery stats. |
-| `kanban_events_poll` | `WS /events` (internal tail) | read-only | Cursor-based event polling for clients without native MCP events. Same envelopes as webhook delivery; dedup on `eventId`; advance with `next_cursor`; `truncated: true` means the cursor fell outside the retained window. |
+| `kanban_events_poll` | `WS /events` (internal tail) | read-only | Cursor-based event polling for clients without native MCP events. Same envelopes as webhook delivery; dedup on `eventId`; advance with `next_cursor` and `generation`; `truncated: true` signals a history or generation gap. A resync notice does not advance row pagination. |
 
 #### Boards, profiles & orchestration (read-only)
 
@@ -435,7 +435,7 @@ Mount one volume at `HERMES_KANBAN_EVENTS_STATE_DIR` (single JSON store, mode 06
 writes, corrupt-store-safe); run as any non-root UID that owns it. `kanban_events_list`
 returns delivery stats; the store keeps an append-only redacted audit trail of every
 delivery attempt (delivered / retry / dropped). Board resets (delete + recreate restarts
-event ids) are detected and re-baselined with a `kanban.board.resynced` notice — there is
+event ids) are detected when the authoritative board snapshot reports a regressed cursor, then re-baselined with a `kanban.board.resynced` notice — there is
 no upstream gap/reset control event, so this is the only reconciliation available through
 supported APIs.
 

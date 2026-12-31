@@ -121,7 +121,8 @@ def make_envelope(board: str, row: dict[str, Any], generation: int = 1,
 
 
 def make_resync_envelope(board: str, previous_cursor: Any, reason: str,
-                         generation: Optional[int] = None) -> dict[str, Any]:
+                         generation: Optional[int] = None,
+                         resume_cursor: Optional[int] = None) -> dict[str, Any]:
     """Synthetic ``kanban.board.resynced`` notice emitted after board-reset
     detection (design §5.4). There is no upstream gap/reset control event;
     this is the only reconciliation available through supported APIs.
@@ -137,7 +138,9 @@ def make_resync_envelope(board: str, previous_cursor: Any, reason: str,
         "run_id": None,
         "kind": "board_resync",
         "category": "state",
-        "cursor": previous_cursor,
+        "cursor": resume_cursor,
+        "previous_cursor": previous_cursor,
+        "generation": int(generation or 1),
         "wake_default": True,
         "summary": f"board {board} reset detected; re-baselined ({reason})",
     }

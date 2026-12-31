@@ -64,6 +64,13 @@ class EventHub:
     def _bump(self, name: str, amount: int = 1) -> None:
         self.counters[name] = self.counters.get(name, 0) + amount
 
+    def reset_probe_status(self, board: str) -> str:
+        """Operational status of the last authoritative cursor check."""
+        if self.latest_event_fetcher is None:
+            return "not_configured"
+        tail = self._tails.get(board)
+        return tail.last_probe if tail is not None else "not_checked"
+
     # --- ingestion ----------------------------------------------------------
 
     def feed_rows(self, board: str, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -111,7 +118,7 @@ class EventHub:
         committed = rebase_to is not None and rebase_to >= 0
         marker_generation = self.store.board_generation(board) + (1 if committed else 0)
         envelope = make_resync_envelope(board, previous_cursor, "ids restarted",
-                                        generation=marker_generation)
+                                        generation=marker_generation, resume_cursor=rebase_to)
         self.store.begin_batch()
         committed_batch = False
         try:
@@ -119,11 +126,6 @@ class EventHub:
                 self.store.reset_board(board, rebase_to)
             self.store.record_board_event(board, envelope)
             self._route(envelope)
-            if committed:
-                # The resync notice carries the dead generation's cursor; keep
-                # the re-baselined tail as the resume position (max() would
-                # strand the new generation above it).
-                self.store.rebase_board_cursor(board, rebase_to)
             self._bump("resynced")
             committed_batch = True
         finally:
@@ -287,10 +289,9 @@ class EventHub:
             latest = fetch(board)
             if asyncio.iscoroutine(latest):
                 latest = await latest
-            latest = int(latest)
         except Exception:
             return None
-        return latest if latest >= 0 else None
+        return latest if type(latest) is int and latest >= 0 else None
 
     async def start(self) -> None:
         self._stop.clear()

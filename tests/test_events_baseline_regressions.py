@@ -400,41 +400,55 @@ async def test_n1_foreign_principal_unsubscribe_during_new_record_verification(t
 # --- N2: source reset detection ---------------------------------------------------
 
 @pytest.mark.anyio
-async def test_n2_quiet_feed_does_not_rebase_unchanged_board(tmp_path):
-    """Socket silence is not authoritative evidence: a valid unchanged board
-    whose first replay batch arrives after the probe's idle window must not be
-    re-baselined to 0 (generation stays 1, cursor stays 100)."""
-    websockets = pytest.importorskip("websockets")
+async def test_n2_partial_feed_does_not_rebase_unchanged_board(tmp_path):
+    """A delayed partial replay cannot override the authoritative board tail."""
+    import httpx
+    from hermes_kanban_mcp.client import HermesClient
     from hermes_kanban_mcp.server import _make_latest_event_fetcher
 
-    class DelayedFeed:
-        async def __aenter__(self):
-            self.ready_at = asyncio.get_running_loop().time() + 2.25
-            return self
+    async def snapshot(request):
+        assert request.url.path.endswith("/board")
+        assert request.url.params["board"] == "default"
+        return httpx.Response(200, json={"latest_event_id": 250})
 
+    client = HermesClient("http://fixture.invalid", transport=httpx.MockTransport(snapshot))
+    try:
+        fetch = _make_latest_event_fetcher(client)
+        store = SubscriberStore(str(tmp_path / "s.json"))
+        hub = _hub(store, latest_event_fetcher=fetch)
+        hub._on_batch("default", [_row(250)], 250)
+        tail = hub._tail_for("default")
+        tail._ws_factory = _closing_factory()
+        stop = _stop_on_sleep(tail)
+        await asyncio.wait_for(tail.run(stop), timeout=3)
+        assert store.board_generation("default") == 1
+        assert store.board_cursor("default") == 250
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_n2_idle_established_tail_probes_for_reset(tmp_path):
+    """The real stream has no empty batches: idle must trigger a snapshot."""
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    values = iter([250, 0])
+    hub = _hub(store, latest_event_fetcher=lambda _board: next(values))
+    hub._on_batch("default", [_row(250)], 250)
+    tail = hub._tail_for("default")
+    tail.reset_probe_interval = 0.01
+
+    class Quiet:
+        async def __aenter__(self):
+            return self
         async def __aexit__(self, *args):
             return False
-
         async def recv(self):
-            await asyncio.sleep(max(0, self.ready_at - asyncio.get_running_loop().time()))
-            return '{"events":[{"id":100}],"cursor":100}'
+            await asyncio.sleep(60)
 
-    with patch("websockets.connect", lambda *a, **k: DelayedFeed()):
-        fetch = _make_latest_event_fetcher("http://fixture.invalid", None)
-        # Baseline returns 0 (silence treated as authoritative low water).
-        assert await fetch("default") is None
-
-    path = str(tmp_path / "s.json")
-    store = SubscriberStore(path)
-    hub = _hub(store, latest_event_fetcher=fetch)
-    hub._on_batch("default", [_row(100)], 100)
-
-    tail = hub._tail_for("default")
-    tail._ws_factory = _closing_factory()
-    stop = _stop_on_sleep(tail)
-    await asyncio.wait_for(tail.run(stop), timeout=6)
-    assert store.board_generation("default") == 1       # no false generation bump
-    assert store.board_cursor("default") == 100         # no rebase to 0
+    tail._ws_factory = lambda _url: Quiet()
+    await asyncio.wait_for(tail.run(asyncio.Event()), timeout=3)
+    assert store.board_generation("default") == 2
+    assert store.board_cursor("default") == 0
 
 
 @pytest.mark.anyio
@@ -539,11 +553,25 @@ async def test_n3_ahead_of_tail_cursor_is_explicit_gap(tmp_path):
     res = store.poll("default", 10, SubscriptionScope(), limit=50)
     assert res["truncated"] is True
     assert res["generation"] == 2
-    # The retained marker still walks from a zero baseline (existing
-    # retention-window semantics flag a cursor below the oldest retained row).
+    assert res["next_cursor"] == 0
+    # A control notice does not create a fake retained row or move the cursor.
     res0 = store.poll("default", 0, SubscriptionScope(), limit=50)
     assert [e["name"] for e in res0["events"]] == ["kanban.board.resynced"]
-    assert res0["truncated"] is True
+    assert res0["truncated"] is False
+    assert res0["next_cursor"] == 0
+    hub.feed_rows("default", [_row(1)])
+    following = store.poll("default", res0["next_cursor"], SubscriptionScope(),
+                           limit=1, generation=res0["generation"])
+    assert [e["data"]["cursor"] for e in following["events"]] == [1]
+    assert following["next_cursor"] == 1
+
+    # Existing stores may contain old resync envelopes carrying dead row ids.
+    # Their control type, rather than their numeric value, controls paging.
+    marker = store._boards["default"]["events"][0]
+    marker["data"]["cursor"] = 250
+    old_shape = store.poll("default", 0, SubscriptionScope(), limit=1)
+    assert old_shape["next_cursor"] == 1
+    assert store.oldest_cursor("default") == 1
 
 
 # --- N4: native bounded replay -------------------------------------------------------
@@ -621,3 +649,52 @@ async def test_n4_replay_within_capacity_complete(tmp_path):
         assert replay["complete"] is True, n
         assert replay["remaining"] == 0, n
         assert len(store.pending(result["id"])) == matches, n
+
+@pytest.mark.anyio
+async def test_n4_full_queue_of_known_matches_is_complete(tmp_path):
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    hub = _hub(store)
+    hub._on_batch("default", [_row(i) for i in range(1, OUTBOX_MAX + 2)], OUTBOX_MAX + 1)
+    ext = _ext(hub, sender=FakeSender())
+    initial = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                          cursor="default:1", **_doc())
+    assert initial["replay"]["complete"] is True
+    assert len(store.pending(initial["id"])) == OUTBOX_MAX
+    retry = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                        cursor="default:1", **_doc())
+    assert retry["replay"] == {"queued": 0, "remaining": 0, "complete": True,
+                               "resumeCursor": f"default:{OUTBOX_MAX + 1}"}
+    assert len(store.pending(initial["id"])) == OUTBOX_MAX
+
+@pytest.mark.anyio
+async def test_n1_same_subscription_attempt_conflict_is_explicit(tmp_path):
+    store = SubscriberStore(str(tmp_path / "s.json"))
+    hub = _hub(store)
+
+    class Gated:
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+        async def verify_endpoint(self, candidate):
+            self.entered.set()
+            await self.release.wait()
+            return True, "verified", 200
+
+    gated = Gated()
+    ext = _ext(hub, sender=gated)
+    first = asyncio.create_task(_call(ext, "events/subscribe", credential=OPS_CRED, **_doc()))
+    await asyncio.wait_for(gated.entered.wait(), timeout=2)
+    try:
+        with pytest.raises(MCPError) as exc:
+            await _call(_ext(hub, sender=FakeSender()), "events/subscribe",
+                        credential=OPS_CRED, **_doc())
+        assert exc.value.error.code == -32025
+        assert store.list() == []
+    finally:
+        gated.release.set()
+        result = await asyncio.wait_for(first, timeout=2)
+    assert store.get(result["id"]) is not None
+    # Once the reservation is released, normal sequential refresh works.
+    retry = await _call(_ext(hub, sender=FakeSender()), "events/subscribe",
+                        credential=OPS_CRED, **_doc())
+    assert retry["id"] == result["id"]

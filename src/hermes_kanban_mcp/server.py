@@ -1235,6 +1235,8 @@ def build_server(
             } for s in events.store.list()]
             return {"ok": True, "board": resolved, "boards": [resolved],
                     "cursor": events.store.board_cursor(resolved),
+                    "generation": events.store.board_generation(resolved),
+                    "reset_probe_status": events.reset_probe_status(resolved),
                     "event_types": sorted({r.event_type for r in KIND_CATALOG.values()}),
                     "categories": sorted({r.category for r in KIND_CATALOG.values()}),
                     "subscriptions": subscriptions, "stats": events.store.stats()}
@@ -1245,24 +1247,27 @@ def build_server(
             since: Annotated[Optional[int], Field(
                 description="Return only events with a row id greater than this cursor "
                             "(from a previous poll's next_cursor, or a create response's events_cursor).")] = None,
-            limit: Annotated[int, Field(ge=1, le=200, description="Maximum envelopes to return.")] = 50,
+            limit: Annotated[int, Field(ge=1, le=200, description="Maximum ordinary rows, plus at most one resync notice.")] = 50,
             task_id: Annotated[Optional[str], Field(description="Only events for this task.")] = None,
             event_types: Annotated[Optional[list[str]], Field(
                 description="Glob patterns of event names (e.g. kanban.task.completed).")] = None,
             categories: Annotated[Optional[list[str]], Field(
                 description="Scope to these categories: lifecycle, attention, state, info, run.")] = None,
+            generation: Annotated[Optional[int], Field(ge=1,
+                description="Board generation from the previous poll; detects stale cursors even if row ids overlap.")] = None,
         ) -> dict[str, Any]:
             """Poll normalized Kanban lifecycle events (cursor-based, at-least-once). The
             universal fallback for clients without native MCP events: same envelopes as
             webhook delivery, dedup on ``eventId``, advance with ``next_cursor``; space
             polls >= 1s (``nextPollMs``). ``truncated: true`` means your cursor fell
             outside the retained window — including a stale cursor above the current
-            tail after a board reset; reconcile using ``generation`` (every result
-            carries it, independent of your filters)."""
+            tail after a board reset. Save and pass the returned ``generation``
+            with ``next_cursor``. A resync control notice never advances the row
+            cursor; legacy callers may see the notice repeatedly."""
             resolved = _events_board(board)
             scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
                                                  "categories": categories})
-            result = events.store.poll(resolved, since, scope, limit)
+            result = events.store.poll(resolved, since, scope, limit, generation)
             return {"ok": True, "board": resolved, **result}
 
     # ===================================================================================
@@ -1503,62 +1508,28 @@ def _filename_from(disposition: Optional[str]) -> Optional[str]:
 
 # --- entry point ------------------------------------------------------------------------
 
-def _make_latest_event_fetcher(base_url: str, token: Optional[str], *,
-                               idle_seconds: float = 1.5,
-                               max_seconds: float = 45.0) -> Optional[Callable[[str], Any]]:
-    """Board-specific tail query for the events subsystem's reset detection.
+def _make_latest_event_fetcher(client: HermesClient) -> Callable[[str], Any]:
+    """Read the authoritative, board-wide latest_event_id from GET /board.
 
-    The only supported source API for a board's latest ``task_events`` id is
-    the dashboard ``/events`` WebSocket (no HTTP route exposes it; no private
-    DB read, no gateway patch). Replaying that board from id 0 until the
-    stream goes idle yields its current tail: the last batch cursor. Returns
-    ``None`` (reset detection stays dormant) when the optional ``websockets``
-    extra is missing; an incomplete replay within ``max_seconds`` also
-    returns ``None`` — an unknown tail never forces a false reset.
-
-    Finding N2: socket silence is NOT authoritative evidence. The upstream
-    router emits only non-empty batches with no end-of-replay or identity
-    marker, so a probe that observed zero batches within the idle window
-    returns ``None`` (unknown) rather than ``0`` — a quiet feed can never
-    rebase an unchanged board.
+    The dashboard exposes MAX(task_events.id), including a known zero, even
+    when the board response is tenant-filtered. A unique empty tenant keeps
+    the payload small and avoids joining an older in-flight coalesced board
+    snapshot. Never derive a high-water from a partial WebSocket replay.
+    Older gateways without the field, failures and invalid values are unknown.
     """
-    try:
-        import websockets
-    except ImportError:
-        return None
-    from hermes_kanban_mcp.events.tailer import ws_url_for
+    from uuid import uuid4
 
     async def fetch_latest(board: str) -> Optional[int]:
-        import asyncio
-        import json
-        import time
-
-        url = ws_url_for(base_url, board=board, since=0, token=token)
-        latest = 0
-        saw_batch = False
-        started = time.monotonic()
-        last = started
-        async with websockets.connect(url, close_timeout=5) as ws:
-            while True:
-                elapsed = time.monotonic() - started
-                if elapsed >= max_seconds:
-                    return None  # incomplete replay: unknown tail
-                try:
-                    raw = await asyncio.wait_for(ws.recv(),
-                                                 timeout=min(0.5, max_seconds - elapsed))
-                except asyncio.TimeoutError:
-                    if time.monotonic() - last >= idle_seconds:
-                        # Only observed batches are evidence (finding N2):
-                        # silence before the first batch is an unknown tail,
-                        # never an authoritative zero.
-                        return latest if saw_batch else None
-                    continue
-                last = time.monotonic()
-                batch = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-                cursor = (batch or {}).get("cursor")
-                if isinstance(cursor, int):
-                    latest = max(latest, cursor)
-                    saw_batch = True
+        try:
+            snapshot = await client.request(
+                "GET", "/board", board=board,
+                params={"cards": "compact", "tenant": f"__events_cursor_probe_{uuid4().hex}"},
+                timeout=10.0,
+            )
+        except HermesError:
+            return None
+        value = snapshot.get("latest_event_id") if isinstance(snapshot, dict) else None
+        return value if type(value) is int and value >= 0 else None
 
     return fetch_latest
 
@@ -1630,8 +1601,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         store = SubscriberStore(os.path.join(config.state_dir, "events-store.json"))
         events = EventHub(store, boards=config.boards, base_url=args.hermes_url,
                           token=client.token, sender=WebhookSender(store=store),
-                          latest_event_fetcher=_make_latest_event_fetcher(args.hermes_url,
-                                                                         client.token),
+                          latest_event_fetcher=_make_latest_event_fetcher(client),
                           default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
                           drain_interval=config.drain_interval,
                           preview_payload=config.payload_preview)
@@ -1654,7 +1624,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     if events is not None:
         print(f"events: on for boards {', '.join(config.boards)}; state {config.state_dir}"
               + ("; reset detection: on" if events.latest_event_fetcher is not None
-                 else "; reset detection: off (install the events extra for WS tails)"),
+                 else "; reset detection: off (no authoritative board cursor provider)"),
               file=sys.stderr)
     if mcp_auth.enabled:
         if args.transport == "stdio":

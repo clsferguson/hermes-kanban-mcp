@@ -21,7 +21,7 @@ from importlib import resources
 from typing import Any, Callable
 
 
-GUIDES_VERSION = "1.2.0"
+GUIDES_VERSION = "1.3.0"
 
 
 @dataclass(frozen=True)

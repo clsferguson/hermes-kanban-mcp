@@ -65,6 +65,7 @@ class EventTail:
         on_reset: Optional[Callable[[int, Optional[int]], Awaitable[None] | None]] = None,
         latest_event_fetcher: Optional[Callable[[], Awaitable[int] | int]] = None,
         ws_factory: Optional[Callable[[str], Any]] = None,
+        reset_probe_interval: float = 30.0,
         backoff_base: float = 1.0,
         backoff_max: float = 30.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -78,6 +79,8 @@ class EventTail:
         self.on_reset = on_reset
         self.latest_event_fetcher = latest_event_fetcher
         self._ws_factory = ws_factory
+        self.reset_probe_interval = reset_probe_interval
+        self.last_probe = 'not_checked'
         self.backoff_base = backoff_base
         self.backoff_max = backoff_max
         self._sleep = sleep
@@ -121,7 +124,24 @@ class EventTail:
                     self.attempts = 0
                     while not stop.is_set():
                         try:
-                            raw = await ws.recv()
+                            if self.since and self.latest_event_fetcher is not None:
+                                # The real router sends no empty batches. A bounded
+                                # idle receive is the opportunity to check whether
+                                # an established board's high-water has regressed.
+                                raw = await asyncio.wait_for(
+                                    ws.recv(), timeout=self.reset_probe_interval)
+                            else:
+                                raw = await ws.recv()
+                        except asyncio.TimeoutError:
+                            if not self.since or self.latest_event_fetcher is None:
+                                raise
+                            observed = await self._reset_evidence()
+                            if observed is not None and self.on_reset is not None:
+                                result = self.on_reset(self.since or 0, observed)
+                                if asyncio.iscoroutine(result):
+                                    await result
+                                return
+                            continue
                         except Exception as exc:
                             code = getattr(exc, "code", None) or getattr(
                                 getattr(exc, "rcvd", None), "code", None)
@@ -173,9 +193,13 @@ class EventTail:
             latest = self.latest_event_fetcher()
             if asyncio.iscoroutine(latest):
                 latest = await latest
-            return int(latest)
+            if type(latest) is int and latest >= 0:
+                self.last_probe = "known"
+                return latest
         except Exception:
-            return None
+            pass
+        self.last_probe = "unknown"
+        return None
 
     async def _reset_evidence(self) -> Optional[int]:
         """Zero-row replay evidence (finding N2): the tail observed by the

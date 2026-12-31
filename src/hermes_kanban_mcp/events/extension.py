@@ -79,8 +79,8 @@ from hermes_kanban_mcp.events.catalog import (
 )
 from hermes_kanban_mcp.events.filters import SubscriptionScope
 from hermes_kanban_mcp.events.store import (
-    OUTBOX_MAX,
     POLL_LOG_MAX,
+    SubscriptionBusy,
     generate_secret,
     validate_secret,
 )
@@ -354,18 +354,22 @@ class KanbanEventsExtension(Extension):
         # unsubscribe landing during the verification marks the staged copy
         # revoked and the committed record stays revoked (no unverified
         # delivery).
-        candidate = store.stage_upsert(principal=principal, delivery="webhook",
-                                       callback_url=delivery.url, secret=delivery.secret,
-                                       scope=scope, ttl_seconds=ttl_seconds,
-                                       refresh_window=self.refresh_window,
-                                       no_expiry=no_expiry)
+        try:
+            candidate = store.stage_upsert(principal=principal, delivery="webhook",
+                                           callback_url=delivery.url, secret=delivery.secret,
+                                           scope=scope, ttl_seconds=ttl_seconds,
+                                           refresh_window=self.refresh_window,
+                                           no_expiry=no_expiry)
+        except SubscriptionBusy as exc:
+            raise MCPError(RESOURCE_EXHAUSTED_ERROR, "subscription refresh already in progress",
+                           data={"reason": "subscription_in_progress"}) from exc
         try:
             ok, verify_reason, _status = await self._sender_impl().verify_endpoint(candidate)
         except BaseException:
-            store.discard_staged(sid)
+            store.discard_staged(candidate)
             raise
         if not ok:
-            store.discard_staged(sid)
+            store.discard_staged(candidate)
             raise self._fail(verify_reason, f"callback verification: {verify_reason}")
         # Commit boundary (finding N1, coordinated with N4): the verified
         # grant and its bounded replay land in ONE atomic batch — a commit
@@ -374,10 +378,14 @@ class KanbanEventsExtension(Extension):
         store.begin_batch()
         committed = False
         try:
-            record = store.commit_staged(sid)
-            replay = self._replay_retained(record, resume) if resume is not None else None
+            record = store.commit_staged(candidate)
+            replay = self._replay_retained(record, resume) if resume is not None and not record.revoked else None
             committed = True
+        except SubscriptionBusy as exc:
+            raise MCPError(RESOURCE_EXHAUSTED_ERROR, "subscription grant reservation changed",
+                           data={"reason": "subscription_in_progress"}) from exc
         finally:
+            store.discard_staged(candidate)
             store.end_batch(commit=committed)
         cursor, truncated = self._resume_position(scope_boards, resume)
         result: dict[str, Any] = {
@@ -416,10 +424,14 @@ class KanbanEventsExtension(Extension):
                                   categories=tuple(params.categories or ()))
         ttl = params.ttl_seconds if params.ttl_seconds is not None else self.default_ttl
         signing_secret = generate_secret()
-        record = self.hub.store.upsert(**{
-            "principal": principal, "delivery": "webhook",
-            "callback_url": params.callback_url, "secret": signing_secret,
-            "scope": scope, "ttl_seconds": ttl, "refresh_window": self.refresh_window})
+        try:
+            record = self.hub.store.upsert(**{
+                "principal": principal, "delivery": "webhook",
+                "callback_url": params.callback_url, "secret": signing_secret,
+                "scope": scope, "ttl_seconds": ttl, "refresh_window": self.refresh_window})
+        except SubscriptionBusy as exc:
+            raise MCPError(RESOURCE_EXHAUSTED_ERROR, "subscription refresh already in progress",
+                           data={"reason": "subscription_in_progress"}) from exc
         return {
             "subscriptionId": record.id,
             "secret": record.secret,
@@ -554,8 +566,8 @@ class KanbanEventsExtension(Extension):
         Nothing retained is silently skipped; the retained window replays."""
         store = self.hub.store
         board = scope_boards[0] if len(scope_boards) == 1 else None
-        row_cursor = store.board_cursor(board) if board is not None else None
-        cursor = f"{board}:{row_cursor}" if board is not None and row_cursor else None
+        row_cursor = store.resume_cursor(board) if board is not None else None
+        cursor = f"{board}:{row_cursor}" if board is not None and row_cursor is not None else None
         truncated = False
         if resume is not None:
             req_board, req_row = resume
@@ -579,26 +591,38 @@ class KanbanEventsExtension(Extension):
         board, row = resume
         page = self.hub.store.poll(board, since=row, scope=record.scope,
                                    limit=POLL_LOG_MAX)
-        capacity = max(0, OUTBOX_MAX - self.hub.store.outbox_pending_count(record.id))
+        capacity, known = self.hub.store.replay_inventory(record.id)
         queued = 0
         remaining = 0
-        resume_cursor: Optional[int] = None
+        # An ahead-of-tail cursor belongs to a dead generation. Begin its
+        # bounded replay at the current generation rather than returning it.
+        resume_cursor = row if row <= self.hub.store.board_cursor(board) else 0
+        blocked = False
         for envelope in page["events"]:
-            if queued >= capacity:
-                remaining += 1
-                continue
-            if self.hub.store.enqueue(record.id, envelope):
-                queued += 1
-                resume_cursor = (envelope.get("data") or {}).get("cursor")
-            # Deduplicated (already queued or acknowledged): consumes no
-            # capacity and needs no continuation.
+            event_id = envelope["eventId"]
+            if event_id not in known:
+                if queued >= capacity:
+                    remaining += 1
+                    blocked = True
+                    continue
+                if self.hub.store.enqueue(record.id, envelope):
+                    queued += 1
+                    known.add(event_id)
+            # A known row is already represented, but cannot advance past an
+            # earlier deferred match. Control notices never advance a row.
+            if not blocked and envelope.get("name") != "kanban.board.resynced":
+                cursor = (envelope.get("data") or {}).get("cursor")
+                if type(cursor) is int:
+                    resume_cursor = cursor
+        if remaining == 0:
+            resume_cursor = page["next_cursor"]
         return {
             "queued": queued,
             "remaining": remaining,
             "complete": remaining == 0,
-            "resumeCursor": f"{board}:{resume_cursor}" if resume_cursor is not None
-                            else f"{board}:{row}",
+            "resumeCursor": f"{board}:{resume_cursor}",
         }
+
 
 
 class EventsCapabilityMiddleware:
