@@ -679,7 +679,9 @@ events, grants and queues remain intact. A successful later mutation persists
 the migrated format atomically. Back up before upgrading; to downgrade to a writer
 that only supports format 1, stop the service and use the appropriate pre-upgrade
 backup (reconcile any work since that backup). Genuine invalid fields still fail
-without replacing the original file.
+without replacing the original file. The decoder rejects duplicate object members
+at any nesting level, nonstandard numeric constants and overflowing floats before
+migration or validation; the writer refuses non-finite numbers before replacement.
 Do not substitute an empty store unless you deliberately accept loss of subscriptions,
 cursors and pending deliveries and reconcile all affected clients. Single-writer storage
 does not claim power-loss durability. Callback contexts use their own SQLite database.

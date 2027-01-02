@@ -174,6 +174,28 @@ class SubscriptionBusy(Exception):
     """Another grant attempt owns this subscription's pending reservation."""
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Decode without silently choosing between repeated JSON members."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            # Do not include member names or data in the error.
+            raise ValueError("duplicate JSON object member")
+        result[key] = value
+    return result
+
+
+def _finite_json_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _reject_json_constant(_raw: str) -> Any:
+    raise ValueError("non-standard JSON constant")
+
+
 class StoreLoadError(RuntimeError):
     """Existing state cannot safely be loaded; preserve it for operator recovery."""
 
@@ -281,10 +303,12 @@ class SubscriberStore:
     def _load(self) -> None:
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+                data = json.load(fh, object_pairs_hook=_unique_json_object,
+                                 parse_float=_finite_json_float,
+                                 parse_constant=_reject_json_constant)
         except FileNotFoundError:
             return
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RecursionError) as exc:
             raise StoreLoadError("Cannot read existing event store; preserve and restore from a known-good backup") from exc
         try:
             self._validate_loaded(data)
@@ -485,7 +509,7 @@ class SubscriberStore:
         fd, tmp = tempfile.mkstemp(prefix=".events-store-", dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, separators=(",", ":"), sort_keys=True)
+                json.dump(data, fh, separators=(",", ":"), sort_keys=True, allow_nan=False)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
         except BaseException:
