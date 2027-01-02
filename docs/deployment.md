@@ -240,6 +240,8 @@ If you want notifications in Telegram, Discord or another configured Hermes home
 
 ## Enable event callbacks (optional)
 
+For ChatGPT in particular, see the [callback authentication checklist and current client limitations](chatgpt-callbacks.md).
+
 This is what lets a compatible assistant receive a notice when a task completes, rather than needing to ask for its status manually.
 
 ### Turn events on
