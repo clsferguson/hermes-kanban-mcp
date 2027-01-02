@@ -10,11 +10,13 @@ invocation — events are notifications (design §6.4).
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from hermes_kanban_mcp.events.contexts import CallbackContextStore
 from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
-from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.events.store import Subscriber, SubscriberStore
 from hermes_kanban_mcp.events.tailer import EventTail, RetainedTail
 
 
@@ -34,6 +36,7 @@ class EventHub:
         refresh_window: float = 300.0,
         drain_interval: float = 1.0,
         preview_payload: bool = False,
+        contexts: Optional[CallbackContextStore] = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.store = store
@@ -48,6 +51,8 @@ class EventHub:
         self.refresh_window = refresh_window
         self.drain_interval = drain_interval
         self.preview_payload = preview_payload
+        self.contexts = contexts
+        self._last_context_gc = 0.0
         self._sleep = sleep
         self._tails: dict[str, EventTail] = {}
         self._tasks: list[asyncio.Task] = []
@@ -132,13 +137,36 @@ class EventHub:
             self.store.end_batch(commit=committed_batch)
         return envelope
 
+    def callback_envelope(self, subscriber: Subscriber, envelope: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Per-grant metadata only. Never enrich the shared board event log."""
+        if not subscriber.scope.registered_contexts_only:
+            return envelope
+        data = envelope.get("data") or {}
+        board, task, cursor = data.get("board"), data.get("task_id"), data.get("cursor")
+        if self.contexts is None or not subscriber.principal or not board or not task or type(cursor) is not int:
+            return None
+        try:
+            ref = self.contexts.reference(owner=subscriber.principal, board=board,
+                                          generation=self.store.board_generation(board),
+                                          task_id=task, event_name=envelope["name"], cursor=cursor)
+        except (sqlite3.Error, OSError):
+            # Fail the atomic ingestion/replay commit visibly rather than treating
+            # a storage error as "not registered" and advancing the source cursor.
+            self.store.bump("context_lookup_error")
+            raise
+        if ref is None:
+            return None
+        return {**envelope, "data": {**data, **ref}}
+
     def _route(self, envelope: dict[str, Any]) -> None:
         for subscriber in self.store.list(delivery="webhook"):
             if subscriber.revoked or subscriber.expired():
                 continue
             if matches(subscriber.scope, envelope):
-                self.store.enqueue(subscriber.id, envelope)
-                self._bump("enqueued")
+                delivery = self.callback_envelope(subscriber, envelope)
+                if delivery is not None:
+                    self.store.enqueue(subscriber.id, delivery)
+                    self._bump("enqueued")
         # Bridges are pushed asynchronously by drain(); queueing keeps _route sync.
         scope = SubscriptionScope(boards=self.boards)
         for bridge in self.bridges:
@@ -176,6 +204,12 @@ class EventHub:
         if self.sender is None:
             return
         self.store.expire_sweep(_time.time())
+        if self.contexts is not None and _time.monotonic() - self._last_context_gc >= 60:
+            self._last_context_gc = _time.monotonic()
+            try:
+                self.contexts.expire()
+            except (sqlite3.Error, OSError):
+                self.store.bump("context_cleanup_error")
         bound = getattr(self.sender, "max_attempts", None)  # documented finite retry bound
         for subscriber in self.store.list(delivery="webhook"):
             for item in self.store.pending(subscriber.id, _time.time()):
@@ -184,7 +218,20 @@ class EventHub:
                 now = _time.time()
                 if current is None or current.revoked or current.expired(now):
                     break  # revoked/expired mid-drain: deliver nothing further
-                acknowledged_cursor = (item["envelope"].get("data") or {}).get("cursor")
+                data = item["envelope"].get("data") or {}
+                if current.scope.registered_contexts_only:
+                    try:
+                        active = (self.contexts.get(current.principal, data.get("context_id", ""))
+                                  if self.contexts is not None and current.principal else None)
+                    except (sqlite3.Error, OSError):
+                        self.store.bump("context_lookup_error")
+                        self.store.defer_retry(current.id, event_id, 60, None)
+                        continue
+                    if active is None or active["generation"] != self.store.board_generation(data["board"]):
+                        # Context cancellation/expiry deliberately stops future sends.
+                        self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                        continue
+                acknowledged_cursor = data.get("cursor")
                 outcome, status = await self.sender.deliver(current, item["envelope"])
                 self.store.note_delivery(current.id, outcome, status)
                 if outcome == "delivered":

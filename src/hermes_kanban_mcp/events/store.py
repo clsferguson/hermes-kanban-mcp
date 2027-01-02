@@ -114,6 +114,7 @@ class Subscriber:
                 task_id=d.get("scope", {}).get("task_id"),
                 event_types=tuple(d.get("scope", {}).get("event_types") or ()),
                 categories=tuple(d.get("scope", {}).get("categories") or ()),
+                registered_contexts_only=d.get("scope", {}).get("registered_contexts_only") is True,
             ),
             created_at=d.get("created_at", time.time()), expires_at=d.get("expires_at"),
             refresh_before=d.get("refresh_before"), last_cursor=d.get("last_cursor"),
@@ -715,6 +716,14 @@ class SubscriberStore:
         self.audit(sid, event_id, "dropped_retry_bound", status, 0)
         self.save()
 
+    def discard_inactive_context(self, sid: str, event_id: str, attempts: int) -> None:
+        """Remove an intentionally cancelled context notification, not a failed send.
+        Do not consume terminal-loss slots or advance the acknowledgement cursor."""
+        queue = self._outbox.get(sid, [])
+        self._outbox[sid] = [item for item in queue if item["event_id"] != event_id]
+        self.audit(sid, event_id, "context_inactive", None, attempts)
+        self.save()
+
     # --- audit + verification cache ----------------------------------------
 
     def note_delivery(self, sid: str, outcome: str, status: Optional[int],
@@ -787,6 +796,8 @@ class SubscriberStore:
         retained = dict.fromkeys(
             ("delivered", "retry", "quota_deferred", "dropped_overflow", "dropped_retry_bound"), 0,
         )
+        if record.scope.registered_contexts_only:
+            retained["context_inactive"] = 0
         for entry in self._audit:
             outcome = entry.get("outcome")
             if entry.get("subscriber_id") == sid and outcome in retained:

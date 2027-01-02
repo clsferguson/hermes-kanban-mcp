@@ -23,6 +23,7 @@ class SubscriptionScope:
     task_id: str | None = None
     event_types: tuple[str, ...] = ()
     categories: tuple[str, ...] = ()
+    registered_contexts_only: bool = False
 
     @classmethod
     def from_args(cls, args: dict[str, Any]) -> "SubscriptionScope":
@@ -41,6 +42,7 @@ class SubscriptionScope:
             "task_id": self.task_id,
             "event_types": sorted(self.event_types),
             "categories": sorted(self.categories),
+            **({"registered_contexts_only": True} if self.registered_contexts_only else {}),
         }
 
 

@@ -235,7 +235,7 @@ class KanbanEventsExtension(Extension):
             return self._legacy_state()
         if params.view == "diagnostics":
             return self._diagnostics(params.limit, params.skip)
-        return {"events": event_definitions(), "resultType": "complete"}
+        return {"events": event_definitions(contexts_enabled=self.hub.contexts is not None), "resultType": "complete"}
 
     def _legacy_state(self) -> dict[str, Any]:
         """Legacy aggregate view (explicit compatibility route: ``view: "state"``)."""
@@ -319,7 +319,10 @@ class KanbanEventsExtension(Extension):
         if name not in known_event_names():
             raise MCPError(NOT_FOUND_ERROR, f"unknown event {name!r}", data={"kind": "event"})
         arguments = params.arguments or {}
-        unknown = sorted(set(arguments) - set(EVENT_INPUT_SCHEMA["properties"]))
+        allowed = set(EVENT_INPUT_SCHEMA["properties"])
+        if self.hub.contexts is not None and name != "kanban.board.resynced":
+            allowed.add("registered_contexts_only")
+        unknown = sorted(set(arguments) - allowed)
         if unknown:
             raise MCPError(INVALID_PARAMS, f"unknown arguments {unknown}",
                            data={"reason": "unknown_argument"})
@@ -343,7 +346,13 @@ class KanbanEventsExtension(Extension):
                              "webhook subscription needs a verified principal or an "
                              "operator-configured recipient credential "
                              "(HERMES_KANBAN_EVENTS_CREDENTIALS)")
-        scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,))
+        registered = arguments.get("registered_contexts_only", False)
+        if type(registered) is not bool:
+            raise MCPError(INVALID_PARAMS, "registered_contexts_only must be boolean")
+        if registered and reason != "principal":
+            raise MCPError(FORBIDDEN_ERROR, "context subscriptions require a verified transport principal")
+        scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,),
+                                  registered_contexts_only=registered)
         ttl_seconds, no_expiry = self._ttl_grant(params)
         # Validate the resume cursor before any state change: an explicit
         # INVALID_PARAMS, never a silent fallback to the tail.
@@ -468,8 +477,14 @@ class KanbanEventsExtension(Extension):
                            data={"reason": "missing_url"})
         arguments = params.arguments or {}
         scope_boards, task_id = self._scope_boards(arguments)
-        scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,))
+        registered = arguments.get("registered_contexts_only", False)
+        if type(registered) is not bool:
+            raise MCPError(INVALID_PARAMS, "registered_contexts_only must be boolean")
+        scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,),
+                                  registered_contexts_only=registered)
         principal, reason = self._resolve_principal(ctx, params.credential)
+        if registered and reason != "principal":
+            raise MCPError(FORBIDDEN_ERROR, "context subscriptions require a verified transport principal")
         if principal is None:
             raise self._fail(reason, "unsubscribe needs a verified principal or credential")
         store = self.hub.store
@@ -620,6 +635,11 @@ class KanbanEventsExtension(Extension):
         blocked = False
         for envelope in page["events"]:
             event_id = envelope["eventId"]
+            # Preserve the original queued metadata on refresh/duplicate delivery;
+            # only new queue entries need the current registration lookup.
+            delivery = self.hub.callback_envelope(record, envelope) if event_id not in known else envelope
+            if delivery is None:
+                continue
             if event_id in dropped:
                 remaining += 1
                 unrecoverable += 1
@@ -630,7 +650,7 @@ class KanbanEventsExtension(Extension):
                     remaining += 1
                     blocked = True
                     continue
-                if self.hub.store.enqueue(record.id, envelope):
+                if self.hub.store.enqueue(record.id, delivery):
                     queued += 1
                     known.add(event_id)
             # A known row is already represented, but cannot advance past an

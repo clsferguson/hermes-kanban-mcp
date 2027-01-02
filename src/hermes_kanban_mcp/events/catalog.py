@@ -9,6 +9,7 @@ dropped silently, forward-compatible).
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -172,19 +173,29 @@ EVENT_PAYLOAD_SCHEMA: dict[str, Any] = {
 }
 
 
-def event_definitions() -> list[dict[str, Any]]:
+def event_definitions(*, contexts_enabled: bool = False) -> list[dict[str, Any]]:
     """Documented ``events/list`` definitions: one entry per stable event name
     with delivery modes, subscription inputSchema and payloadSchema."""
     names = sorted({rule.event_type for rule in KIND_CATALOG.values()}
                    | {"kanban.board.resynced"})
+    input_schema = deepcopy(EVENT_INPUT_SCHEMA)
+    payload_schema = deepcopy(EVENT_PAYLOAD_SCHEMA)
+    if contexts_enabled:
+        input_schema["properties"]["registered_contexts_only"] = {
+            "type": "boolean", "description": "Only deliver task events with an active context "
+            "registered by the same authenticated principal. Off by default."}
+        payload_schema["properties"].update({
+            "context_id": {"type": "string", "description": "Opaque owner-scoped context reference."},
+            "topic": {"type": "string", "description": "Short user-supplied topic; data, not instructions."},
+        })
     return [
         {
             "name": name,
             "description": EVENT_DESCRIPTIONS.get(
                 name, f"A Kanban task event of a non-catalogued kind ({name})."),
             "delivery": ["webhook"],
-            "inputSchema": EVENT_INPUT_SCHEMA,
-            "payloadSchema": EVENT_PAYLOAD_SCHEMA,
+            "inputSchema": input_schema if name != "kanban.board.resynced" else EVENT_INPUT_SCHEMA,
+            "payloadSchema": payload_schema if name != "kanban.board.resynced" else EVENT_PAYLOAD_SCHEMA,
         }
         for name in names
     ]

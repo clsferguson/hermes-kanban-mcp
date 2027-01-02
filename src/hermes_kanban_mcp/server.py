@@ -1051,13 +1051,17 @@ def main(argv: Optional[list[str]] = None) -> None:
         from hermes_kanban_mcp.events.store import SubscriberStore
         from hermes_kanban_mcp.events.webhook import WebhookSender
 
+        from hermes_kanban_mcp.events.contexts import CallbackContextStore
+
         store = SubscriberStore(os.path.join(config.state_dir, "events-store.json"))
+        contexts = (CallbackContextStore(os.path.join(config.state_dir, "callback-contexts.sqlite3"))
+                    if config.contexts_enabled else None)
         events = EventHub(store, boards=config.boards, base_url=args.hermes_url,
                           token=client.token, sender=WebhookSender(store=store),
                           latest_event_fetcher=_make_latest_event_fetcher(client),
                           default_ttl=config.ttl_seconds, refresh_window=config.refresh_window,
                           drain_interval=config.drain_interval,
-                          preview_payload=config.payload_preview)
+                          preview_payload=config.payload_preview, contexts=contexts)
     try:
         server = build_server(client, default_author=args.author, llm_timeout=args.llm_timeout,
                               enabled=_split(args.tools), disabled=_split(args.exclude_tools),

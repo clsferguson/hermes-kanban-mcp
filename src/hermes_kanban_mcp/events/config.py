@@ -78,6 +78,7 @@ class EventsConfig:
     #: metadata-only (the event kind); ``true`` adds an allowlisted small
     #: preview of safe scalar payload fields with explicit truncation markers.
     payload_preview: bool = False
+    contexts_enabled: bool = False
 
     @classmethod
     def from_env(cls, env: Optional[dict[str, str]] = None,
@@ -103,7 +104,9 @@ class EventsConfig:
                    state_dir=env.get("HERMES_KANBAN_EVENTS_STATE_DIR") or _default_state_dir(),
                    boards=tuple(boards_raw), ttl_seconds=ttl, refresh_window=refresh,
                    drain_interval=drain, recipient_credentials=credentials,
-                   payload_preview=payload_preview)
+                   payload_preview=payload_preview,
+                   contexts_enabled=((env.get("HERMES_KANBAN_EVENTS_CONTEXTS") or "")
+                                     .strip().lower() in TRUTHY))
 
     def match_credential(self, presented: str) -> Optional[str]:
         """Constant-time lookup of an operator-owned recipient credential.

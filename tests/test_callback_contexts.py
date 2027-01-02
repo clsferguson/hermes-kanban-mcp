@@ -90,3 +90,158 @@ def test_duplicate_concurrent_writes_use_one_immutable_record(tmp_path):
         results = list(pool.map(lambda _: register(store), range(8)))
     assert len({r["id"] for r in results}) == 1
     assert len(store.list("example-owner")) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("meta", [False, True])
+async def test_context_tools_require_principal_and_respect_owner(hermes, tmp_path, monkeypatch, meta):
+    from mcp import Client
+    from hermes_kanban_mcp.client import HermesClient
+    from hermes_kanban_mcp.events.hub import EventHub
+    from hermes_kanban_mcp.events.store import SubscriberStore
+    from hermes_kanban_mcp.events import tools as event_tools
+    from hermes_kanban_mcp.server import build_server
+    from tests.conftest import call
+
+    contexts_db = CallbackContextStore(str(tmp_path / "contexts.sqlite3"))
+    hub = EventHub(SubscriberStore(str(tmp_path / "events.json")), boards=("default",),
+                   base_url="http://fixture.invalid", contexts=contexts_db)
+    http = HermesClient("http://hermes.test", token=hermes.token, transport=hermes.transport)
+    # Use the actual MCP Context argument and tool policy / meta dispatch. The verified
+    # transport identity is substituted at the SDK boundary, never via tool arguments.
+    principal = [None]
+    def verified(ctx):
+        assert ctx is not None
+        return principal[0]
+    monkeypatch.setattr(event_tools, "authenticated_principal", verified)
+
+    async with Client(build_server(http, events=hub, meta_tools=meta)) as sdk:
+        async def invoke(name, args):
+            if not meta:
+                return await call(sdk, name, args)
+            err, result = await call(sdk, "kanban_call", {"tool": name, "args": args})
+            return err or result.get("ok") is False, result
+
+        err, created = await invoke("kanban_create", {"title": "fixture", "board": "default"})
+        assert not err, created
+        args = dict(task_id=created["task_id"], event_name="kanban.task.completed",
+                    generation=created["events_generation"], after_cursor=created["events_cursor"],
+                    topic="Test review", mode="fresh", handoff=handoff().model_dump(),
+                    board="default")
+        assert (await invoke("kanban_callback_context_save", args))[0]
+        principal[0] = "owner-a"
+        err, result = await invoke("kanban_callback_context_save", args)
+        assert not err, result
+        ident = result["id"]
+        assert "handoff" not in result
+        assert (await invoke("kanban_callback_context_save", args | {"generation": 99}))[0]
+        assert (await invoke("kanban_callback_context_save", args | {"task_id": "t_missing"}))[0]
+        err, retrieved = await invoke("kanban_callback_context_get", {"context_id": ident})
+        assert not err and retrieved["handoff"] == handoff().model_dump()
+        principal[0] = "owner-b"
+        assert (await invoke("kanban_callback_context_get", {"context_id": ident}))[0]
+        err, result = await invoke("kanban_callback_context_list", {})
+        assert not err and not result["contexts"]
+        err, result = await invoke("kanban_callback_context_revoke", {"context_id": ident})
+        assert not err and not result["removed"]
+        principal[0] = "owner-a"
+        err, result = await invoke("kanban_callback_context_revoke", {"context_id": ident})
+        assert not err and result["removed"]
+        assert (await invoke("kanban_callback_context_get", {"context_id": ident}))[0]
+
+
+@pytest.mark.anyio
+async def test_shared_inbox_and_direct_grants_coexist_replay_and_revoke(tmp_path, monkeypatch):
+    import json
+    import httpx
+    from mcp.shared.exceptions import MCPError
+    from hermes_kanban_mcp.events import extension as ext_module
+    from hermes_kanban_mcp.events.catalog import event_definitions
+    from hermes_kanban_mcp.events.hub import EventHub
+    from hermes_kanban_mcp.events.store import SubscriberStore, generate_secret
+    from hermes_kanban_mcp.events.webhook import WebhookSender
+    from tests.test_events_extension import _call, _doc_params, _ext
+    import jsonschema
+
+    contexts_db = CallbackContextStore(str(tmp_path / "contexts.sqlite3"))
+    store = SubscriberStore(str(tmp_path / "events.json"))
+    received = []
+    def handle(request):
+        payload = json.loads(request.content)
+        if payload.get("type") == "verification":
+            return httpx.Response(200, json={"challenge": payload["challenge"]})
+        received.append((str(request.url), payload))
+        return httpx.Response(200)
+    sender = WebhookSender(store=store, inner_transport=httpx.MockTransport(handle),
+                           resolver=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", 0))])
+    hub = EventHub(store, boards=("default",), base_url="http://fixture.invalid",
+                   contexts=contexts_db, sender=sender)
+    ext = _ext(hub, sender=sender)
+    key = generate_secret()
+    principal = [None]
+    monkeypatch.setattr(ext_module, "authenticated_principal", lambda ctx: principal[0])
+    options = {"board": "default", "registered_contexts_only": True}
+    shared = _doc_params(url="https://receiver.test/shared", secret=key, arguments=options)
+    direct = _doc_params(url="https://receiver.test/direct", secret=key,
+                         arguments={"board": "default", "task_id": "t_one"})
+    def emit(i, task, kind="completed"):
+        hub._on_batch("default", [{"id": i, "task_id": task, "kind": kind,
+                                  "created_at": 100, "run_id": 1}], i)
+    try:
+        with pytest.raises(MCPError):
+            await _call(ext, "events/subscribe", credential="tok123", **shared)
+        principal[0] = "owner-a"
+        shared_grant = await _call(ext, "events/subscribe", **shared)
+        direct_grant = await _call(ext, "events/subscribe", **direct)
+        assert shared_grant["id"] != direct_grant["id"]
+        principal[0] = "owner-b"
+        b_grant = await _call(ext, "events/subscribe",
+                              **_doc_params(url="https://receiver.test/other", secret=key, arguments=options))
+        assert b_grant["id"] != shared_grant["id"]
+        first = register(contexts_db, owner="owner-a", generation=1, task_id="t_one",
+                         after_cursor=0, topic="Project one")
+        second = register(contexts_db, owner="owner-a", generation=1, task_id="t_two",
+                          after_cursor=0, topic="Project two", mode="existing", handoff=None)
+        emit(1, "t_one")
+        emit(2, "t_unregistered")
+        emit(3, "t_two")
+        emit(4, "t_one", "commented")
+        assert store.outbox_pending_count(shared_grant["id"]) == 2
+        assert store.outbox_pending_count(direct_grant["id"]) == 1
+        assert store.outbox_pending_count(b_grant["id"]) == 0
+        await hub.drain()
+        shared_events = [event for url, event in received if url.endswith("/shared")]
+        assert [event["data"]["context_id"] for event in shared_events] == [first["id"], second["id"]]
+        assert [event["data"]["topic"] for event in shared_events] == ["Project one", "Project two"]
+        assert "Review the report" not in json.dumps(received)
+        normal = [event for url, event in received if url.endswith("/direct")][0]
+        assert "context_id" not in normal["data"] and "topic" not in normal["data"]
+        schema = next(d["payloadSchema"] for d in event_definitions(contexts_enabled=True)
+                      if d["name"] == "kanban.task.completed")
+        for event in shared_events:
+            jsonschema.validate(event["data"], schema)
+        poll = store.poll("default", since=0, scope=hub.default_scope, limit=20)
+        assert all("context_id" not in ev["data"] for ev in poll["events"])
+        # A completion before context registration can be recovered with the
+        # pre-create cursor. Refresh must preserve the same subscription id.
+        emit(5, "t_fast")
+        third = register(contexts_db, owner="owner-a", generation=1, task_id="t_fast",
+                         after_cursor=4, topic="Fast task")
+        principal[0] = "owner-a"
+        renewed = await _call(ext, "events/subscribe", **shared, cursor="default:4")
+        assert renewed["id"] == shared_grant["id"]
+        await hub.drain()
+        assert received[-1][1]["data"]["context_id"] == third["id"]
+        # Revocation cancels pending as well as future notifications on the shared grant.
+        emit(6, "t_two")
+        assert contexts_db.revoke("owner-a", second["id"])
+        before = len(received)
+        await hub.drain()
+        emit(7, "t_two")
+        await hub.drain()
+        assert len(received) == before
+        assert store.subscription_diagnostics(shared_grant["id"])["retained_audit"]["context_inactive"] == 1
+        assert store.replay_inventory(shared_grant["id"])[2] == set()
+        assert SubscriberStore(store.path).get(shared_grant["id"]).scope.registered_contexts_only
+    finally:
+        await sender.aclose()

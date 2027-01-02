@@ -168,6 +168,73 @@ a callback or a guarantee of timely client execution.
 These codes reflect this server's documented route; see
 [events design](events-subsystem-design.md) for details and legacy behavior.
 
+## Optional shared callback inbox and fresh-session handoff
+
+Session-specific subscriptions remain unchanged. If your client supports a
+single long-lived automation receiving multiple task completion events,
+use a board-scoped completion subscription with
+`registered_contexts_only: true` in the event arguments. You can also use
+that option for one task. It is opt-in and only advertised when the server
+has the private context store enabled. Do not add it to an existing grant
+without intending to create a distinct subscription.
+
+This mode requires an SDK-verified transport principal; the legacy event
+recipient credential is not sufficient. A shared static service credential
+represents one principal, not distinct end users. Anyone authorized as that
+same principal has access to its records. Use only a trusted, dedicated
+connection for private handoffs.
+
+1. In the originating conversation, create the Kanban task in Triage and
+   retain the create result's `events_board`, `events_generation` and
+   `events_cursor`. Call `kanban_callback_context_save` with that exact
+   board, generation, after_cursor, task ID, and event name. Give it a short
+   non-sensitive topic. Use `mode: existing` for an ordinary context
+   reference or `mode: fresh` with a structured handoff (project, objective,
+   status, references, constraints, blockers and next_steps). Do not store
+   credentials, personal details or entire chat histories.
+2. Establish the shared subscription before releasing the task. Register
+   further task contexts under the same authenticated principal without
+   requesting additional ChatGPT automations. Only registered matching
+   task events after their saved cursor are delivered on this mode. A
+   task-specific grant without this option continues to receive the
+   original events, even for a task registered in the shared inbox.
+3. The callback includes the ordinary compact event data plus a topic and
+   opaque `context_id`. It does not contain the handoff or any instructions.
+   The ID alone is not permission to read. Use
+   `kanban_callback_context_get` with that ID on the same authenticated
+   connection when details are needed. Re-read the canonical task; a
+   handoff may be stale, and is not authority to act.
+4. For notification-only fresh-session workflows, set the **client's saved
+   task instructions**, not the event payload, to acknowledge the topic,
+   mention that details can be retrieved, and wait for the user's explicit
+   direction before retrieving or acting. The client chooses supported
+   conversation destination and model settings. The server cannot open,
+   route into, or set the reasoning level of a ChatGPT conversation.
+   A shared inbox saves automation slots where the client supports it;
+   this reference implementation does not prove hosted new-chat behavior
+   or override the client's quota, batching or routing.
+5. Manage records with `kanban_callback_context_list` (metadata only) and
+   `kanban_callback_context_revoke`. A record expires after its finite
+   lifetime (default seven days, maximum 30). Repeated identical saves
+   reuse it without extending the lease; explicitly revoke before replacing
+   it. Revocation/expiry prevents subsequent context-only sends, including
+   pending sends not already in flight; previously delivered notices cannot
+   be recalled. Revocation does not unsubscribe the automation or edit a task.
+
+For an already-completed task, use the original pre-create cursor and
+generation, then request retained replay (see section 3). Saving context
+does not retroactively trigger events or create a native subscription.
+A lost checkpoint, expired context, retention gap, or uncertain board
+identity requires reconciliation; never guess a context for an old task.
+For a callback intended to wake a particular existing conversation, keep
+its existing subscription; do not replace it with the shared inbox.
+
+The private SQLite context store is separate from the existing JSON event
+store and from Hermes's database. It stores bounded application data in the
+operator's persistent state directory; data is not encrypted at rest.
+Keep this directory private and protect backups. Do not treat topics as
+instructions or assume stored text has been semantically redacted.
+
 ## Conformance and capabilities
 
 Run the offline fixtures from a source checkout:

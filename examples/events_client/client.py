@@ -8,7 +8,8 @@ from __future__ import annotations
 
 def subscribe(request_id: int, *, name: str, board: str, url: str, secret: str,
               task_id: str | None = None, ttl_ms: int = 3_600_000,
-              cursor: str | None = None, credential: str | None = None) -> dict:
+              cursor: str | None = None, credential: str | None = None,
+              registered_contexts_only: bool = False) -> dict:
     """Use the same scope and URL for renewal; include a confirmed replay cursor."""
     if not name or not board or not url or not secret or not 0 < ttl_ms <= 30 * 86400 * 1000:
         raise ValueError("explicit event, board, endpoint, secret and bounded TTL required")
@@ -17,6 +18,8 @@ def subscribe(request_id: int, *, name: str, board: str, url: str, secret: str,
         if not task_id:
             raise ValueError("task_id must not be empty")
         arguments["task_id"] = task_id
+    if registered_contexts_only:
+        arguments["registered_contexts_only"] = True
     params = {"name": name, "arguments": arguments,
               "delivery": {"mode": "webhook", "url": url, "secret": secret},
               "ttlMs": ttl_ms}

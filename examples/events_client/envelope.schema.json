@@ -85,6 +85,13 @@
         },
         "truncated": {
           "type": "boolean"
+        },
+        "context_id": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 160
         }
       }
     }
