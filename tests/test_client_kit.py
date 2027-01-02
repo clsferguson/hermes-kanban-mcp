@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 import jsonschema
 import pytest
+from mcp.shared.exceptions import MCPError
 
 from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
 from hermes_kanban_mcp.events.extension import (EventsSubscribeParams, EventsUnsubscribeParams,
@@ -275,3 +276,126 @@ def test_board_resync_requires_separate_board_level_grant():
     req = client.subscribe(2, name="kanban.board.resynced", board="default",
                            url="https://receiver.example/resync", secret=ROTATED)
     assert req["params"]["arguments"] == {"board": "default"}
+
+
+@pytest.mark.anyio
+async def test_long_lived_grant_renewal_outage_restart_expiry_and_replay(tmp_path, monkeypatch):
+    """Deterministic elapsed time across real registration, delivery and reopen."""
+    clock = [NOW]
+    monkeypatch.setattr(store_module.time, "time", lambda: clock[0])
+    path = str(tmp_path / "long-lived.json")
+    inbox = {}
+    calls = []
+    available = True
+    sid = None
+
+    def accept(event):
+        inbox.setdefault(event["eventId"], event)
+        return True
+
+    def handle(request):
+        payload = json.loads(request.content)
+        calls.append((clock[0], payload.get("type"), request.headers["webhook-signature"]))
+        if not available:
+            return httpx.Response(503)
+        status, response = receiver.receive(
+            request.headers, request.content, secrets=[SECRET, ROTATED],
+            board="default", task_id="t_example",
+            event_name="kanban.task.completed", accept=accept,
+            subscription_id=sid, now=clock[0])
+        return httpx.Response(status, json=response)
+
+    def reopen():
+        store = SubscriberStore(path)
+        sender = WebhookSender(
+            store=store, inner_transport=httpx.MockTransport(handle),
+            resolver=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", 0))],
+            clock=lambda: clock[0])
+        hub = EventHub(store, boards=("default",), base_url="http://fixture.invalid",
+                       sender=sender)
+        ext = KanbanEventsExtension(hub, credentials={"fixture": "fixture-only"},
+                                    sender=sender, refresh_window=300)
+        methods = {method.method: method for method in ext.methods()}
+        return store, sender, hub, methods
+
+    def request(key, cursor=None):
+        return client.subscribe(1, name="kanban.task.completed", board="default",
+                                task_id="t_example", url="https://receiver.example/hook",
+                                secret=key, cursor=cursor, ttl_ms=4_000_000,
+                                credential="fixture-only")
+
+    async def register(key, cursor=None):
+        binding = methods["events/subscribe"]
+        return await binding.handler(None, binding.params_type.model_validate(request(key, cursor)["params"]))
+
+    def emit(i):
+        hub._on_batch("default", [dict(id=i, kind="completed", task_id="t_example",
+                                       run_id=3, created_at=clock[0])], i)
+
+    def received():
+        return [event["data"]["cursor"] for event in inbox.values()]
+
+    store, sender, hub, methods = reopen()
+    try:
+        first = await register(SECRET)
+        sid = first["id"]
+        assert store.get(sid).expires_at == NOW + 4000
+        assert store.get(sid).refresh_before == NOW + 3700
+        emit(1)
+        await hub.drain()
+        assert received() == [1]
+
+        # Verification cache expired; failed renewal must leave the old grant intact.
+        clock[0] = NOW + 3650
+        available = False
+        with pytest.raises(MCPError):
+            await register(ROTATED, "default:1")
+        assert store.get(sid).expires_at == NOW + 4000
+        assert store.get(sid).secret == SECRET
+        assert not store.get(sid).revoked
+        emit(2)
+        await hub.drain()
+        assert received() == [1]
+
+        clock[0] = NOW + 3700
+        available = True
+        renewed = await register(ROTATED, "default:1")
+        assert renewed["id"] == sid
+        assert store.get(sid).expires_at == NOW + 7700
+        assert store.get(sid).active_secrets(clock[0]) == [ROTATED, SECRET]
+        await hub.drain()
+        assert received() == [1, 2]
+        assert len(calls[-1][2].split()) == 2
+
+        await sender.aclose()
+        clock[0] = NOW + 4100
+        store, sender, hub, methods = reopen()
+        assert store.get(sid).expires_at == NOW + 7700
+        assert store.get(sid).active_secrets(clock[0]) == [ROTATED]
+        emit(3)
+        await hub.drain()
+        assert received() == [1, 2, 3]
+        assert len(calls[-1][2].split()) == 1
+
+        # After expiry, retained rows still exist, but no delivery may occur.
+        clock[0] = NOW + 7701
+        emit(4)
+        await hub.drain()
+        assert received() == [1, 2, 3]
+        assert store.get(sid).revoked
+        assert not store.pending(sid)
+        await sender.aclose()
+        store, sender, hub, methods = reopen()
+        recovered = await register(ROTATED, "default:3")
+        assert recovered["id"] == sid
+        assert recovered["truncated"] is False
+        await hub.drain()
+        assert received() == [1, 2, 3, 4]
+        binding = methods["events/unsubscribe"]
+        stop = client.unsubscribe(2, request(ROTATED))
+        await binding.handler(None, binding.params_type.model_validate(stop["params"]))
+        emit(5)
+        await hub.drain()
+        assert received() == [1, 2, 3, 4]
+    finally:
+        await sender.aclose()

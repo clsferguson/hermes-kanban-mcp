@@ -57,6 +57,21 @@ configuration. Renew using the same principal, name, arguments and URL before
 `refreshBefore`; retain the previous key during the bounded rotation window.
 Use `unsubscribe(2, request)` only when you intend to revoke this grant.
 
+### Maintain a finite lease
+
+The client owns renewal. Persist the grant's `refreshBefore`, its exact
+registration scope and the last confirmed receipt checkpoint. Renew before
+the deadline with the same authorized scope and URL; a failed verification
+leaves the existing still-valid grant unchanged. Use bounded backoff, and
+keep the previous signing key only during the announced rotation window.
+If a lease expires, the server stops sending and discards its pending
+outbox. Re-register and replay from the last confirmed receipt checkpoint;
+recovery is limited by retained history and may require reconciliation.
+A server restart does not extend a grant. The offline conformance fixture
+exercises renewal, failed verification, outage, key rotation, persisted
+restart, expiry, replay and explicit unsubscribe over simulated elapsed
+time. It does not establish that any specific hosted client renews leases.
+
 ## 2. Receive and acknowledge
 
 Your web framework needs to reject ambiguous duplicate headers, limit request
