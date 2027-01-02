@@ -108,16 +108,16 @@ _TOOL_GROUPS = (
     "- Worker control: kanban_reclaim, kanban_terminate_run, kanban_dispatch.\n"
 )
 INSTRUCTIONS = (
-    "Tools for a Hermes Agent Kanban board. Some may be disabled by the operator.\n"
+    "Tools for a Hermes Agent Kanban board. Some may be disabled by the operator. Use only the available tools; do not work around restrictions.\n"
     + _TOOL_GROUPS
     + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
     "takes an optional `board`.\n"
     "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
-    "domain; the same guides are MCP resources under kanban://guides/*."
+    "domain, filtered to available capabilities; the same guides are MCP resources under kanban://guides/*."
 )
 # Discovery mode (HERMES_KANBAN_META_TOOLS=true): the catalogued tools collapse to two meta tools.
 META_INSTRUCTIONS = (
-    "Tools for a Hermes Agent Kanban board, in discovery mode. Some catalogued tools may be disabled "
+    "Tools for a Hermes Agent Kanban board, in discovery mode. Use only tools in your available catalog; do not work around restrictions. Some catalogued tools may be disabled "
     "by the operator.\n"
     "- kanban_discover(query, category): search the tool catalog (names, descriptions, input schemas, "
     "annotation hints); an empty query lists the categories.\n"
@@ -180,6 +180,8 @@ def build_server(
     ``mcp_auth`` enables the optional NPM-style bearer gate on the HTTP transports
     (``HERMES_KANBAN_MCP_ACCESS_TOKEN``); when omitted or disabled the server keeps the
     byte-identical anonymous trusted-LAN default and the credential route."""
+    # Selection/guide registration share the same deny tokens, even for one-shot iterables.
+    disabled = tuple(disabled or ())
     auth_kwargs: dict[str, Any] = {}
     if mcp_auth is not None and mcp_auth.enabled:
         from hermes_kanban_mcp.auth import StaticTokenVerifier, auth_settings_for
@@ -202,6 +204,7 @@ def build_server(
     reg = _Registry()
     catalog: dict[str, dict[str, Any]] = {}
     selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check
+    guide_available: set[str] = set()  # actual executable typed capabilities
 
     async def _probe_gap_support() -> Optional[dict[str, bool]]:
         """Which CreateTaskBody gap fields this Hermes accepts, per its OpenAPI schema.
@@ -915,8 +918,7 @@ def build_server(
 
     # ===================================================================================
     # Workflow guides (bundled skills): callable fallback for clients without MCP resources.
-    # The kanban://guides/* resources carry the same content and are registered below,
-    # regardless of tool policy.
+    # The resources and callable fallback share the actual capability-filtered guides.
     # ===================================================================================
 
     @tool(read_only=True, idempotent=True)
@@ -924,7 +926,7 @@ def build_server(
         """List the bundled workflow guides (topic, domain, tools covered, resource uri).
         The same content is available as kanban://guides/* MCP resources; read one with
         kanban_guide_get(topic)."""
-        return {"guides_version": GUIDES_VERSION, "topics": guide_topics()}
+        return {"guides_version": GUIDES_VERSION, "topics": guide_topics(guide_available)}
 
     @tool(read_only=True, idempotent=True)
     async def kanban_guide_get(
@@ -932,7 +934,7 @@ def build_server(
     ) -> dict[str, Any]:
         """Read one bundled workflow guide (markdown) for the tools you are about to use."""
         try:
-            content = read_guide(topic)
+            content = read_guide(topic, guide_available)
         except ValueError as exc:
             raise ToolError(str(exc))
         return {"topic": topic, "guides_version": GUIDES_VERSION, "content": content}
@@ -940,6 +942,11 @@ def build_server(
     selected = (register_meta_tools(mcp, reg.specs, catalog, enabled, disabled)
                 if meta_tools else select_tools(reg.specs, enabled, disabled))
     selected_holder.update(selected)
+    # In discovery mode the underlying catalog is callable only if the dispatcher
+    # itself is available. Do not advertise actionable guides in discover-only mode.
+    if not meta_tools or "kanban_call" not in _expand(
+            disabled or [], reg.specs, set(reg.specs) | set(META_TOOL_NAMES)):
+        guide_available.update(selected)
     if not meta_tools:
         for name in list(reg.specs):
             if name not in selected:
@@ -947,7 +954,7 @@ def build_server(
     mcp.kanban_tool_specs = {n: s for n, s in reg.specs.items() if n in selected}  # type: ignore[attr-defined]
     mcp.kanban_all_tool_specs = dict(reg.specs)  # type: ignore[attr-defined]
     mcp.kanban_meta_mode = meta_tools  # type: ignore[attr-defined]
-    mcp.kanban_guide_resource_count = register_guide_resources(mcp)  # type: ignore[attr-defined]
+    mcp.kanban_guide_resource_count = register_guide_resources(mcp, guide_available)  # type: ignore[attr-defined]
     return mcp
 
 

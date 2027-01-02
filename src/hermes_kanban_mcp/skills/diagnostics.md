@@ -1,36 +1,32 @@
 # Diagnostics
 
-Finding out why work is stuck, slow or failing. Tools: `kanban_diagnostics`,
-`kanban_task_log`, `kanban_active_workers`, `kanban_get_run`, `kanban_inspect_run`,
-`kanban_stats`, `kanban_show`.
+Investigate stuck or failing work using evidence, not elapsed time or repeated retries.
 
-## Board health
+## Read first
 
-- `kanban_diagnostics(severity=...)`: tasks showing distress signals, worst first —
-  stranded in `ready` (assignee never claims: typo'd profile, missing agent), stale
-  `running` claims, running with open parents, review-dependency deadlocks.
-- `kanban_stats`: counts per status and assignee, plus the age of the oldest ready task.
-- `kanban_active_workers`: every running worker (run id, task, profile, pid, heartbeat,
-  claim expiry).
+- `kanban_diagnostics` and `kanban_stats`: distress signals, queue age and counts.
+- `kanban_active_workers`: active claims, heartbeats, profiles and run IDs. A worker
+  waiting for available capacity is not necessarily hung.
+- `kanban_show`: current state, parents, comments, run history, child results and events.
+  It returns compact sections by default; expand only what matters. Heartbeats are
+  omitted by default; request them when diagnosing claim liveness.
+- `kanban_task_log(task_id=..., tail=...)`: bounded tail of worker output. `kanban_get_run` gives status,
+  outcome and timing; `kanban_inspect_run` gives actual process statistics.
 
-## A single task
+Read current activity and correlate the same run ID. CPU, heartbeat, log activity,
+and real progress are different signals. Look at prior run errors and the latest
+known output; do not infer success or failure from silence alone.
 
-- `kanban_show(task_id)`: full state — comments, recent events, runs (attempts),
-  parent/child links and child results. Heartbeats are dropped by default;
-  `include_heartbeats` keeps them.
-- `kanban_task_log(task_id, tail=...)`: the worker's stdout/stderr, last N bytes
-  (default 20000).
-- `kanban_get_run(run_id)` / `kanban_inspect_run(run_id)`: one attempt's
-  status/outcome/summary/timings, and live process stats for its worker.
+## Diagnose, then act
 
-## Retry forensics
+Inspect the concrete failure, prerequisite state, capacity and current card state.
+Common outcomes include timed_out, crashed, spawn_failed, reclaimed, gave_up and
+protocol_violation. A small bounded retry is justified only after a change in
+conditions or meaningful new evidence. Do not retry a denied tool via alternate
+paths, work around authorization, loop on identical errors or repeat writes to
+discover whether the first succeeded.
 
-On a retry, read the prior runs before redoing work. Outcome values and what they mean:
-`timed_out` (runtime cap exceeded), `crashed` (worker process died), `spawn_failed`
-(profile/config problem), `reclaimed`, `gave_up` (consecutive-failure circuit breaker),
-`protocol_violation` (worker exited without a board call). The run's error and summary
-tell you what failed — change the approach, do not repeat the same path.
-
-Make a bounded retry only when new evidence changes the approach. When access,
-approval or a dependency is missing, report the concrete blocker, last verified
-state and next decision. Avoid repeated writes to diagnose an unknown outcome.
+Summarize the exact card/run, last verified state, cause (or best-supported
+hypothesis), and proposed next step. No worker termination, reclaim, dispatch,
+state change, or retry merely because progress appears slow; follow the user’s
+authorization for those actions. If a decision is needed, report the specific ask.

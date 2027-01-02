@@ -10,6 +10,7 @@ from mcp import Client
 
 from hermes_kanban_mcp.client import HermesClient
 from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events.contexts import CallbackContextStore
 from hermes_kanban_mcp.events.store import SubscriberStore
 from hermes_kanban_mcp.guides import GUIDES_VERSION, TOPICS, build_index, guide_topics, read_guide
 from hermes_kanban_mcp.server import build_server
@@ -18,6 +19,7 @@ from tests.conftest import call
 pytestmark = pytest.mark.anyio
 
 INDEX_URI = "kanban://guides/index"
+BASE_TOPICS = {t.topic for t in TOPICS} - {"event-callbacks", "callback-contexts"}
 
 
 # --- manifest / shipped files -------------------------------------------------
@@ -46,7 +48,7 @@ def test_index_manifest_covers_every_tool():
 async def test_guide_resources_are_listed(mcp_client):
     result = await mcp_client.list_resources()
     uris = {r.uri for r in result.resources}
-    assert uris == {INDEX_URI} | {f"kanban://guides/{t.topic}" for t in TOPICS}
+    assert uris == {INDEX_URI} | {f"kanban://guides/{topic}" for topic in BASE_TOPICS}
     for r in result.resources:
         assert r.mime_type == "text/markdown" and r.description and r.name
 
@@ -55,12 +57,13 @@ async def test_index_resource_is_versioned_and_complete(mcp_client):
     result = await mcp_client.read_resource(INDEX_URI)
     text = result.contents[0].text
     assert GUIDES_VERSION in text
-    for topic in TOPICS:
-        assert topic.topic in text
+    for topic in BASE_TOPICS:
+        assert topic in text
+    assert 'event-callbacks' not in text and 'callback-contexts' not in text
 
 
 async def test_every_guide_reads_and_covers_its_tools(mcp_client):
-    for topic in TOPICS:
+    for topic in (t for t in TOPICS if t.topic in BASE_TOPICS):
         result = await mcp_client.read_resource(f"kanban://guides/{topic.topic}")
         text = result.contents[0].text
         assert text.startswith("#")
@@ -74,8 +77,9 @@ async def test_guide_list_tool(mcp_client):
     err, out = await call(mcp_client, "kanban_guide_list")
     assert not err
     assert out["guides_version"] == GUIDES_VERSION
-    assert out["topics"] == guide_topics()
-    assert {row["topic"] for row in out["topics"]} == {t.topic for t in TOPICS}
+    names = {tool.name for tool in (await mcp_client.list_tools()).tools}
+    assert out["topics"] == guide_topics(names)
+    assert {row["topic"] for row in out["topics"]} == BASE_TOPICS
 
 
 async def test_guide_get_tool_matches_resource(mcp_client):
@@ -102,15 +106,18 @@ async def test_guide_tools_are_read_only_and_idempotent(mcp_client):
 
 # --- operator policy -------------------------------------------------------------
 
-async def test_guide_tools_obey_the_allowlist_and_resources_survive(hermes):
-    """HERMES_KANBAN_TOOLS=@core drops the fallback tools; resources are policy-independent."""
+async def test_guide_tools_obey_the_allowlist_and_resources_are_filtered(hermes):
+    """@core retains the index and only guides with relevant permitted tools."""
     http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
     server = build_server(http, enabled=["@core"])
     async with Client(server) as client:
         names = {t.name for t in (await client.list_tools()).tools}
         assert "kanban_guide_list" not in names and "kanban_list" in names
         uris = {r.uri for r in (await client.list_resources()).resources}
-        assert INDEX_URI in uris and len(uris) == len(TOPICS) + 1
+        assert uris == {INDEX_URI, 'kanban://guides/task-creation', 'kanban://guides/state-changes'}
+        content = (await client.read_resource('kanban://guides/task-creation')).contents[0].text
+        assert '**Tool availability:**' in content and 'kanban_create_task' in content
+        assert 'do not' in content
     await http.aclose()
 
 
@@ -136,6 +143,7 @@ async def guide_tool_schemas(hermes, tmp_path):
         boards=("default",),
         base_url="http://hermes.test",
         token=None,
+        contexts=CallbackContextStore(str(tmp_path / "contexts.sqlite3")),
     )
     http = HermesClient("http://hermes.test", transport=hermes.transport)
     try:
@@ -203,3 +211,69 @@ def test_guides_are_platform_neutral():
         text = read_guide(topic.topic)
         for needle in ("/home/", "/Users/", "Cory", "cory"):
             assert needle not in text, (topic.topic, needle)
+
+# --- capability-aware guide behavior -------------------------------------------
+
+@pytest.mark.parametrize("meta", [False, True])
+async def test_readonly_policy_hides_mutating_workflow_topics(hermes, meta):
+    http = HermesClient("http://hermes.test", transport=hermes.transport)
+    try:
+        async with Client(build_server(http, enabled=["@readonly"], meta_tools=meta)) as client:
+            async def invoke(name, args=None):
+                if meta:
+                    return await call(client, "kanban_call", {"tool": name, "args": args or {}})
+                return await call(client, name, args or {})
+            err, out = await invoke("kanban_guide_list")
+            assert not err
+            assert {row["topic"] for row in out["topics"]} == {"diagnostics", "notifications", "attachments"}
+            assert {r.uri for r in (await client.list_resources()).resources} == {
+                INDEX_URI, "kanban://guides/diagnostics", "kanban://guides/notifications",
+                "kanban://guides/attachments"}
+            err, hidden = await invoke("kanban_guide_get", {"topic": "review-handoffs"})
+            if meta:
+                assert hidden["ok"] is False
+            else:
+                assert err
+            err, visible = await invoke("kanban_guide_get", {"topic": "attachments"})
+            assert not err and "**Tool availability:**" in visible["content"]
+            assert "kanban_upload_attachment" in visible["content"]
+            resource = (await client.read_resource("kanban://guides/attachments")).contents[0].text
+            assert visible["content"] == resource
+            row = next(r for r in out["topics"] if r["topic"] == "attachments")
+            assert "kanban_upload_attachment" not in row["tools"]
+            assert "kanban_upload_attachment" in row["unavailable_tools"]
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.parametrize("contexts", [False, True])
+async def test_optional_guides_follow_registered_feature_tools(hermes, tmp_path, contexts):
+    http = HermesClient("http://hermes.test", transport=hermes.transport)
+    hub = EventHub(SubscriberStore(str(tmp_path / "events.json")), boards=("default",),
+                   base_url="http://hermes.test", token=None,
+                   contexts=CallbackContextStore(str(tmp_path / "contexts.sqlite3")) if contexts else None)
+    try:
+        async with Client(build_server(http, events=hub)) as client:
+            err, out = await call(client, "kanban_guide_list")
+            assert not err
+            expected = BASE_TOPICS | {"event-callbacks"} | ({"callback-contexts"} if contexts else set())
+            assert {r["topic"] for r in out["topics"]} == expected
+            assert {r.uri for r in (await client.list_resources()).resources} == {
+                INDEX_URI} | {f"kanban://guides/{topic}" for topic in expected}
+    finally:
+        await http.aclose()
+
+
+async def test_discover_only_surface_has_index_without_actionable_guides(hermes):
+    http = HermesClient("http://hermes.test", transport=hermes.transport)
+    try:
+        async with Client(build_server(http, meta_tools=True, disabled=iter(["kanban_call"]))) as client:
+            assert {r.uri for r in (await client.list_resources()).resources} == {INDEX_URI}
+    finally:
+        await http.aclose()
+
+
+def test_guide_manifest_exactly_tracks_all_tool_references():
+    for topic in TOPICS:
+        assert set(topic.primary) <= set(topic.tools)
+        assert set(topic.tools) == set(_TOOL_REF.findall(read_guide(topic.topic))), topic.topic

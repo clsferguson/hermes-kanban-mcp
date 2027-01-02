@@ -244,20 +244,30 @@ requests; use a homogeneous Hermes deployment. Never create-then-detect.
 
 ## Workflow guides (bundled skills)
 
-The server ships six concise, platform-neutral workflow guides (task creation,
-dependency-aware delegation, reviews/handoffs, diagnostics, safe state changes, notification
-behavior) inside the package (`src/hermes_kanban_mcp/skills/`). They are exposed two ways, so
-clients without MCP resources support are not left out:
+The guides ship in the installed package (`src/hermes_kanban_mcp/skills/`).
+They cover task creation, delegation, reviews and handoffs, diagnostics, safe
+state changes, Hermes notifications, attachments, optional event callbacks
+and optional shared callback context records.
 
-- **MCP resources** — `resources/list` shows a versioned index (`kanban://guides/index`) plus
-  one resource per topic (`kanban://guides/<topic>`, `text/markdown`). Read one with
-  `resources/read`.
-- **Callable fallback** — `kanban_guide_list` / `kanban_guide_get` return the same content for
-  clients that only speak tools. They are ordinary tools: `HERMES_KANBAN_TOOLS` /
-  `HERMES_KANBAN_EXCLUDE_TOOLS` (and client-side filters) switch them off like anything else.
+- **MCP resources:** `resources/list` exposes a versioned index at
+  `kanban://guides/index` and one Markdown resource per relevant topic.
+- **Callable fallback:** `kanban_guide_list` and `kanban_guide_get` expose
+  the same versioned content for clients that only support tools. In discovery
+  mode, invoke them through the catalog dispatcher.
 
-Resources are registered regardless of tool policy — they change nothing, and clients that do
-not support resources ignore them. Guides are documentation only; no board state changes.
+The index and both access paths reflect the actual server's selected tools.
+A topic is omitted when none of its workflow-specific tools are executable;
+optional event and context guides appear when their related capabilities
+are available. Partially applicable guides identify unavailable tool names
+and instruct the assistant to skip disabled steps, not work around them.
+The tool list in each manifest row contains available tools and
+`unavailable_tools` identifies other references. Native events are a separate
+protocol capability and tool filtering does not disable the events extension itself.
+
+The index remains readable as documentation even when the callable guide
+tools are disabled. It is not an authorization mechanism or an alternate
+path to disabled capabilities. Actual API tools enforce permissions and
+tool selection.
 
 ## Configuration
 
@@ -571,8 +581,7 @@ status codes are copied from `plugins/kanban/dashboard/plugin_api.py`. It covers
   equivalence, and the stdio/streamable-http meta handshakes (`tests/test_meta.py`,
   `tests/test_transports.py`).
 - **Workflow guides:** the versioned resource index and per-topic resources, the fallback
-  tools over both transports, and their policy behaviour (allowlist/denylist; resources
-  survive).
+  tools over both transports, and their policy-aware index/resources (allowlist/denylist and optional feature coverage).
 
 **Route coverage.** `tests/test_coverage.py` scans the real router source for `@router.*`
 routes. It fails if a route has no tool and isn't listed in `EXCLUDED_ROUTES`, or if a tool

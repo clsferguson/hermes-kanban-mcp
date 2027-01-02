@@ -21,7 +21,25 @@ It is a bridge to Hermes, not a replacement for its dashboard, workers, or sched
 - Receive optional completion, review and blocked-task notifications in compatible MCP clients.
 - Limit which tools a client can access, or use a compact two-tool discovery mode.
 
-Six bundled workflow guides teach connected assistants how to use the board effectively.
+## Built-in workflow guides
+
+The MCP ships its own concise, platform-neutral agent guidance. There is nothing extra to install. Assistants can use `kanban_guide_list` and `kanban_guide_get`, or MCP resources under `kanban://guides/*`. In discovery mode the guide tools are available through the same discovery/call interface.
+
+| Guide | What it helps an assistant do |
+| --- | --- |
+| Task creation | File clear, retry-safe tasks without premature dispatch. |
+| Delegation | Choose profiles, dependencies and release gates without deadlocks. |
+| Reviews and handoffs | Produce complete evidence and independently verify outcomes. |
+| Diagnostics | Investigate stuck or failing work without busy loops. |
+| Safe state changes | Understand status transitions, worker control and bulk risks. |
+| Notifications | Set up Hermes messaging updates. |
+| Attachments | Share bounded work artifacts and protect private information. |
+| Event callbacks (optional) | Register and recover reliable task notifications. |
+| Shared callback inbox (optional) | Save and retrieve task context for later conversations. |
+
+Only relevant guides are advertised: optional or entirely unavailable workflows are omitted, and partially available guides identify disabled steps. Tool policy still controls what the assistant may actually invoke.
+
+[More about the workflow guides](docs/reference.md#workflow-guides-bundled-skills).
 
 ## Quick start
 

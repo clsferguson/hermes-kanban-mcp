@@ -1,27 +1,29 @@
 # Safe state changes
 
-Every status change has its own tool; there is no generic status setter. The status tools
-read the task's current status first and refuse the wrong starting status, so the MCP
-annotations stay honest: only **destructive** tools can stop a worker or reverse an
-outcome.
+Read the current task and dependency graph first using `kanban_show`. Every status
+verb has a specific meaning and some can stop workers or release dependents.
 
-| Tool | Accepts | Notes |
-| --- | --- | --- |
-| `kanban_unblock` | `blocked`, `scheduled` only | resumes where it left off: ready, todo (parent open) or review |
-| `kanban_block`, `kanban_request_review` | `ready` | refuse running tasks; an authorized operator can reclaim a worker when necessary |
-| `kanban_schedule` | `todo`, `ready`, `blocked` | waits on time or an external event |
-| `kanban_move` | triage/todo/ready | refuses `running`, `review`, `done`, `archived` |
-| `kanban_reopen_review` | `review` only | the reviewer's "changes requested" verdict |
-| `kanban_reopen` | `done`/`archived` only | re-gates dependents and stops their workers |
-| `kanban_complete`, `kanban_archive`, `kanban_delete` | outcome decisions | destructive; `kanban_delete` has no undo — prefer `kanban_archive` |
-| `kanban_reclaim`, `kanban_terminate_run` | running work | stop the worker (SIGTERM, then SIGKILL) and return the card to the queue; operator/orchestrator actions — the run does not resume in place |
+| Tool | Intended starting state / effect |
+| --- | --- |
+| `kanban_unblock` | Blocked or Scheduled; may return to ready/todo/review. |
+| `kanban_block`, `kanban_request_review` | Ready; refuse running work. |
+| `kanban_schedule` | Todo, ready or blocked; deliberate wait on time/event. |
+| `kanban_move` | Targets triage/todo/ready; refuses running, review, done and archived. |
+| `kanban_reopen_review` | Review; changes-requested verdict. |
+| `kanban_reopen` | Done/archived; re-gates dependents and may stop workers. |
+| `kanban_complete` | Outcome decision from an eligible state (not Triage); can override an active claim and release children. |
+| `kanban_archive` | Preserve history while removing from board; can affect dependencies. |
+| `kanban_delete` | Permanent deletion; prefer archive if preservation is wanted. |
+| `kanban_reclaim`, `kanban_terminate_run` | Stop a running worker and return work to queue; the stopped run does not resume. |
 
-The underlying PATCH is status-dependent: `ready` from `running` reclaims the run (kills
-the worker); `ready` from `review` reopens it. `kanban_bulk_update` applies one change to
-many tasks and returns a per-id ok/error list; it is **not atomic** and it bypasses the
-per-verb guards above — it can complete, reopen, reclaim or archive many tasks at once.
-Only enable it for agents you would also trust with `kanban_complete` and
-`kanban_archive`.
+An authorized operator can reclaim before rerouting a running task. Never use it
+as a worker-side pause. Scheduled is for planned waits, Blocked for genuine
+impediments or decisions; dependencies are for automatic release when satisfied.
+Do not change a task simply to reduce board clutter or manufacture progress.
 
-Verify every write with `kanban_show`. A small race remains between the status read and
-the write.
+`kanban_bulk_update` is not atomic. It can bypass per-verb guards in ordinary typed
+mode unless strict bulk policy is enabled. Discovery mode enforces the disabled-verb
+policy for bulk calls. Prefer the narrowest permitted tool, and never route around
+a disabled capability with bulk updates, another API, direct database edits or
+an agent handoff. Verify each write and each result after a bulk action. Status
+may change between the pre-read and write; if it did, re-read and reassess.

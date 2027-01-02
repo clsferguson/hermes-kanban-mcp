@@ -230,7 +230,7 @@ Recreate the container after an environment change, reconnect/re-scan the client
 
 ### Regular Kanban workflows
 
-The normal tools already support task creation, assignment, dependencies, comments, attachments, review states, scheduling, live worker diagnostics and logs. The bundled workflow guides explain how to use them. To keep a task from running prematurely, create it in Triage, check its content and dependencies, and release it only when authorized.
+The normal tools already support task creation, assignment, dependencies, comments, attachments, review states, scheduling, live worker diagnostics and logs. The built-in workflow guides explain how to use them. Ask your assistant to list the available guides and read the relevant one before coordinating work. In discovery mode it finds and invokes the same guide tools through the catalog. An index remains available as an MCP resource, and guides for disabled workflows are omitted. To keep a task from running prematurely, create it in Triage, check its content and dependencies, and release it only when authorized.
 
 Hermes auxiliary-model helpers for specification, decomposition and estimation use Hermes's own configured model. They may need a longer client timeout; the default `HERMES_LLM_TIMEOUT` is 180 seconds.
 

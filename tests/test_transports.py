@@ -270,9 +270,10 @@ async def test_streamable_http_guide_resources_and_fallback(live_fake):
         async with Client(f"http://127.0.0.1:{port}/mcp") as client:
             uris = {r.uri for r in (await client.list_resources()).resources}
             assert "kanban://guides/index" in uris
-            # index + one resource per guide topic (version-aware: the migrated
-            # notification guide is registered alongside the five workflow guides)
-            assert len(uris) == len(TOPICS) + 1
+            # Base transport has no optional event/context tools.
+            assert uris == {"kanban://guides/index"} | {
+                f"kanban://guides/{t.topic}" for t in TOPICS
+                if t.topic not in {"event-callbacks", "callback-contexts"}}
             err, out = await call(client, "kanban_guide_list")
             assert not err and out["topics"]
     finally:

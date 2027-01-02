@@ -1,46 +1,35 @@
 # Dependency-aware delegation
 
-Assigning work and sequencing it with parent/child links. Tools: `kanban_assign`,
-`kanban_link`, `kanban_unlink`, `kanban_list_profiles`, `kanban_assignees`, and
-`kanban_create_task(parents=...)`.
+Design the smallest useful task graph. Each card should have one owner, clear acceptance
+criteria, and a handoff another worker can actually use.
 
-## Check assignees first
+## Profiles and dependencies
 
-`kanban_assignees` lists the profiles tasks can be assigned to; `kanban_list_profiles`
-shows installed profiles with their descriptions. Assign with `kanban_create_task`
-(`assignee=...`) or `kanban_assign` — the latter is refused while the task is running;
-an operator frees it first with `kanban_reclaim` (which ends the run); an empty string
-unassigns.
+Verify profiles with `kanban_assignees` and `kanban_list_profiles`; use existing project
+conventions and the right role, rather than guessing profile names. Use `kanban_create_task`
+with parents or `kanban_link` for existing tasks. Ensure child and parent are on the
+intended board; avoid cycles and unnecessary duplicate handoffs.
 
-## Parents gate children
+- Open parents gate a child in todo. It becomes eligible when every parent is done or
+  archived. Archiving a prerequisite is not proof its work passed; confirm the result.
+- Linking a running child is rejected by the normal tool. `kanban_unlink` can make work
+  immediately eligible. Reopening a completed parent with `kanban_reopen` can stop
+  dependent workers. Verify actual state before changing links.
+- Use `kanban_assign` only when ready for execution; reassignment of running work may
+  require an authorized operator to `kanban_reclaim` first. Reclaim ends the worker;
+  it is not a pause-and-resume.
+- A hold for human approval belongs in Blocked; a deliberate time/event wait belongs
+  in Scheduled. A dependency releases automatically, so don't model an approval as
+  an ordinary completion unless the approval is genuinely represented by that card.
 
-- A child with open parents waits in `todo`; the dispatcher promotes it to `ready` when
-  every parent is `done`/`archived`.
-- `kanban_create_task(parents=[...])` declares dependencies at creation; `kanban_link`
-  adds them later (it reports `gated: true` and records a `dependency_wait` event when it
-  demotes a ready child). `kanban_unlink` removes a dependency; the child may become ready
-  immediately.
-- Linking a *running* child is rejected — a link cannot gate work already claimed. The one
-  exception: an active worker linking its own card immediately before a dependency-block
-  handoff.
-- `kanban_complete` on a parent releases its children; `kanban_reopen` on a done parent
-  re-gates them and stops their running workers.
+## Avoid deadlocks and busy waiting
 
-For a discretionary hold, use a blocked, unassigned card. Record who decides
-when work may start and what must be true first. Use a dependency when completion
-of a specific prerequisite should make work eligible automatically. Verify the
-prerequisites and intended assignee before releasing a manual hold.
+If a task needs support, do not gate that support underneath the blocked task. Reference the
+original task in the support card and arrange independent prerequisites. A worker must
+report the blocker through its supported runtime handoff; an external coordinator can
+`kanban_comment` and `kanban_block` an eligible card. Do not reclaim your own run to
+continue working: reclaim terminates it. Check `kanban_show` before assigning or releasing.
 
-## Support cards
-
-A worker blocked on `t_parent` that files a support card must **not**
-`kanban_link(parent_id=t_parent, child_id=t_support)`: the link gates the support card
-behind the very card it exists to unblock, and neither ever runs. Reference the parent id
-in the support card's body instead, and block your own card with a specific reason.
-
-## Do not busy-wait
-
-If you depend on another card, `kanban_block(reason=...)` with a one-sentence ask — it
-refuses running cards, so free the run first (an operator `kanban_reclaim`); the
-dispatcher respawns you when it is unblocked. Do not poll in a loop; keep working on
-anything else you can finish.
+Keep worktrees/workspaces isolated for concurrent code work, agree on an integration owner,
+and record which exact artifact or revision downstream reviews must verify. A parent marked
+done is not a blanket authorization to publish or approve a review.
