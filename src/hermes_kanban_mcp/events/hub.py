@@ -10,11 +10,13 @@ invocation — events are notifications (design §6.4).
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+from hermes_kanban_mcp.events.contexts import CallbackContextStore
 from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
-from hermes_kanban_mcp.events.store import SubscriberStore
+from hermes_kanban_mcp.events.store import Subscriber, SubscriberStore
 from hermes_kanban_mcp.events.tailer import EventTail, RetainedTail
 
 
@@ -34,6 +36,7 @@ class EventHub:
         refresh_window: float = 300.0,
         drain_interval: float = 1.0,
         preview_payload: bool = False,
+        contexts: Optional[CallbackContextStore] = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.store = store
@@ -48,6 +51,8 @@ class EventHub:
         self.refresh_window = refresh_window
         self.drain_interval = drain_interval
         self.preview_payload = preview_payload
+        self.contexts = contexts
+        self._last_context_gc = 0.0
         self._sleep = sleep
         self._tails: dict[str, EventTail] = {}
         self._tasks: list[asyncio.Task] = []
@@ -132,13 +137,51 @@ class EventHub:
             self.store.end_batch(commit=committed_batch)
         return envelope
 
+    def callback_envelope(self, subscriber: Subscriber, envelope: dict[str, Any],
+                          *, source_generation: Optional[int] = None) -> Optional[dict[str, Any]]:
+        """Per-grant metadata only. Never enrich the shared board event log."""
+        if not subscriber.scope.registered_contexts_only:
+            return envelope
+        data = envelope.get("data") or {}
+        board, task, cursor = data.get("board"), data.get("task_id"), data.get("cursor")
+        if self.contexts is None or not subscriber.principal or not board or not task or type(cursor) is not int:
+            return None
+        generation = self.store.board_generation(board)
+        if source_generation is not None and source_generation != generation:
+            return None
+        try:
+            ref = self.contexts.reference(owner=subscriber.principal, board=board,
+                                          generation=generation,
+                                          task_id=task, event_name=envelope["name"], cursor=cursor)
+        except (sqlite3.Error, OSError):
+            # The caller must preserve unresolved work or fail the replay,
+            # never treat an unavailable context store as "not registered".
+            self.store.bump("context_lookup_error")
+            raise
+        if ref is None:
+            return None
+        return {**envelope, "data": {**data, **ref}}
+
     def _route(self, envelope: dict[str, Any]) -> None:
         for subscriber in self.store.list(delivery="webhook"):
             if subscriber.revoked or subscriber.expired():
                 continue
             if matches(subscriber.scope, envelope):
-                self.store.enqueue(subscriber.id, envelope)
-                self._bump("enqueued")
+                try:
+                    delivery = self.callback_envelope(subscriber, envelope)
+                except (sqlite3.Error, OSError):
+                    # Preserve raw work with its source generation in the bounded
+                    # per-grant queue, without blocking ordinary fan-out/cursors.
+                    # Only drain can resolve the pending entry; it cannot send raw.
+                    if self.store.enqueue(subscriber.id, envelope,
+                                          context_pending_generation=self.store.board_generation(
+                                              envelope["data"]["board"])):
+                        self.store.audit(subscriber.id, envelope["eventId"],
+                                         "context_lookup_pending", None, 0)
+                    continue
+                if delivery is not None:
+                    self.store.enqueue(subscriber.id, delivery)
+                    self._bump("enqueued")
         # Bridges are pushed asynchronously by drain(); queueing keeps _route sync.
         scope = SubscriptionScope(boards=self.boards)
         for bridge in self.bridges:
@@ -176,6 +219,12 @@ class EventHub:
         if self.sender is None:
             return
         self.store.expire_sweep(_time.time())
+        if self.contexts is not None and _time.monotonic() - self._last_context_gc >= 60:
+            self._last_context_gc = _time.monotonic()
+            try:
+                self.contexts.expire()
+            except (sqlite3.Error, OSError):
+                self.store.bump("context_cleanup_error")
         bound = getattr(self.sender, "max_attempts", None)  # documented finite retry bound
         for subscriber in self.store.list(delivery="webhook"):
             for item in self.store.pending(subscriber.id, _time.time()):
@@ -184,36 +233,74 @@ class EventHub:
                 now = _time.time()
                 if current is None or current.revoked or current.expired(now):
                     break  # revoked/expired mid-drain: deliver nothing further
-                acknowledged_cursor = (item["envelope"].get("data") or {}).get("cursor")
-                outcome, status = await self.sender.deliver(current, item["envelope"])
-                self.store.note_delivery(current.id, outcome, status)
-                if outcome == "delivered":
-                    self.store.mark_delivered(current.id, event_id, status,
-                                              acknowledged_cursor=acknowledged_cursor)
-                    self.store.audit(current.id, event_id, "delivered", status,
-                                     item["attempts"] + 1)
-                    self._bump("delivered")
-                elif outcome == "quota":
-                    # Quota-blocked: defer without consuming the retry budget.
-                    delay = self.sender.retry_delay(item["attempts"] + 1)
-                    self.store.defer_retry(current.id, event_id, delay, status)
-                    self.store.audit(current.id, event_id, "quota_deferred", status,
-                                     item["attempts"])
-                    self._bump("quota_deferred")
-                elif outcome == "retry":
-                    next_attempts = item["attempts"] + 1
-                    if bound is not None and next_attempts >= bound:
-                        # Finite bound reached: drop-and-audit, never runaway.
-                        self.store.drop(current.id, event_id, status)
-                        self._bump("dropped")
-                    else:
-                        delay = self.sender.retry_delay(next_attempts)
-                        self.store.schedule_retry(current.id, event_id, delay, status)
-                        self.store.audit(current.id, event_id, "retry", status, next_attempts)
-                        self._bump("retried")
-                else:
-                    self.store.drop(current.id, event_id, status)
-                    self._bump("dropped")
+                delivery = item["envelope"]
+                if "context_pending_generation" in item:
+                    try:
+                        delivery = self.callback_envelope(
+                            current, delivery, source_generation=item["context_pending_generation"])
+                    except (sqlite3.Error, OSError):
+                        self.store.defer_retry(current.id, event_id, 60, None)
+                        continue
+                    if delivery is None:
+                        self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                        continue
+                    if not self.store.resolve_pending_context(current.id, event_id, delivery):
+                        continue
+                data = delivery.get("data") or {}
+                if current.scope.registered_contexts_only:
+                    try:
+                        active = (self.contexts.get(current.principal, data.get("context_id", ""))
+                                  if self.contexts is not None and current.principal else None)
+                    except (sqlite3.Error, OSError):
+                        self.store.bump("context_lookup_error")
+                        self.store.defer_retry(current.id, event_id, 60, None)
+                        continue
+                    if active is None or active["generation"] != self.store.board_generation(data["board"]):
+                        # Context cancellation/expiry deliberately stops future sends.
+                        self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                        continue
+                acknowledged_cursor = data.get("cursor")
+                outcome, status = await self.sender.deliver(current, delivery)
+                self._record_delivery(current.id, event_id, item["attempts"],
+                                      acknowledged_cursor, outcome, status, bound)
+
+    def _record_delivery(self, sid: str, event_id: str, attempts: int,
+                         acknowledged_cursor: Optional[int | str],
+                         outcome: str, status: Optional[int], bound: Optional[int]) -> None:
+        """One durable transaction per send outcome, not three full JSON writes.
+
+        No network await occurs inside the batch. If persistence fails, the
+        sender may already have delivered; roll back local receipt/audit state
+        and retry with the same event ID (the documented at-least-once contract).
+        """
+        self.store.begin_batch()
+        committed = False
+        try:
+            self.store.note_delivery(sid, outcome, status)
+            if outcome == "delivered":
+                self.store.mark_delivered(sid, event_id, status,
+                                          acknowledged_cursor=acknowledged_cursor)
+                self.store.audit(sid, event_id, "delivered", status, attempts + 1)
+                metric = "delivered"
+            elif outcome == "quota":
+                # Quota-blocked: defer without consuming the retry budget.
+                delay = self.sender.retry_delay(attempts + 1)
+                self.store.defer_retry(sid, event_id, delay, status)
+                self.store.audit(sid, event_id, "quota_deferred", status, attempts)
+                metric = "quota_deferred"
+            elif outcome == "retry" and (bound is None or attempts + 1 < bound):
+                delay = self.sender.retry_delay(attempts + 1)
+                self.store.schedule_retry(sid, event_id, delay, status)
+                self.store.audit(sid, event_id, "retry", status, attempts + 1)
+                metric = "retried"
+            else:
+                # Finite retry bound/permanent failure: drop and audit.
+                self.store.drop(sid, event_id, status)
+                metric = "dropped"
+            committed = True
+        finally:
+            self.store.end_batch(commit=committed)
+        self._bump(metric)
 
     async def _drain_loop(self) -> None:
         while not self._stop.is_set():

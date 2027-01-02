@@ -114,6 +114,7 @@ class Subscriber:
                 task_id=d.get("scope", {}).get("task_id"),
                 event_types=tuple(d.get("scope", {}).get("event_types") or ()),
                 categories=tuple(d.get("scope", {}).get("categories") or ()),
+                registered_contexts_only=d.get("scope", {}).get("registered_contexts_only") is True,
             ),
             created_at=d.get("created_at", time.time()), expires_at=d.get("expires_at"),
             refresh_before=d.get("refresh_before"), last_cursor=d.get("last_cursor"),
@@ -621,7 +622,7 @@ class SubscriberStore:
 
     # --- outbox (webhook delivery) -----------------------------------------
 
-    def enqueue(self, sid: str, envelope: dict[str, Any]) -> bool:
+    def enqueue(self, sid: str, envelope: dict[str, Any], *, context_pending_generation: Optional[int] = None) -> bool:
         """Queue one envelope for delivery. Returns whether it was NEWLY
         queued (deduplicated against the queue and acknowledged deliveries),
         so a bounded replay can account for capacity exactly (finding N4)."""
@@ -636,7 +637,9 @@ class SubscriberStore:
         if event_id in set(self._delivered.get(sid, ())):
             return False
         queue.append({"event_id": event_id, "envelope": envelope,
-                      "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False})
+                      "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False,
+                      **({"context_pending_generation": context_pending_generation}
+                         if context_pending_generation is not None else {})})
         if len(queue) > OUTBOX_MAX:
             dropped = queue.pop(0)
             dropped["dropped"] = True
@@ -715,6 +718,30 @@ class SubscriberStore:
         self.audit(sid, event_id, "dropped_retry_bound", status, 0)
         self.save()
 
+    def resolve_pending_context(self, sid: str, event_id: str, envelope: dict[str, Any]) -> bool:
+        """Persist the resolved, per-grant envelope before its first send."""
+        self.begin_batch()
+        committed = False
+        try:
+            for item in self._outbox.get(sid, []):
+                if (item["event_id"] == event_id and not item["dropped"]
+                        and "context_pending_generation" in item):
+                    item["envelope"] = envelope
+                    del item["context_pending_generation"]
+                    committed = True
+                    return True
+            return False
+        finally:
+            self.end_batch(commit=committed)
+
+    def discard_inactive_context(self, sid: str, event_id: str, attempts: int) -> None:
+        """Remove an intentionally cancelled context notification, not a failed send.
+        Do not consume terminal-loss slots or advance the acknowledgement cursor."""
+        queue = self._outbox.get(sid, [])
+        self._outbox[sid] = [item for item in queue if item["event_id"] != event_id]
+        self.audit(sid, event_id, "context_inactive", None, attempts)
+        self.save()
+
     # --- audit + verification cache ----------------------------------------
 
     def note_delivery(self, sid: str, outcome: str, status: Optional[int],
@@ -787,6 +814,9 @@ class SubscriberStore:
         retained = dict.fromkeys(
             ("delivered", "retry", "quota_deferred", "dropped_overflow", "dropped_retry_bound"), 0,
         )
+        if record.scope.registered_contexts_only:
+            retained["context_inactive"] = 0
+            retained["context_lookup_pending"] = 0
         for entry in self._audit:
             outcome = entry.get("outcome")
             if entry.get("subscriber_id") == sid and outcome in retained:

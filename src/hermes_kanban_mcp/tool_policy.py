@@ -154,7 +154,10 @@ def _bulk_policy_violations(payload: dict[str, Any], selected: Iterable[str]) ->
 
 # Event tools exist only when an EventHub is configured. Keep the base catalogue
 # stable for consumers that enumerate it, and merge optional categories at registration.
-EVENT_TOOL_CATEGORIES = {"kanban_events_list": "events", "kanban_events_poll": "events"}
+EVENT_TOOL_CATEGORIES = {"kanban_events_list": "events", "kanban_events_poll": "events",
+                         **{name: "events" for name in ("kanban_callback_context_save",
+                            "kanban_callback_context_get", "kanban_callback_context_list",
+                            "kanban_callback_context_revoke")}}
 
 
 # Meta-dispatch bulk policy: the per-verb tools each kanban_bulk_update feature stands in

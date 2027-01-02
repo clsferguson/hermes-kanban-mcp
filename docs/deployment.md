@@ -61,3 +61,22 @@ before reconnecting clients after upgrades.
    test card and recipient to verify delivery and reconciliation.
 4. Keep the previous pinned image or commit available for rollback. Do not run two
    concurrent event-store writers against the same persistent volume.
+
+
+### Optional callback context records
+
+Set `HERMES_KANBAN_EVENTS_CONTEXTS=1` alongside `HERMES_KANBAN_EVENTS=1`
+to enable the owner-scoped callback context tools and optional
+`registered_contexts_only` subscription argument. This is disabled by
+default and does not migrate or replace `events-store.json`. It creates
+`callback-contexts.sqlite3` in the configured persistent events state
+directory. Keep the directory operator-owned/private; the record database
+is not encrypted. A verified MCP transport principal is required for the
+context tools and context-only registration. Use a dedicated trusted
+authenticated connection, not an anonymous or shared untrusted one.
+Rescan the plugin to discover the opt-in tools and event fields.
+Disabling context records stops context-only sends and cancels their queued
+notifications as they are encountered; it is not a pause. Re-enable and
+reconcile/replay from a confirmed checkpoint if needed. Ordinary grants
+are unchanged.
+See [client integration](client-integration.md#optional-shared-callback-inbox-and-fresh-session-handoff).

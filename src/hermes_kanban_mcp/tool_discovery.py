@@ -5,7 +5,7 @@ import difflib
 import sys
 from typing import Any, Iterable, Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
@@ -93,7 +93,7 @@ def register_meta_tools(mcp: MCPServer, specs: dict[str, ToolSpec],
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
                                     idempotent_hint=False, open_world_hint=False),
     )
-    async def kanban_call(tool: str, args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    async def kanban_call(ctx: Context, tool: str, args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         name = (tool or "").strip()
         entry = catalog.get(name)
         if entry is None:
@@ -124,6 +124,8 @@ def register_meta_tools(mcp: MCPServer, specs: dict[str, ToolSpec],
                 return _meta_error("Bulk update would bypass disabled per-verb tools.",
                                    error_type="bulk_policy", tool=name, violations=violations)
         try:
+            if sdk_tool.context_kwarg is not None:
+                validated[sdk_tool.context_kwarg] = ctx
             return await entry["fn"](**validated)
         except ToolError as exc:
             return _meta_error(str(exc), error_type="tool_error", tool=name)
