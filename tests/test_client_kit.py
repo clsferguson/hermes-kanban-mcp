@@ -497,12 +497,12 @@ async def test_native_create_watch_fast_completion_lost_response_and_retry(herme
             err, before = await call(sdk, "kanban_events_list", {"board": "default"})
             assert not err
             plan = client.prepare_create_watch(before, board="default", idempotency_key="unique-test-key",
-                                               create_arguments={"title": "Fixture"})
+                                               create_arguments={"title": "Fixture", "assignee": "fixture-worker"})
             # Simulate durable caller storage and a response lost after commit.
             plan = json.loads(json.dumps(plan))
-            err, original = await call(sdk, "kanban_create", plan["create_arguments"])
+            err, original = await call(sdk, "kanban_create_task", plan["create_arguments"])
             assert not err and original["events_cursor"] == 5
-            err, reused = await call(sdk, "kanban_create", plan["create_arguments"])
+            err, reused = await call(sdk, "kanban_create_task", plan["create_arguments"])
             assert not err and reused["task_id"] == created_id
             assert reused["events_cursor"] == 8 and create_calls == 2
             assert len([t for t in hermes.tasks.values() if t.get("idempotency_key") == "unique-test-key"]) == 1

@@ -183,7 +183,10 @@ task/key and local generation before building a task-scoped subscription
 from the **original** cursor. Keep the plan until the receipt or canonical
 task reconciliation is confirmed.
 
-Use the returned subscribe replay/truncation information (section 3), and
+After subscription, re-read the board generation as well. If it changed
+during registration, reconcile the canonical task and do not trust the
+prior checkpoint. Use the returned subscribe replay/truncation information
+(section 3), and
 read the canonical task if the event already occurred, the history is
 truncated, the registration is canceled, or the board changed. A cursor
 is not an atomic cross-service create-and-register transaction, and local
