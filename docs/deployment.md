@@ -75,4 +75,8 @@ is not encrypted. A verified MCP transport principal is required for the
 context tools and context-only registration. Use a dedicated trusted
 authenticated connection, not an anonymous or shared untrusted one.
 Rescan the plugin to discover the opt-in tools and event fields.
+Disabling context records stops context-only sends and cancels their queued
+notifications as they are encountered; it is not a pause. Re-enable and
+reconcile/replay from a confirmed checkpoint if needed. Ordinary grants
+are unchanged.
 See [client integration](client-integration.md#optional-shared-callback-inbox-and-fresh-session-handoff).

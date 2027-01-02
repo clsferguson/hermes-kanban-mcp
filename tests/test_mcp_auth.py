@@ -499,3 +499,46 @@ async def test_diagnostics_categories_present(hub):
     assert entry["deliveryStatus"]["active"] is True
     assert entry["challengeVerified"] is True
     assert sorted(entry["eventTypes"]) == ["kanban.task.completed"]
+
+
+@pytest.mark.skipif(ENTRY is None, reason="hermes-kanban-mcp entry point not installed")
+async def test_wire_context_tools_use_actual_sdk_principal(live_fake, tmp_path):
+    """Real SDK/HTTP auth; isolated fake task and scratch context database."""
+    from hermes_kanban_mcp.events.contexts import CallbackContextStore
+
+    url, _ = live_fake
+    port = _free_port()
+    state = tmp_path / "events"
+    proc = _start([ENTRY, "--transport", "streamable-http", "--host", "127.0.0.1",
+                   "--port", str(port)], {"HERMES_URL": url, "HERMES_TOKEN": "tok",
+                   "HERMES_KANBAN_EVENTS": "1", "HERMES_KANBAN_EVENTS_CONTEXTS": "1",
+                   "HERMES_KANBAN_EVENTS_STATE_DIR": str(state),
+                   "HERMES_KANBAN_MCP_ACCESS_TOKEN": TOKEN}, tmp_path)
+    try:
+        _wait_ready(proc, port)
+        base = f"http://127.0.0.1:{port}/mcp"
+        status, _, sid = _post(base, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                     "params": {"protocolVersion": "2025-03-26",
+                                                "capabilities": {},
+                                                "clientInfo": {"name": "fixture", "version": "1"}}},
+                              bearer=TOKEN)
+        assert status == 200
+        def rpc(i, name, arguments, bearer=TOKEN):
+            return _post(base, {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments}}, sid, bearer=bearer)
+        status, answer, _ = rpc(2, "kanban_callback_context_save",
+                               {"task_id": "t_seed", "event_name": "kanban.task.completed",
+                                "board": "default", "generation": 1, "after_cursor": 0,
+                                "topic": "Fixture", "mode": "existing"})
+        assert status == 200 and not answer["result"].get("isError"), answer
+        content = answer["result"].get("structuredContent") or json.loads(answer["result"]["content"][0]["text"])
+        ident = content["id"]
+        store = CallbackContextStore(str(state / "callback-contexts.sqlite3"))
+        assert store.get(BEARER_PRINCIPAL, ident)["topic"] == "Fixture"
+        assert store.get("different-principal", ident) is None
+        assert rpc(3, "kanban_callback_context_get", {"context_id": ident}, bearer=OTHER_TOKEN)[0] == 401
+        status, answer, _ = rpc(4, "kanban_callback_context_get", {"context_id": ident})
+        assert status == 200 and not answer["result"].get("isError"), answer
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

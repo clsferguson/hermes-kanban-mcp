@@ -89,6 +89,7 @@ def register_event_tools(tool: Callable, client: HermesClient, events: Optional[
                 "task_id": s.scope.task_id, "event_types": sorted(s.scope.event_types),
                 "categories": sorted(s.scope.categories), "expires_at": s.expires_at,
                 "revoked": s.revoked, "last_cursor": s.last_cursor,
+                **({"registered_contexts_only": True} if s.scope.registered_contexts_only else {}),
                 **({"diagnostics": events.store.subscription_diagnostics(s.id, now)} if diagnostics else {}),
             } for s in page]
             return {"ok": True, "board": resolved, "boards": [resolved],
