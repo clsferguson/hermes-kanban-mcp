@@ -476,6 +476,12 @@ async def test_diagnostics_view_redacted(hub, monkeypatch):
     assert TOKEN not in dump                    # no auth values
     assert "whsec_" not in dump
     assert payload["counters"]["subscribers"] == 2
+    assert payload["subscriptionsTotal"] == 2
+    first = await _call(ext, "events/list", view="diagnostics", limit=1)
+    second = await _call(ext, "events/list", view="diagnostics", limit=1, skip=1)
+    assert first["subscriptionsTruncated"] and not second["subscriptionsTruncated"]
+    assert first["subscriptions"][0]["subscriptionId"] != second["subscriptions"][0]["subscriptionId"]
+    assert all("queue" in row and "retainedAudit" in row for row in payload["subscriptions"])
     # The legacy state view keeps its existing shape and redaction.
     state = await _call(ext, "events/list", view="state")
     assert "secret" not in state["subscriptions"][0]

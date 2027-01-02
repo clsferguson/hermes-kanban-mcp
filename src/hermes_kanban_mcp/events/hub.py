@@ -184,13 +184,14 @@ class EventHub:
                 now = _time.time()
                 if current is None or current.revoked or current.expired(now):
                     break  # revoked/expired mid-drain: deliver nothing further
+                acknowledged_cursor = (item["envelope"].get("data") or {}).get("cursor")
                 outcome, status = await self.sender.deliver(current, item["envelope"])
                 self.store.note_delivery(current.id, outcome, status)
                 if outcome == "delivered":
-                    self.store.mark_delivered(current.id, event_id, status)
+                    self.store.mark_delivered(current.id, event_id, status,
+                                              acknowledged_cursor=acknowledged_cursor)
                     self.store.audit(current.id, event_id, "delivered", status,
                                      item["attempts"] + 1)
-                    current.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
                     self._bump("delivered")
                 elif outcome == "quota":
                     # Quota-blocked: defer without consuming the retry budget.

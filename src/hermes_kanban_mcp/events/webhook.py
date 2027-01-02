@@ -194,9 +194,15 @@ class WebhookSender:
         Results cache per (principal, URL) for a bounded period. Returns
         ``(ok, reason, status)`` where ``reason`` is a categorized
         ``WebhookErrorCategory`` value (or ``cached``/``verified``)."""
-        cache_key = f"{subscriber.principal or 'cred'}|{subscriber.callback_url}"
-        if self.store is not None and self.store.get_verification(cache_key, self._clock()):
-            return True, "cached", None
+        cache_key = subscriber.verification_key()
+        if self.store is not None:
+            cached_until = self.store.verification_valid_until(cache_key, self._clock())
+            if cached_until is not None:
+                # A new scope shares the existing owner/endpoint proof; retain
+                # its actual expiry, never issue a fresh verification lifetime.
+                subscriber.verified = True
+                subscriber.verified_until = cached_until
+                return True, "cached", None
         challenge = secrets.token_hex(16)
         payload = {"type": "verification", "challenge": challenge}
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -212,9 +218,10 @@ class WebhookSender:
         if not hmac.compare_digest(str(echoed), challenge):
             return False, "challenge_failed", status
         if self.store is not None:
-            self.store.set_verification(cache_key, self._clock() + self.verification_ttl)
+            until = self._clock() + self.verification_ttl
+            self.store.set_verification(cache_key, until)
             subscriber.verified = True
-            subscriber.verified_until = self._clock() + self.verification_ttl
+            subscriber.verified_until = until
         return True, "verified", status
 
     # --- delivery ----------------------------------------------------------------
@@ -232,7 +239,7 @@ class WebhookSender:
         if not self._quota_ok(subscriber.id):
             return "quota", None
         if subscriber.delivery == "webhook":
-            cache_key = f"{subscriber.principal or 'cred'}|{subscriber.callback_url}"
+            cache_key = subscriber.verification_key()
             now = self._clock()
             verified = bool(self.store is not None
                             and self.store.get_verification(cache_key, now))
@@ -242,6 +249,8 @@ class WebhookSender:
                 # Expired or absent proof: re-challenge before transmitting.
                 ok, reason, status = await self.verify_endpoint(subscriber)
                 if not ok:
+                    if self.store is not None:
+                        self.store.bump("delivery_challenge_failed")
                     # Transient endpoint failure: defer via the finite retry
                     # budget (retry), never silently drop. Permanent failures
                     # (4xx, bad echo) drop — fail closed.

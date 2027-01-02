@@ -57,9 +57,12 @@ callable Kanban tools.
    delivery gap. The server can replay matching events newer than a retained
    cursor within the finite outbox capacity. The refresh result's `replay`
    block reports `queued`, `remaining`, `complete` and `resumeCursor`.
-   The top-level `cursor` is the source tail, not an acknowledgement; a replay
-   continuation accounts for queued or acknowledged matches, not confirmed
-   delivery. For a drainable partial replay, re-subscribe from
+   The top-level `cursor` is the source tail for a single-board grant, not an
+   acknowledgement; it is null for a multi-board grant. A replay continuation
+   accounts for queued or acknowledged matches, not confirmed delivery. Keep
+   a confirmed checkpoint per affected board and replay each board separately
+   on the same authorized grant. Loss counts cover the subscription, while
+   replay completion and continuation describe the requested board. For a drainable partial replay, re-subscribe from
    `replay.resumeCursor` after draining. Check `reconciliationRequired` even
    if `complete: true` or `truncated: false`: `terminalSlots` counts retained
    terminal losses, and `unrecoverable` counts those in the requested page.
@@ -85,7 +88,8 @@ callable Kanban tools.
   `events_cursor` when events are enabled.
 - Check `reset_probe_status` in event list and poll responses even when
   `truncated` is false. `reconciliation_required` means the dashboard retained
-  maximum decreased, not that recreation is proven. Inspect canonical board
+  maximum was below the saved event cursor, not merely below a previous probe's
+  maximum, and not that recreation is proven. Inspect canonical board
   and card state; have an administrator independently confirm board identity
   before coordinating an offline rebaseline. Do not wait for automatic
   production resync or discard state based on retention alone.

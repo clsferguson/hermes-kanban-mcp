@@ -176,7 +176,7 @@ delete things. LLM tools call Hermes' auxiliary model and take a while (see `HER
 
 | Tool | Hermes route | Kind | What it does |
 | --- | --- | --- | --- |
-| `kanban_events_list` | `WS /events` (internal tail) | read-only | Catalog of normalized event types plus feed state: configured boards, tail cursor, redacted subscriptions, delivery stats. |
+| `kanban_events_list` | `WS /events` (internal tail) | read-only | Catalog of normalized event types, board cursor, filtered/paginated redacted subscriptions and optional delivery diagnostics. |
 | `kanban_events_poll` | `WS /events` (internal tail) | read-only | Cursor-based event polling for clients without native MCP events. Same envelopes as webhook delivery; dedup on `eventId`; advance with `next_cursor` and `generation`; `truncated: true` signals a history or generation gap. A resync notice does not advance row pagination. |
 
 #### Boards, profiles & orchestration (read-only)
@@ -409,8 +409,12 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   the same URL+scope; each stops its own). `ttlMs` zero/negative/oversized (>30 days) is an
   explicit `-32602`; `cursor` replays the retained window strictly newer than the position
   (deduplicated), returns the current tail, and sets `truncated: true` for any position
-  outside the retained window. The top-level `cursor` is the source tail, not proof
-  of delivery. Use `replay.resumeCursor` for drainable partial replay; do not advance
+  outside the retained window. For single-board grants, the top-level `cursor` is
+  the source tail, not proof of delivery; for multi-board grants it is null.
+  Save a confirmed checkpoint per affected board and replay each board separately
+  on the same grant. Terminal loss counts cover the grant; replay completion
+  and continuation refer to the requested board. Use `replay.resumeCursor` for
+  drainable partial replay; do not advance
   past unresolved losses. `replay.reconciliationRequired` flags retained terminal
   losses (including before the requested cursor); `terminalSlots` counts them,
   `unrecoverable` counts losses within the requested page, and
@@ -461,15 +465,44 @@ no auto-approve — a wake is a notification the harness decides on.
 
 Mount one volume at `HERMES_KANBAN_EVENTS_STATE_DIR` (single JSON store, mode 0600, atomic
 writes, corrupt-store-safe); run as any non-root UID that owns it. `kanban_events_list`
-returns delivery stats; the store keeps an append-only redacted audit trail of every
-delivery attempt (delivered / retry / dropped). The production dashboard snapshot
+returns server-wide delivery stats and board/task-scoped subscriptions (100 per page by
+default, `skip`/`limit` with total and truncation). Set `include_revoked=false` to hide
+revoked grants and `diagnostics=true` to see grant state, challenge status, last
+acknowledged cursor and delivery/error timestamps, ready/deferred/terminal queue
+counts, and totals from the retained 1,000-entry audit. Event/category filters
+select grants that could cover known catalog events, including broader grants.
+Per-grant counts cover the entire matching subscription, even when the query
+selects one board, task, or event type. `last_cursor` is the last chronologically
+acknowledged envelope cursor; retries may acknowledge out of sequence and
+different boards have independent cursors. It is not a contiguous delivery
+checkpoint or proof that all earlier events were received.
+The historical challenge flag and stored proof expiry are distinct from
+`verification_effective` and `verification_effective_until`, which reflect currently
+valid cached endpoint proof shared by the same owner and URL. Cached acceptance
+never extends the original expiry; grant lifecycle state is reported separately.
+The legacy RPC `events/list` diagnostics view reports the same queue and audit evidence
+with `skip`/`limit` pagination; the normal discovery and legacy state views are unchanged.
+Registration and delivery re-challenge failures are server-lifetime aggregate
+counters: a rejected registration creates no subscription record. No callback URL,
+signing secret, credential, event body or audit detail is returned by diagnostics.
+
+A 2xx acknowledgement confirms receipt at the webhook endpoint, not that the
+receiving application completed or displayed a turn. Retained drop evidence is
+historical, not proof an unresolved loss remains. Its absence is not proof of
+no loss, because older audit entries are evicted. Inspect canonical card state,
+repair the receiver and use the existing owner-checked unsubscribe/resubscribe
+and bounded replay protocol when reconciliation is needed; diagnostics never
+automatically replay or revoke anything. The production dashboard snapshot
 reports the retained-row maximum, not an authoritative allocation cursor or board
-identity. A decrease (including zero) sets `reset_probe_status: reconciliation_required`
-without changing the cursor or generation, even if polling reports `truncated: false`.
+identity. A retained maximum below the saved event cursor (including zero below
+a positive cursor) sets `reset_probe_status: reconciliation_required` without changing
+the cursor or generation, even if polling reports `truncated: false`. The comparison
+is to the saved cursor, not to the previous probe's maximum.
 Check canonical board/card state and have an administrator confirm recreation before
 a controlled offline rebaseline; do not wait for an automatic resync notice.
 Only authoritative evidence can trigger automatic rebaseline. A recreation that catches
-up between probes may be undetectable; missing/invalid snapshots report unknown.
+up between probes may be undetectable; missing/invalid snapshots report unknown
+unless reconciliation has already been flagged for the current tail.
 
 ## Development
 
