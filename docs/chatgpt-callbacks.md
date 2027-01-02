@@ -89,6 +89,57 @@ delivery. Keep the provider-neutral fresh context mode available to other
 clients. Inspect run history when available; if the client cannot register
 native callbacks, polling is available but does not wake a chat.
 
+### Calling ChatGPT's native subscription action
+
+Some ChatGPT Work sessions expose `triggers` as `Array<unknown>`.
+The following sanitized example succeeded in both Dot and Work after
+Work initially returned an invalid-parameters error:
+
+```json
+{
+  "title": "Task completion",
+  "prompt": "Read the completed card and report its result.",
+  "run_in_current_thread": true,
+  "triggers": [
+    {
+      "event": "kanban.task.completed",
+      "params": {
+        "board": "default",
+        "task_id": "t_example"
+      }
+    }
+  ]
+}
+```
+
+Replace the examples with the exact permitted event and task. The client
+generates this action from the MCP event catalog; the action is not a
+server tool or the raw JSON-RPC subscription request. The catalog's
+`inputSchema` defines event filter arguments; the generated ChatGPT
+action wraps them in `triggers`. The successful retry establishes that the
+correct shape can register, not why the client failed to expose its fields.
+
+### Delayed existing-conversation smoke test
+
+A later Work test registered successfully using this format. The completion
+event was acknowledged and the client reported executing a callback, but the
+user could not see that turn. The card was picked up by a worker prematurely
+because it was left in Triage and released before the intended deadline.
+
+For a real delayed test, create one harmless scratch card with an explicit
+completion marker and no dependencies, safely hold it, register and verify
+the existing-conversation callback, then assign an authorized lightweight
+worker and use a genuine Hermes timed schedule. Confirm the saved
+`scheduled_until` value and Scheduled status before ending the initiating
+turn. The deadline must be in the future and release must occur only after
+registration. The current MCP `kanban_schedule` does not expose the Hermes
+core `until` parameter; compatible core versions support timed release,
+but the selected interface must be verified. See the
+[Hermes Kanban scheduling documentation](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/kanban.md).
+Never assume a reason field alone establishes a timer, nor use an extra
+ChatGPT scheduled task by default. Confirm callback execution and actual
+visible history separately.
+
 ### Repeatable compatibility check
 
 Periodically verify the live server version, read-only board access and native
