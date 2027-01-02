@@ -63,7 +63,7 @@ The client owns renewal. Persist the grant's `refreshBefore`, its exact
 registration scope and the last confirmed receipt checkpoint. Renew before
 the deadline with the same authorized scope and URL; a failed verification
 leaves the existing still-valid grant unchanged. Use bounded backoff, and
-keep the previous signing key only during the announced rotation window.
+keep the previous signing key only during the documented 120-second rotation window.
 If a lease expires, the server stops sending and discards its pending
 outbox. Re-register and replay from the last confirmed receipt checkpoint;
 recovery is limited by retained history and may require reconciliation.

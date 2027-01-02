@@ -341,6 +341,7 @@ async def test_long_lived_grant_renewal_outage_restart_expiry_and_replay(tmp_pat
         sid = first["id"]
         assert store.get(sid).expires_at == NOW + 4000
         assert store.get(sid).refresh_before == NOW + 3700
+        assert first["refreshBefore"] == "2023-11-14T23:15:00Z"
         emit(1)
         await hub.drain()
         assert received() == [1]
@@ -362,6 +363,7 @@ async def test_long_lived_grant_renewal_outage_restart_expiry_and_replay(tmp_pat
         renewed = await register(ROTATED, "default:1")
         assert renewed["id"] == sid
         assert store.get(sid).expires_at == NOW + 7700
+        assert renewed["refreshBefore"] == "2023-11-15T00:16:40Z"
         assert store.get(sid).active_secrets(clock[0]) == [ROTATED, SECRET]
         await hub.drain()
         assert received() == [1, 2]
@@ -378,8 +380,11 @@ async def test_long_lived_grant_renewal_outage_restart_expiry_and_replay(tmp_pat
         assert len(calls[-1][2].split()) == 1
 
         # After expiry, retained rows still exist, but no delivery may occur.
-        clock[0] = NOW + 7701
+        clock[0] = NOW + 7700 - 1
         emit(4)
+        assert store.pending(sid)
+        clock[0] = NOW + 7701
+        emit(5)
         await hub.drain()
         assert received() == [1, 2, 3]
         assert store.get(sid).revoked
@@ -390,12 +395,12 @@ async def test_long_lived_grant_renewal_outage_restart_expiry_and_replay(tmp_pat
         assert recovered["id"] == sid
         assert recovered["truncated"] is False
         await hub.drain()
-        assert received() == [1, 2, 3, 4]
+        assert received() == [1, 2, 3, 4, 5]
         binding = methods["events/unsubscribe"]
         stop = client.unsubscribe(2, request(ROTATED))
         await binding.handler(None, binding.params_type.model_validate(stop["params"]))
-        emit(5)
+        emit(6)
         await hub.drain()
-        assert received() == [1, 2, 3, 4]
+        assert received() == [1, 2, 3, 4, 5]
     finally:
         await sender.aclose()
