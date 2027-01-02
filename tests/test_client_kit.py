@@ -611,3 +611,22 @@ def test_durable_inbox_capacity_returns_retry_and_only_prunes_acknowledged(tmp_p
     assert [x["event"]["data"]["cursor"] for x in inbox.pending("fixture")] == [2, 3]
     assert inbox.accept("fixture", event(3))
     assert not inbox.accept("fixture", event(4))  # unacknowledged rows are never evicted
+
+
+
+def test_durable_inbox_concurrent_duplicate_receipts(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = str(tmp_path / "receipts.sqlite3")
+    inbox = inbox_module.DurableInbox(path, noise_limit=1)
+    event = envelope(kind="commented")
+    # The receiver has validated each retry; concurrent writes must not
+    # create multiple receipts or inflate the per-task noise count.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(lambda _: inbox.accept("fixture", event), range(12)))
+    assert len(inbox.pending("fixture")) == 1
+    assert inbox.pending("fixture")[0]["disposition"] == "notification_only"
+    second = make_envelope("default", {"id": 13, "kind": "commented",
+                                        "task_id": "t_example", "created_at": NOW})
+    assert inbox.accept("fixture", second)
+    assert inbox.pending("fixture")[-1]["disposition"] == "held_for_review"
