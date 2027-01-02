@@ -248,7 +248,7 @@ wheels = [
 
 [[package]]
 name = "hermes-kanban-mcp"
-version = "2027.1.4.dev1"
+version = "2027.1.4.dev2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
