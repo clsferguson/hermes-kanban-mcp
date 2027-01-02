@@ -7,7 +7,7 @@ from typing import Any, Iterable, Optional
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ValidationError
 
 from hermes_kanban_mcp.tool_policy import (
@@ -42,7 +42,7 @@ def register_meta_tools(mcp: MCPServer, specs: dict[str, ToolSpec],
     @mcp.tool(
         description=("Search the Kanban tool catalog by keyword and/or category. Returns matching tool "
                      "names, descriptions, input schemas and annotation hints. Invoke a tool with "
-                     "kanban_call(tool=<name>, args=<arguments>). An empty query lists the categories."),
+                     "kanban_call(tool=<name>, args=<arguments>). Typed mode exposes individual parameters directly; discovery mode requires the exact catalog schema. An empty query lists the categories."),
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                     idempotent_hint=True, open_world_hint=False),
     )
@@ -76,7 +76,7 @@ def register_meta_tools(mcp: MCPServer, specs: dict[str, ToolSpec],
                 continue
             ann = entry["tool"].annotations
             matches.append({"name": n, "category": categories[n], "description": description,
-                            "input_schema": entry["tool"].parameters,
+                            "input_schema": {**entry["tool"].parameters, "additionalProperties": False},
                             "annotations": (ann.model_dump(by_alias=True, exclude_none=True)
                                             if ann is not None else None)})
         capped = matches[:DISCOVER_MAX_RESULTS]
@@ -110,6 +110,13 @@ def register_meta_tools(mcp: MCPServer, specs: dict[str, ToolSpec],
             return _meta_error("args must be a JSON object mapping the tool's parameter names to values.",
                                error_type="validation_error", tool=name)
         sdk_tool = entry["tool"]
+        fields = sdk_tool.parameters.get("properties", {})
+        unknown = sorted(set(args) - set(fields))
+        if unknown:
+            return _meta_error(f"Unknown arguments for '{name}'; inspect kanban_discover before retrying.",
+                               error_type="validation_error", tool=name,
+                               issues=[{"field": key, "error": "Unknown argument", "type": "extra_forbidden"}
+                                       for key in unknown])
         try:
             validated = sdk_tool.fn_metadata.validate_arguments(dict(args))
         except ValidationError as exc:
@@ -144,3 +151,33 @@ def register_meta_tools(mcp: MCPServer, specs: dict[str, ToolSpec],
         if n in denied:
             mcp.remove_tool(n)
     return typed_selected
+
+
+class StrictToolArguments:
+    """Reject unknown tool fields before SDK validation can silently drop them.
+
+    Uses the SDK's public request middleware and generated tool signatures.
+    No change to event RPCs, selection policy, or caller authorization.
+    """
+    def __init__(self, allowed: dict[str, set[str]]):
+        self.allowed = allowed
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        if ctx.method == "tools/call" and isinstance(ctx.params, dict):
+            name = ctx.params.get("name")
+            args = ctx.params.get("arguments")
+            if isinstance(name, str) and name in self.allowed and isinstance(args, dict):
+                unknown = sorted(set(args) - self.allowed[name])
+                if unknown:
+                    # Only names, never supplied values, are reflected to the caller.
+                    return CallToolResult(content=[TextContent(type="text", text=
+                        f"Unknown arguments for {name}: {', '.join(unknown)}. Read the tool schema.")],
+                        is_error=True)
+        result = await call_next(ctx)
+        if ctx.method == "tools/list" and isinstance(result, dict):
+            for definition in result.get("tools", []):
+                if isinstance(definition, dict) and definition.get("name") in self.allowed:
+                    schema = definition.get("inputSchema")
+                    if isinstance(schema, dict):
+                        schema["additionalProperties"] = False
+        return result

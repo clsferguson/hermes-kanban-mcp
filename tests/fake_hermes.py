@@ -235,6 +235,17 @@ class FakeHermes:
             return httpx.Response(409, json={"detail": f"cannot move {tid} to 'done': unsatisfied parent"})
         elif s == "blocked" and task["status"] not in ("running", "ready"):
             return httpx.Response(409, json={"detail": "status transition to 'blocked' not valid"})
+        elif s == "scheduled":
+            if task["status"] not in ("todo", "ready", "blocked", "running"):
+                return httpx.Response(409, json={"detail": "status transition to scheduled not valid"})
+            task["status"] = s
+            reason = body.get("block_reason") or ""
+            if reason.startswith("SCHEDULED_UNTIL="):
+                from datetime import datetime
+                stamp = reason.split("=", 1)[1].split(" ", 1)[0]
+                task["scheduled_until"] = int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+            else:
+                task["scheduled_until"] = None
         elif s is not None:
             task["status"] = s
         for k in ("title", "body", "priority", "result", "block_reason"):

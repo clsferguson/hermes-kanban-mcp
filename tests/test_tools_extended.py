@@ -386,3 +386,56 @@ async def test_upload_validation(mcp_client, hermes, args, msg):
 async def test_missing_attachment_404(mcp_client, hermes):
     err, text = await call(mcp_client, "kanban_get_attachment", {"attachment_id": 77})
     assert err and "404" in text
+
+
+async def test_timed_schedule_verified(mcp_client, hermes):
+    tid = hermes.add("timer", "ready", assignee="default")
+    err, out = await call(mcp_client, "kanban_schedule",
+                          {"task_id": tid, "until": "2099-01-02T13:05:00-07:00", "reason": "test"})
+    assert not err, out
+    assert out["status"] == "scheduled" and out["assignee"] == "default"
+    assert out["scheduled_until"] == hermes.tasks[tid]["scheduled_until"]
+    assert sent_json(last(hermes, "PATCH"))["block_reason"] == "SCHEDULED_UNTIL=2099-01-02T20:05:00Z - test"
+
+
+@pytest.mark.parametrize("until", ["tomorrow", "2099-01-02", "2099-01-02T12:00:00", "2000-01-02T00:00:00Z"])
+async def test_timed_schedule_rejects_invalid_deadline_before_patch(mcp_client, hermes, until):
+    tid = hermes.add("timer", "ready")
+    err, out = await call(mcp_client, "kanban_schedule", {"task_id": tid, "until": until})
+    assert err and not patches(hermes), out
+
+
+async def test_timed_schedule_rejects_older_core_before_patch(mcp_client, hermes):
+    tid = hermes.add("timer", "ready")
+    hermes.tasks[tid].pop("scheduled_until")
+    err, out = await call(mcp_client, "kanban_schedule",
+                          {"task_id": tid, "until": "2099-01-02T00:00:00Z"})
+    assert err and not patches(hermes), out
+
+
+async def test_handoff_rejects_unknown_metadata_fields(mcp_client, hermes):
+    tid = hermes.add("task", "ready")
+    err, out = await call(mcp_client, "kanban_complete", {"task_id": tid, "metadata": {"unknown": "x"}})
+    assert err and not patches(hermes), out
+
+
+async def test_compact_board_transport_is_opt_in(mcp_client, hermes):
+    err, out = await call(mcp_client, "kanban_list", {"compact_transport": True})
+    assert not err and out["compact_transport"] is False
+    assert last(hermes, "GET", "/board").url.params["cards"] == "compact"
+
+
+async def test_timed_schedule_requires_persisted_deadline(mcp_client, hermes):
+    tid = hermes.add("timer", "ready")
+    original = hermes._patch
+    def no_timer(task_id, body):
+        response = original(task_id, body)
+        hermes.tasks[task_id]["scheduled_until"] = None
+        import httpx
+        return httpx.Response(response.status_code, json={"task": hermes.tasks[task_id]})
+    hermes._patch = no_timer
+    err, out = await call(mcp_client, "kanban_schedule", {"task_id": tid,
+                          "until": "2099-01-02T00:00:00Z"})
+    assert err and "unverified timed schedule" in out
+    assert len(patches(hermes)) == 1
+    assert hermes.tasks[tid]["status"] == "scheduled"

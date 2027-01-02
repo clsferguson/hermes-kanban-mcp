@@ -327,3 +327,11 @@ async def test_meta_errors_do_not_disclose_the_token(hermes):
         _, out = await call(client, "kanban_call", {"tool": "kanban_comment", "args": {}})
         blob = json.dumps(out)
         assert fake_token not in blob and client_token not in blob
+
+async def test_unknown_parameter_is_not_silently_dropped(hermes):
+    async with _client(hermes, meta_tools=True) as client:
+        _, out = await call(client, "kanban_call", {"tool": "kanban_create",
+                             "args": {"title": "never created", "typo": "value"}})
+        assert out["error_type"] == "validation_error"
+        assert out["issues"][0]["field"] == "typo"
+        assert not hermes.tasks

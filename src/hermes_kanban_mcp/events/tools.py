@@ -9,11 +9,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from hermes_kanban_mcp.client import HermesClient, HermesError, seg
-from hermes_kanban_mcp.events.catalog import KIND_CATALOG, KindRule, known_event_names
+from hermes_kanban_mcp.events.catalog import KIND_CATALOG, KindRule, event_definitions, known_event_names
 from hermes_kanban_mcp.events.contexts import ContextRecordError, Handoff, MAX_TTL_SECONDS
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.hub import EventHub
 from hermes_kanban_mcp.tool_types import BoardArg
+
+
+# Event choices are generated from the canonical catalog, not duplicated.
+NativeEventName = Literal[*sorted(known_event_names())]
 
 
 def _subscription_covers(scope: SubscriptionScope, board: str, query: SubscriptionScope) -> bool:
@@ -67,6 +71,9 @@ def register_event_tools(tool: Callable, client: HermesClient, events: Optional[
             include_revoked: Annotated[bool, Field(description="Include revoked subscriptions.")] = True,
             limit: Annotated[int, Field(ge=1, le=200, description="Maximum matching subscriptions to return.")] = 100,
             skip: Annotated[int, Field(ge=0, description="Skip this many matching subscriptions.")] = 0,
+            native_event: Annotated[Optional[NativeEventName], Field(
+                description="Exact event name, e.g. kanban.task.completed. Return its native event filter "
+                            "schema and the corresponding ChatGPT trigger object using this board/task.")] = None,
         ) -> dict[str, Any]:
             """Catalog of normalized Kanban event types plus board feed state and paginated,
             redacted subscriptions that cover the selected board/task/known event scope.
@@ -78,6 +85,23 @@ def register_event_tools(tool: Callable, client: HermesClient, events: Optional[
             import time
 
             resolved = _events_board(board)
+            native = {}
+            if native_event is not None:
+                definition = next((d for d in event_definitions(contexts_enabled=events.contexts is not None)
+                                   if d["name"] == native_event), None)
+                if definition is None:
+                    raise ToolError("Choose an exact event name from the event catalog.")
+                if native_event == "kanban.board.resynced" and task_id is not None:
+                    raise ToolError("Board resync is a board-level event; omit task_id.")
+                params = {"board": resolved}
+                if task_id is not None:
+                    params["task_id"] = task_id
+                native = {"native_event_definition": definition,
+                          "chatgpt_trigger": {"event": native_event, "params": params},
+                          "chatgpt_subscription_action": "subscribe_to_events (client-generated; not a Kanban tool)",
+                          "chatgpt_subscription_hint": "Use triggers as an array containing this trigger. "
+                          "Set run_in_current_thread=true for existing-chat routing. Check saved routing and "
+                          "verification before releasing work."}
             scope = SubscriptionScope.from_args({"task_id": task_id, "event_types": event_types,
                                                  "categories": categories})
             selected = [s for s in events.store.list(include_revoked=include_revoked)
@@ -96,7 +120,8 @@ def register_event_tools(tool: Callable, client: HermesClient, events: Optional[
                     "cursor": events.store.board_cursor(resolved),
                     "generation": events.store.board_generation(resolved),
                     "reset_probe_status": events.reset_probe_status(resolved),
-                    "event_types": sorted({r.event_type for r in KIND_CATALOG.values()}),
+                    "event_types": sorted(known_event_names()),
+                    **native,
                     "categories": sorted({r.category for r in KIND_CATALOG.values()}),
                     "subscriptions": subscriptions, "subscriptions_total": len(selected),
                     "subscriptions_truncated": skip + len(page) < len(selected),

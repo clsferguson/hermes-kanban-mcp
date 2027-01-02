@@ -193,3 +193,22 @@ async def test_implicit_create_never_guesses_monitored_board(hermes, hub, tool_n
         assert not err, result
         assert posts == [None, "default"]
         assert result["events_board"] == "default"
+
+
+@pytest.mark.anyio
+async def test_native_event_schema_and_client_trigger(hermes, hub):
+    from mcp import Client
+    http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
+    async with Client(build_server(http, events=hub)) as client:
+        err, out = await call(client, "kanban_events_list", {"board": "default", "task_id": "t_example",
+                              "native_event": "kanban.task.completed"})
+        assert not err, out
+        assert out["chatgpt_trigger"] == {
+            "event": "kanban.task.completed",
+            "params": {"board": "default", "task_id": "t_example"}}
+        schema = out["native_event_definition"]["inputSchema"]
+        assert schema["additionalProperties"] is False
+        assert schema["properties"]["board"]["type"] == "string"
+        assert schema["properties"]["task_id"]["type"] == "string"
+        err, out = await call(client, "kanban_events_list", {"native_event": "bogus"})
+        assert err, out

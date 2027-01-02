@@ -240,6 +240,8 @@ If you want notifications in Telegram, Discord or another configured Hermes home
 
 ## Enable event callbacks (optional)
 
+For ChatGPT in particular, see the [callback authentication checklist and current client limitations](chatgpt-callbacks.md).
+
 This is what lets a compatible assistant receive a notice when a task completes, rather than needing to ask for its status manually.
 
 ### Turn events on
@@ -301,7 +303,7 @@ This requires a verified MCP transport principal, such as the configured MCP bea
 2. Have the assistant save a context with the exact board, task, completion event, cursor and generation from that result. Give it a short, non-sensitive topic.
 3. Register a board-scoped completion subscription with `registered_contexts_only: true` through a client that supports this event argument. Confirm registration before releasing the task. Further tasks can register their own matching contexts using the same authorized connection without making additional subscriptions for each task.
 4. A callback includes the topic and an opaque context ID, rather than the full conversation or stored handoff. The receiving assistant can look up the ID when needed.
-5. For an existing conversation, use `mode: existing`. For a fresh-session handoff, use `mode: fresh` and save a structured summary: project, objective, status, references, constraints, blockers and next steps.
+5. For an existing conversation, use `mode: existing`. For a client with independently verified fresh-session routing, use `mode: fresh` and save a structured summary: project, objective, status, references, constraints, blockers and next steps. ChatGPT users should default to existing-context handoffs until the client demonstrates actual new-chat delivery; fresh mode remains a provider-neutral feature, not a ChatGPT routing switch.
 
 If your assistant can register native event subscriptions, this is a starting prompt:
 
@@ -395,3 +397,7 @@ A stdio client can also use `uvx --from <pinned-git-or-local-source> hermes-kanb
 - [Custom client integration, webhook protocol and recovery](client-integration.md)
 - [Release channels](release-channels.md)
 - [Architecture](architecture.md)
+
+### Typed invocation
+
+For models that need every parameter visible directly, use the default typed tool mode (`HERMES_KANBAN_META_TOOLS=0`, or omit the setting). Refresh the client's tool list after changing modes. The optional compact discovery mode exposes a generic dynamic argument object; use the catalog's exact schema and never supply unknown fields. ChatGPT's native event subscription action is generated separately by ChatGPT in either mode. See [the interface audit](interface-audit.md).

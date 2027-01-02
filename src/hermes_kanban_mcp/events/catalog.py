@@ -103,7 +103,8 @@ def is_wake_default(event_type: str) -> bool:
 #: advertises. Unknown pass-through kinds get a generic description.
 EVENT_DESCRIPTIONS: dict[str, str] = {
     "kanban.task.created": "A Kanban task was created on the board.",
-    "kanban.task.completed": "A Kanban task reached status done.",
+    "kanban.task.completed": ("A Kanban task reached status done. "
+                              "Filter by optional board (string) and task_id (string)."),
     "kanban.task.run_failed": "A worker run for a Kanban task failed, gave up or timed out.",
     "kanban.task.reclaimed": "A Kanban task was reclaimed for another run.",
     "kanban.task.blocked": "A Kanban task was blocked and needs attention.",

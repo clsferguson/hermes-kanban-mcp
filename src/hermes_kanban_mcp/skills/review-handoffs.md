@@ -37,3 +37,5 @@ Before testing, ensure write targets resolve to a disposable environment. Label
 fixtures; clean them up on success, failure or cancellation. Verify cleanup, and
 preserve shared/production resources. If acceptance criteria cannot be met, report
 real status and a concrete blocker rather than completing the task to clear the column.
+
+Use defined handoff metadata fields (commit, pr, pr_url, tests_run, test_commands, changed_files, findings, decisions and optional named textual facts). Put prose in summary. Do not invent arbitrary JSON fields or treat metadata as authorization.

@@ -27,3 +27,7 @@ policy for bulk calls. Prefer the narrowest permitted tool, and never route arou
 a disabled capability with bulk updates, another API, direct database edits or
 an agent handoff. Verify each write and each result after a bulk action. Status
 may change between the pre-read and write; if it did, re-read and reassess.
+
+### Timed versus event holds
+
+Use the defined `until` field on `kanban_schedule` for a future ISO 8601 time with explicit timezone. Read back `scheduled_until` and assignee. Without until, Scheduled normally waits for an explicit unblock. Never substitute Ready, a Triage card, or an extra client automation for a timed hold.

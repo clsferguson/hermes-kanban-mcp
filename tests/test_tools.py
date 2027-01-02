@@ -147,14 +147,10 @@ async def test_create_always_lands_in_triage(mcp_client, hermes):
     assert hermes.tasks[out["task_id"]]["status"] == "triage"
 
 
-async def test_create_ignores_smuggled_assignee(mcp_client, hermes):
-    err, out = await call(mcp_client, "kanban_create", {"title": "x", "assignee": "coder", "triage": False})
-    if not err:  # either rejected outright, or the extra args are dropped
-        sent = json.loads(hermes.calls("POST", "/tasks")[-1].content)
-        assert "assignee" not in sent and sent["triage"] is True
-        assert out["status"] == "triage"
-    else:
-        assert not hermes.calls("POST", "/tasks")
+async def test_create_rejects_smuggled_assignee(mcp_client, hermes):
+    err, out = await call(mcp_client, "kanban_create", {"title": "do not create", "assignee": "developer"})
+    assert err and "Unknown arguments" in out
+    assert not hermes.tasks
 
 
 async def test_create_rejects_blank_title_without_calling_hermes(mcp_client, hermes):
@@ -236,3 +232,10 @@ async def test_unauthorized_is_reported(mcp_client, hermes):
     hermes.token = "rotated"
     err, text = await call(mcp_client, "kanban_list")
     assert err and "401" in text
+
+
+async def test_typed_tools_describe_strict_top_level_inputs(mcp_client):
+    tools = await mcp_client.list_tools()
+    tool = next(tool for tool in tools.tools if tool.name == "kanban_create")
+    assert tool.input_schema["additionalProperties"] is False
+    assert "assignee" not in tool.input_schema["properties"]

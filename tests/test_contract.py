@@ -220,3 +220,21 @@ async def test_create_task_contract_fields_persist(real):
     assert task.get("completion_contract") == "owner/repo", "advertised create capability did not persist"
     assert task["status"] == "blocked"
     assert task["max_retries"] == 1
+
+
+async def test_timed_schedule_real_dashboard_contract(real):
+    from tests.conftest import call
+    from datetime import datetime
+    client, http = real
+    tid = (await http.create_task({"title": "disposable timer"}))["task"]["id"]
+    await http.patch_task(tid, {"status": "ready"})
+    task = (await http.get_task(tid))["task"]
+    if "scheduled_until" not in task:
+        pytest.skip("core lacks timed schedule")
+    err, out = await call(client, "kanban_schedule", {"task_id": tid,
+                         "until": "2099-01-02T00:00:00Z"})
+    assert not err, out
+    expected = int(datetime.fromisoformat("2099-01-02T00:00:00+00:00").timestamp())
+    assert out["scheduled_until"] == expected
+    saved = (await http.get_task(tid))["task"]
+    assert saved["status"] == "scheduled" and saved["scheduled_until"] == expected

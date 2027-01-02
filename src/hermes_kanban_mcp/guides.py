@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any, Callable, Collection
 
-GUIDES_VERSION = "1.4.0"
+GUIDES_VERSION = "1.5.0"
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,7 @@ class GuideTopic:
 TOPICS: tuple[GuideTopic, ...] = (
     GuideTopic("task-creation", "Task creation",
         "File and verify work; avoid duplicate cards and premature dispatch.",
-        ("kanban_assignees", "kanban_block", "kanban_create", "kanban_create_task", "kanban_edit", "kanban_get_orchestration", "kanban_list", "kanban_list_boards", "kanban_list_profiles", "kanban_model_options", "kanban_move", "kanban_projects", "kanban_show", "kanban_specify"),
+        ("kanban_assignees", "kanban_block", "kanban_create", "kanban_create_task", "kanban_edit", "kanban_get_orchestration", "kanban_list", "kanban_list_boards", "kanban_list_profiles", "kanban_model_options", "kanban_move", "kanban_projects", "kanban_schedule", "kanban_show", "kanban_specify"),
         ("kanban_create", "kanban_create_task", "kanban_edit", "kanban_specify")),
     GuideTopic("delegation", "Dependency-aware delegation",
         "Profiles, dependencies, support cards, and release gates.",
@@ -54,7 +54,7 @@ TOPICS: tuple[GuideTopic, ...] = (
         ("kanban_list_attachments", "kanban_get_attachment", "kanban_upload_attachment", "kanban_delete_attachment")),
     GuideTopic("event-callbacks", "Native MCP event callbacks",
         "Subscribe before release, signed delivery, polling and recovery.",
-        ("kanban_events_list", "kanban_events_poll", "kanban_show"),
+        ("kanban_assign", "kanban_create_task", "kanban_events_list", "kanban_events_poll", "kanban_schedule", "kanban_show"),
         ("kanban_events_list", "kanban_events_poll")),
     GuideTopic("callback-contexts", "Shared callback inbox and handoffs",
         "Owner-scoped SQLite context, registered tasks and fresh-session handoffs.",

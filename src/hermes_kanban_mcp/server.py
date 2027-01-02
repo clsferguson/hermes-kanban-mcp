@@ -17,6 +17,8 @@ typed tools remain the default.
 from __future__ import annotations
 
 import argparse
+import inspect
+from datetime import datetime, timezone
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -44,13 +46,13 @@ from hermes_kanban_mcp.tool_attachments import (
     ATTACHMENT_DEFAULT_MAX_BYTES, ATTACHMENT_MAX_BYTES, _as_text, _filename_from,
     register_attachment_tools,
 )
-from hermes_kanban_mcp.tool_discovery import register_meta_tools
+from hermes_kanban_mcp.tool_discovery import StrictToolArguments, register_meta_tools
 from hermes_kanban_mcp.tool_policy import (
     CORE_TOOLS, TOOL_NAMES, META_TOOL_NAMES, DISCOVER_MAX_RESULTS, TOOL_CATEGORIES,
     ToolSpec, _bulk_policy_gaps, _bulk_policy_violations, _meta_bulk_violations, _expand,
     select_tools, tool_selected,
 )
-from hermes_kanban_mcp.tool_types import BoardArg, TaskId, _drop_none
+from hermes_kanban_mcp.tool_types import BoardArg, TaskId, HandoffMetadata, handoff_payload, _drop_none
 
 # Mirrors hermes_cli.kanban_workflow.DEFAULT_WORKFLOW column keys + ARCHIVED.
 TaskStatus = Literal["triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"]
@@ -99,10 +101,10 @@ _TOOL_GROUPS = (
     "- Discover/read: kanban_list (ids + status), kanban_show (full task), kanban_task_log, kanban_stats, "
     "kanban_diagnostics, kanban_assignees, kanban_list_boards.\n"
     "- File work: kanban_create (always into Triage, safest) or kanban_create_task (full options; an "
-    "assigned non-triage task can be dispatched to a worker immediately).\n"
+    "assigned non-triage task can be dispatched to a worker immediately; Triage can also be auto-processed).\n"
     "- Collaborate: kanban_comment, kanban_link / kanban_unlink, attachments.\n"
     "- Move work: kanban_unblock, kanban_block, kanban_schedule, kanban_move, kanban_assign, "
-    "kanban_request_review.\n"
+    "kanban_request_review. For timed work use kanban_schedule until, verify scheduled_until; a plain Scheduled status is not a timer.\n"
     "- Outcome decisions (only when you are entitled to make them): kanban_complete, "
     "kanban_reopen_review, kanban_reopen, kanban_archive, kanban_delete.\n"
     "- Worker control: kanban_reclaim, kanban_terminate_run, kanban_dispatch.\n"
@@ -112,7 +114,7 @@ INSTRUCTIONS = (
     + _TOOL_GROUPS
     + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
     "takes an optional `board`.\n"
-    "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
+    "- Read the applicable workflow guide before creating, scheduling or subscribing: kanban_guide_list / kanban_guide_get return concise guidance per tool "
     "domain, filtered to available capabilities; the same guides are MCP resources under kanban://guides/*."
 )
 # Discovery mode (HERMES_KANBAN_META_TOOLS=true): the catalogued tools collapse to two meta tools.
@@ -125,7 +127,7 @@ META_INSTRUCTIONS = (
     + _TOOL_GROUPS
     + "Each status change has its own tool; there is no generic status setter. Every task-scoped tool "
     "takes an optional `board`.\n"
-    "- Workflow guides: kanban_guide_list / kanban_guide_get return concise guidance per tool "
+    "- Read the applicable workflow guide before creating, scheduling or subscribing: kanban_guide_list / kanban_guide_get return concise guidance per tool "
     "domain; the same guides are MCP resources under kanban://guides/*."
 )
 
@@ -210,6 +212,7 @@ def build_server(
         mcp.middleware.append(EventsCapabilityMiddleware())
     reg = _Registry()
     catalog: dict[str, dict[str, Any]] = {}
+    typed_arguments: dict[str, set[str]] = {}
     selected_holder: set[str] = set()  # filled after tool selection; read by the bulk strict check
     guide_available: set[str] = set()  # actual executable typed capabilities
 
@@ -265,6 +268,9 @@ def build_server(
                 catalog[fn.__name__] = {"tool": Tool.from_function(fn, name=fn.__name__, annotations=ann),
                                         "fn": fn}
                 return fn
+            # The public signature declares every accepted argument; ctx is
+            # injected by the SDK, never supplied by the model.
+            typed_arguments[fn.__name__] = set(inspect.signature(fn).parameters) - {"ctx"}
             return mcp.tool(annotations=ann)(fn)
         return deco
 
@@ -315,6 +321,9 @@ def build_server(
         current_step_key: Annotated[Optional[str], Field(
             description="Only tasks at this workflow step key.")] = None,
         board: BoardArg = None,
+        compact_transport: Annotated[bool, Field(
+            description="Request compact board cards from compatible Hermes versions; some timestamps, "
+                        "including scheduling deadlines, may be omitted. Default false.")] = False,
     ) -> dict[str, Any]:
         """List Kanban task summaries (id, title, status, assignee, priority, link/comment counts) so you
         can discover task ids. Rows come back in board column order (triage → done); within a queue
@@ -324,9 +333,14 @@ def build_server(
                                   "current_step_key": current_step_key}
         if include_archived or status == "archived":
             params["include_archived"] = "true"
+        if compact_transport:
+            params["cards"] = "compact"
         data = await api("GET", "/board", board=board, params=params)
-        return project_board(data, status=status, assignee=assignee, search=search,
-                             skip=skip, limit=limit)
+        result = project_board(data, status=status, assignee=assignee, search=search,
+                               skip=skip, limit=limit)
+        if compact_transport:
+            result["compact_transport"] = data.get("cards") == "compact"
+        return result
 
     @tool(("GET", "/tasks/{task_id}"), read_only=True)
     async def kanban_show(
@@ -554,14 +568,14 @@ def build_server(
         task_id: TaskId,
         result: Annotated[Optional[str], Field(description="Final result text stored on the task.")] = None,
         summary: Annotated[Optional[str], Field(description="Handoff summary for downstream tasks.")] = None,
-        metadata: Annotated[Optional[dict[str, Any]], Field(description="Structured handoff metadata.")] = None,
+        metadata: Annotated[Optional[HandoffMetadata], Field(description="Defined handoff facts: commit, PR, tests, files, findings, decisions, and named textual facts.")] = None,
         board: BoardArg = None,
     ) -> dict[str, Any]:
         """Mark a task done (also how a review is approved). Overrides a live worker's claim, like the
         dashboard does. Refused while a parent is still open. Children waiting on it may start."""
         previous = await current_status(task_id, board)
         data = await patch(task_id, _drop_none(
-            {"status": "done", "result": result, "summary": summary, "metadata": metadata}), board)
+            {"status": "done", "result": result, "summary": summary, "metadata": handoff_payload(metadata)}), board)
         return task_result(task_id, data, previous_status=previous)
 
     @tool(("PATCH", "/tasks/{task_id}"))
@@ -569,14 +583,14 @@ def build_server(
         task_id: TaskId,
         summary: Annotated[Optional[str], Field(description="What was done and what to check.")] = None,
         reviewer: Annotated[Optional[str], Field(description="Profile to route the review to.")] = None,
-        metadata: Annotated[Optional[dict[str, Any]], Field(description="Structured handoff metadata.")] = None,
+        metadata: Annotated[Optional[HandoffMetadata], Field(description="Defined handoff facts: commit, PR, tests, files, findings, decisions, and named textual facts.")] = None,
         board: BoardArg = None,
     ) -> dict[str, Any]:
         """Send a 'ready' task to the Review column (optionally to a specific reviewer profile).
         Refuses running tasks: stop the worker with kanban_reclaim first."""
         previous = await refuse_running(task_id, board, "requesting review")
         data = await patch(task_id, _drop_none(
-            {"status": "review", "summary": summary, "metadata": metadata, "assignee": reviewer}), board)
+            {"status": "review", "summary": summary, "metadata": handoff_payload(metadata), "assignee": reviewer}), board)
         return task_result(task_id, data, previous_status=previous)
 
     @tool(("PATCH", "/tasks/{task_id}"), destructive=True)
@@ -608,12 +622,51 @@ def build_server(
         task_id: TaskId,
         reason: Annotated[Optional[str], Field(description="What it is waiting for.")] = None,
         board: BoardArg = None,
+        until: Annotated[Optional[str], Field(
+            description="Future ISO 8601 date-time with explicit UTC offset, e.g. 2030-01-02T13:05:00Z. "
+                        "Hermes automatically wakes the task at or after this deadline. Omit for an "
+                        "external-event wait requiring a manual unblock.")] = None,
     ) -> dict[str, Any]:
-        """Park a todo/ready/blocked task in 'scheduled' (waiting on time or an external event).
-        Refuses running tasks: stop the worker with kanban_reclaim first. Resume with kanban_unblock."""
-        previous = await refuse_running(task_id, board, "scheduling")
+        """Park a todo/ready/blocked task in Scheduled. Set until for automatic timed release;
+        no deadline means a manual/event wait. Does not create a second scheduler. Refuses running,
+        triage, finished or already-scheduled tasks; never unblock/reassign automatically.
+        For delayed work verify the returned scheduled_until and intended assignee."""
+        expected = None
+        if until is not None:
+            try:
+                if "T" not in until or not until.strip() == until:
+                    raise ValueError("expected an ISO date-time")
+                stamp = datetime.fromisoformat(until.replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    raise ValueError("explicit timezone required")
+                expected = int(stamp.timestamp())
+                if expected <= int(datetime.now(timezone.utc).timestamp()):
+                    raise ValueError("deadline must be in the future")
+                # Dashboard's existing PATCH accepts a canonical reason marker, not an until
+                # field; the core resolves this marker transactionally and persists the timer.
+                if reason and "SCHEDULED_UNTIL" in reason:
+                    raise ValueError("pass the deadline only in until, not in reason")
+                canonical = stamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ToolError(f"invalid until: {exc}; supply an ISO 8601 future date-time with timezone") from exc
+            task = (await api("GET", f"/tasks/{seg(task_id, 'task_id')}", board=board)).get("task") or {}
+            previous = task.get("status")
+            if previous == "running":
+                raise ToolError("task is running; scheduling would end the live run; stop it with kanban_reclaim first")
+            if previous not in {"todo", "ready", "blocked"}:
+                raise ToolError(f"task is {previous!r}; scheduling requires todo, ready or blocked")
+            if "scheduled_until" not in task:
+                raise ToolError("this Hermes does not expose persisted timed scheduling; no task change made")
+            reason = f"SCHEDULED_UNTIL={canonical} - {reason}" if reason else f"SCHEDULED_UNTIL={canonical}"
+        else:
+            previous = await refuse_running(task_id, board, "scheduling")
         data = await patch(task_id, _drop_none({"status": "scheduled", "block_reason": reason}), board)
-        return task_result(task_id, data, previous_status=previous)
+        saved = data.get("task") or {}
+        if expected is not None and (saved.get("status") != "scheduled" or saved.get("scheduled_until") != expected):
+            raise ToolError("Hermes returned an unverified timed schedule; inspect kanban_show "
+                            "before acting. No automatic unblock or retry was attempted.")
+        return task_result(task_id, data, previous_status=previous,
+                           scheduled_until=saved.get("scheduled_until"), assignee=saved.get("assignee"))
 
     @tool(("PATCH", "/tasks/{task_id}"))
     async def kanban_move(
@@ -665,7 +718,7 @@ def build_server(
         priority: Annotated[Optional[int], Field(description="Set priority on every task.")] = None,
         result: Annotated[Optional[str], Field(description="With status=done: result text.")] = None,
         summary: Annotated[Optional[str], Field(description="With status=done/review: summary.")] = None,
-        metadata: Annotated[Optional[dict[str, Any]], Field(description="With status=done/review.")] = None,
+        metadata: Annotated[Optional[HandoffMetadata], Field(description="Defined handoff facts for status=done/review.")] = None,
         model_override: Annotated[Optional[str], Field(description="Set a model override on every task.")] = None,
         provider_override: Annotated[Optional[str], Field(description="Provider for model_override.")] = None,
         clear_model_override: Annotated[bool, Field(description="Remove model overrides.")] = False,
@@ -682,7 +735,7 @@ def build_server(
         narrowly without racing the dispatcher."""
         payload = _drop_none({
             "ids": ids, "status": status, "assignee": assignee, "priority": priority, "result": result,
-            "summary": summary, "metadata": metadata, "model_override": model_override,
+            "summary": summary, "metadata": handoff_payload(metadata), "model_override": model_override,
             "provider_override": provider_override, "reasoning_effort": reasoning_effort})
         for flag, value in (("archive", archive), ("reclaim_first", reclaim_first),
                             ("clear_model_override", clear_model_override),
@@ -961,6 +1014,13 @@ def build_server(
     selected = (register_meta_tools(mcp, reg.specs, catalog, enabled, disabled)
                 if meta_tools else select_tools(reg.specs, enabled, disabled))
     selected_holder.update(selected)
+    if meta_tools:
+        # The meta dispatcher separately validates the catalogued object's fields.
+        mcp.middleware.append(StrictToolArguments({
+            "kanban_discover": {"query", "category"}, "kanban_call": {"tool", "args"},
+        }))
+    else:
+        mcp.middleware.append(StrictToolArguments({n: typed_arguments[n] for n in selected}))
     for extension in event_extensions:
         assert extension.typed_tools == (event_tool_names & selected if not meta_tools else set())
     # In discovery mode the underlying catalog is callable only if the dispatcher
