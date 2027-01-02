@@ -69,6 +69,7 @@ for client eligibility, protocol and delivery requirements.
   registration succeeded and a real completion callback was received in the
   existing Dot conversation about 1.8 seconds after the event. The old
   image also used a separate, compatible event store for the test.
+- A Work-session retest on the historical image also registered a plain completion subscription successfully but saved `existing_chat` after requesting `run_in_current_thread: false`. The original image's isolated event store independently confirmed the matching subscription and its revocation. No task was released for this fresh-session attempt, so new-chat delivery was not tested. This reproduces the registration-mode symptom on the old image as well as the current one in Dot.
 - Work has sometimes rejected a native subscription during validation. In
   separate cases, callbacks completed their work but the resulting turns
   did not appear in the original Work conversation on web or Android.
