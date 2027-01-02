@@ -143,9 +143,11 @@ ChatGPT consumer. Cross-tool causality requires authoritative source/client
 support. No fabricated parent IDs.
 
 The default limits are 2,000 receipts, 32 MiB logical payload bytes and
-seven-day dedup retention **after acknowledgement**; unacknowledged events
-are not pruned. If the inbox is full, it returns failure so the receiver
-responds 503; the sender's bounded retry may eventually be exhausted and
+seven-day dedup retention **after acknowledgement**; expired acknowledged
+rows are pruned on the next accept, not by an idle background timer.
+Unacknowledged events are not pruned. If the inbox is full, it returns
+failure for any new event (including lifecycle events; no reserved capacity)
+so the receiver responds 503; the sender's bounded retry may eventually be exhausted and
 requires reconciliation. The rate threshold is configurable and applies
 only to the same local grant/board/task's info/run events. Retention limits
 mean no exactly-once guarantee. Keep the database and backups private;

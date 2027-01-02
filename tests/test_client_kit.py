@@ -585,6 +585,12 @@ def test_durable_notification_inbox_retries_restart_and_scoped_holds(tmp_path):
     assert deliver(1, grant="other")[0] == 200
     assert inbox.pending("other")[0]["trace_id"] != trace  # separate grant, not globally deduped
     assert len(result) == 5  # held notifications remain visible
+    assert deliver(7, kind="claimed")[0] == 200  # run noise shares the scoped budget
+    assert inbox.pending("direct")[-1]["disposition"] == "held_for_review"
+    clock[0] += 61
+    assert deliver(8, kind="commented")[0] == 200
+    assert inbox.pending("direct")[-1]["disposition"] == "notification_only"
+    result = inbox.pending("direct")
     inbox = reopen()
     assert inbox.pending("direct") == result
     # Bad signature cannot create a receipt or spend the noise budget.
