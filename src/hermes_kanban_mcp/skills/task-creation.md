@@ -28,6 +28,15 @@ File work with enough context to execute and verify it, without dispatching it p
 - Use Scheduled for intentional time/event waits; use Blocked for missing prerequisites
   or genuine decisions; use dependencies for automatic sequencing. A discretionary hold
   must remain unassigned until authorized. A low priority is not a hold.
+- Scheduled is a status, not necessarily a timer. For time-based execution,
+  verify the assignee and persisted `scheduled_until` with `kanban_show`.
+  The current MCP `kanban_schedule` accepts a reason but has no explicit
+  `until` argument. Compatible Hermes core supports an ISO 8601 deadline;
+  verify the scheduling interface and read back the actual deadline rather
+  than relying on free-text dates. A scheduled event-wait without a deadline
+  requires an authorized unblock. Do not create a Ready card and assume it
+  will wait for callback registration. For delayed smoke tests read the
+  native callback guide.
 - On a compatible Hermes, `initial_status: blocked` explicitly parks new work. The
   completion_contract, initial_status, max_retries and branch_name options require a fresh
   compatible core schema; unsupported options are refused before creation.
