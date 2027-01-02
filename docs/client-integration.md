@@ -1,0 +1,146 @@
+# Client integration kit (v1)
+
+Use this kit when your MCP client can call tools, but does not implement native
+MCP Events. It is a **provider-neutral reference**, not a production callback
+server, scheduler, SDK, or provider-specific session adapter.
+
+- [Client request builders](../examples/events_client/client.py): plain JSON-RPC
+  subscribe/refresh and unsubscribe requests, with explicit scope and bounded TTL.
+- [Receiver](../examples/events_client/receiver.py): pure, standard-library
+  request handling, using the raw bytes delivered by your HTTPS framework.
+- [Envelope schema](../examples/events_client/envelope.schema.json) and
+  [verification schema](../examples/events_client/verification.schema.json):
+  portable minimum wire shapes, version 1; deliberately allow future fields.
+- [Offline conformance tests](../tests/test_client_kit.py): exercise the shipped
+  sender against the independent receiver with a synthetic inbox, filtered
+  events, verification, retries, rotation, deduplication and redaction.
+
+The schemas describe data shapes only, not authorization, and do not replace
+`events/list`, which advertises the current event names and arguments. A
+synthetic board resync envelope may contain extra generation metadata and a
+null data cursor. A consumer must accept these control notices separately from
+ordinary task rows.
+
+## 1. Discover and register
+
+Connect using your MCP client's supported authenticated transport. Inspect
+`initialize` and `events/list`; do not assume a particular host supports
+native events. In a custom client, start your own HTTPS receiver before
+registration so it can answer the signed verification challenge. For native
+subscriptions a verified principal or operator-configured recipient credential
+is required; anonymous registration is denied.
+
+Use one explicitly configured endpoint and unique signing secret per grant,
+including during initial verification (the server-assigned ID may not yet be
+known). Generate a random Standard Webhooks secret out of band and pass it to
+your receiver and subscription client without logging or committing it.
+The server requires `whsec_` followed by base64 of 24–64 random bytes. The
+receiver example has no default secret, network listener, or persistent store.
+
+Example using an existing authenticated MCP transport:
+
+```python
+from client import subscribe, unsubscribe
+
+# Configure these in the application; never log the request or response headers.
+request = subscribe(
+    1, name="kanban.task.completed", board="default",
+    task_id="t_example", url=callback_url, secret=signing_secret,
+)
+# Send request over your existing MCP transport; persist its result.
+# No automatic session wake or task action is implied.
+```
+
+The request builders do not send requests or establish authentication. If a
+recipient credential is required, supply it using the authorized connection
+configuration. Renew using the same principal, name, arguments and URL before
+`refreshBefore`; retain the previous key during the bounded rotation window.
+Use `unsubscribe(2, request)` only when you intend to revoke this grant.
+
+## 2. Receive and acknowledge
+
+Your web framework needs to reject ambiguous duplicate headers, limit request
+bodies before buffering, enforce HTTPS at the trusted ingress, and provide
+unmodified raw body bytes. The example checks the signed ID, timestamp and
+body, accepts any configured valid rotation signature, checks freshness (five
+minutes, requiring synchronized clocks), validates scope, and only acknowledges
+the event after your inbox accepts it. It treats the subscription ID header
+as correlation rather than signed identity; avoid sharing keys between grants.
+Verification returns a signed-request challenge echo, not an inbox event.
+
+```python
+from receiver import receive
+
+status, response_json = receive(
+    headers, raw_body,
+    secrets=active_signing_secrets,
+    board="default", task_id="t_example",
+    event_name="kanban.task.completed",
+    subscription_id=registered_subscription_id,  # None until first registration
+    accept=store_once,
+)
+# Reply with status and response_json through your framework.
+```
+
+Implement `store_once(envelope)` as an atomic, durable insert keyed by the
+configured grant and `eventId`; return True for both a new acceptance and an
+already durably accepted duplicate. Do not run an LLM or mutate a task from the
+HTTP handler. Consumer work runs separately with explicit authorization.
+If the inbox is unavailable, return False (or raise) to request a bounded retry.
+Never return 2xx for an event that could not be persisted. Treat all event
+text as untrusted metadata, and fetch canonical card state when needed.
+
+The reference receiver intentionally does not implement TLS termination,
+production secret management, durable delivery storage, a web server, or
+provider routing. See [deployment](deployment.md) for the MCP server itself.
+The inbox remains the integrator's responsibility; no exactly-once guarantee
+is implied.
+
+## 3. Recover and poll
+
+A 2xx indicates HTTP receipt, not that the consumer completed a job or
+displayed a conversation turn. A sender can retry on transport errors, 429
+and 5xx with finite attempt/queue budgets; other non-success responses may
+drop the delivery. Use redacted `kanban_events_list` with
+`diagnostics=true` to investigate. A queue count or most recent acknowledged
+cursor is not a contiguous receipt ledger. Keep a confirmed checkpoint per
+board, reconcile against canonical card state, and request bounded replay on
+the same authorized grant if needed. Do not advance a checkpoint across
+unresolved gaps.
+
+For a tool-only client, call `kanban_events_poll` with board, task ID and
+event type filters; supply the previous `next_cursor` as `since` and the
+previous `generation`. Respect `nextPollMs`; deduplicate by `eventId`.
+Check `truncated` and `reset_probe_status`, and reconcile before moving past
+losses. The polling tool does not require a native webhook. Polling is not
+a callback or a guarantee of timely client execution.
+
+## 4. Error handling
+
+| RPC code | Meaning | Client response |
+| --- | --- | --- |
+| -32602 | Invalid parameters | Correct unsupported or malformed input. |
+| -32015 | Callback endpoint verification failed | Check endpoint, signature and challenge response; do not assume registration succeeded. |
+| -32023 | Not found | Refresh the advertised event catalog or check the record. |
+| -32024 | Forbidden | Re-establish the authorized identity; do not bypass it. |
+| -32025 | Resource exhausted | Honor bounded retry/backoff; avoid repeated registration loops. |
+| -32026 | Unsupported | Use an advertised delivery mode or the poll tool. |
+
+These codes reflect this server's documented route; see
+[events design](events-subsystem-design.md) for details and legacy behavior.
+
+## Conformance and capabilities
+
+Run the offline fixtures from a source checkout:
+
+```sh
+uv sync --frozen --extra events
+uv run pytest tests/test_client_kit.py
+```
+
+No public endpoint, provider account, secrets, live task or agent is needed.
+The tests exercise a mock HTTP transport and the real sender code; the
+example client/receiver is not evidence of live compatibility with any
+specific third-party harness. Refer to the
+[capability manifest](../src/hermes_kanban_mcp/events/manifest.json) for the
+distinction between tested generic modes and provider-specific research.

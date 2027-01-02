@@ -329,6 +329,8 @@ The subsystem consumes the existing authenticated Hermes dashboard `/events` Web
 gateway. Design and evidence: `docs/events-subsystem-design.md`; honest per-client capability
 matrix: `src/hermes_kanban_mcp/events/manifest.json`.
 
+Building a custom client? See the [provider-neutral client integration kit](docs/client-integration.md) for SDK-free request/receiver examples and offline conformance fixtures.
+
 **Disabled mode is the default and stays that way:** no WebSocket sockets, no outbound requests,
 no state writes, no new runtime dependencies, and the tool surface is byte-identical to the base
 set (the 47-tool v0.2.0 set plus the two bundled guide tools). `HERMES_KANBAN_TOOLS` /
