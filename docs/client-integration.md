@@ -154,6 +154,43 @@ Check `truncated` and `reset_probe_status`, and reconcile before moving past
 losses. The polling tool does not require a native webhook. Polling is not
 a callback or a guarantee of timely client execution.
 
+## Create a task, then watch it without missing a fast completion
+
+For a native ChatGPT session, the most reliable supported sequence is to
+create the task in **Triage** (not dispatched), establish and verify the
+task-specific callback or optional shared-inbox context, inspect the task,
+then release it only with user authorization. A native hosted client might
+not expose an explicit replay cursor; do not assume it does.
+
+If a custom client must watch a task that can complete immediately, first
+call `kanban_events_list(board=...)` and durably save its board, generation,
+and cursor together with a unique, stable creation idempotency key. Use the
+client kit's `prepare_create_watch` to build this local plan. Then call
+`kanban_create` or `kanban_create_task` with the plan's create_arguments.
+The MCP response includes a cursor captured just before *that* POST.
+
+On a lost response, preserve the original plan. Reconcile the canonical
+task or retry sequentially using the same key after the earlier request has
+finished. Do not issue overlapping creates: the current Hermes API can
+return an existing non-archived task for a key, but does not guarantee
+against concurrent duplicates and does not explicitly distinguish a reuse.
+Never replace the original pre-create checkpoint with a later retry's
+cursor, which could already be past the completion.
+
+Re-read the board event state and call `subscribe_created` with the saved
+plan, create response and current board state. It validates the returned
+task/key and local generation before building a task-scoped subscription
+from the **original** cursor. Keep the plan until the receipt or canonical
+task reconciliation is confirmed.
+
+Use the returned subscribe replay/truncation information (section 3), and
+read the canonical task if the event already occurred, the history is
+truncated, the registration is canceled, or the board changed. A cursor
+is not an atomic cross-service create-and-register transaction, and local
+generation checks do not prove board identity across an undetected backup
+restore. No exactly-once or lossless recovery outside retained history is
+promised.
+
 ## 4. Error handling
 
 | RPC code | Meaning | Client response |

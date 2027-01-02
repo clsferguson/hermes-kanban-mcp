@@ -404,3 +404,141 @@ async def test_long_lived_grant_renewal_outage_restart_expiry_and_replay(tmp_pat
         assert received() == [1, 2, 3, 4, 5]
     finally:
         await sender.aclose()
+
+
+
+def test_create_watch_plan_keeps_original_checkpoint_and_rejects_stale_identity():
+    state = {"ok": True, "board": "default", "cursor": 5, "generation": 1}
+    plan = client.prepare_create_watch(state, board="default", idempotency_key="fixture-key",
+                                       create_arguments={"title": "Fixture"})
+    assert plan["create_arguments"] == {"title": "Fixture", "board": "default",
+                                         "idempotency_key": "fixture-key"}
+    task = {"id": "t_example", "idempotency_key": "fixture-key"}
+    retried = {"task_id": "t_example", "task": task, "events_board": "default",
+               "events_cursor": 7, "events_generation": 1}
+    current = state | {"cursor": 10}
+    args = dict(plan=plan, create_result=retried, current_board_state=current,
+                name="kanban.task.completed", url="https://receiver.example/hook", secret=SECRET)
+    request = client.subscribe_created(1, **args)
+    assert request["params"]["cursor"] == "default:5"
+    assert request["params"]["arguments"] == {"board": "default", "task_id": "t_example"}
+    for overrides in ({"events_generation": 2}, {"events_board": "other"},
+                      {"events_cursor": 4}, {"task_id": "t_wrong"},
+                      {"task": task | {"idempotency_key": "wrong"}}):
+        with pytest.raises(ValueError, match="reconcile"):
+            client.subscribe_created(1, **(args | {"create_result": retried | overrides}))
+    with pytest.raises(ValueError, match="reconcile"):
+        client.subscribe_created(1, **(args | {"current_board_state": current | {"generation": 2}}))
+    with pytest.raises(ValueError):
+        client.prepare_create_watch(state, board="other", idempotency_key="fixture-key",
+                                     create_arguments={"title": "Fixture"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("truncate", [False, True])
+async def test_native_create_watch_fast_completion_lost_response_and_retry(hermes, tmp_path, monkeypatch, truncate):
+    """Real create tool, simulated sequential upstream key reuse, then native replay."""
+    from mcp import Client
+    from hermes_kanban_mcp.client import HermesClient
+    from hermes_kanban_mcp.server import build_server
+    from tests.conftest import call
+    store = SubscriberStore(str(tmp_path / "store.json"))
+    inbox = {}
+    sid = None
+
+    def accept(event):
+        inbox.setdefault(event["eventId"], event)
+        return True
+
+    def receiver_handler(request):
+        status, body = receiver.receive(request.headers, request.content, secrets=[SECRET],
+                                        board="default", task_id=created_id,
+                                        event_name="kanban.task.completed", accept=accept,
+                                        subscription_id=sid, now=NOW)
+        return httpx.Response(status, json=body)
+
+    sender = WebhookSender(store=store, inner_transport=httpx.MockTransport(receiver_handler),
+                           resolver=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", 0))],
+                           clock=lambda: NOW)
+    hub = EventHub(store, boards=("default",), base_url="http://fixture.invalid", sender=sender)
+    hub._on_batch("default", [{"id": 5, "kind": "created", "task_id": "t_previous",
+                               "created_at": NOW}], 5)
+    created_id = None
+    saved_response = None
+    create_calls = 0
+
+    def create_handler(request):
+        nonlocal created_id, saved_response, create_calls
+        if request.method == "POST" and request.url.path.endswith("/tasks"):
+            create_calls += 1
+            assert json.loads(request.content)["idempotency_key"] == "unique-test-key"
+            # Current upstream's sequential non-archived-key reuse contract.
+            # Do not simulate an unsupported atomic concurrent-create guarantee.
+            if saved_response is not None:
+                return httpx.Response(200, json=saved_response)
+            result = hermes._handle(request)
+            saved_response = result.json()
+            created_id = saved_response["task"]["id"]
+            hermes.tasks[created_id]["status"] = "done"
+            saved_response["task"]["status"] = "done"
+            hub._on_batch("default", [
+                {"id": 6, "kind": "created", "task_id": created_id, "created_at": NOW},
+                {"id": 7, "kind": "completed", "task_id": created_id,
+                 "created_at": NOW, "run_id": 7},
+                {"id": 8, "kind": "completed", "task_id": "t_unrelated", "created_at": NOW},
+            ], 8)
+            return result
+        return hermes._handle(request)
+
+    http = HermesClient("http://hermes.test", token=hermes.token,
+                        transport=httpx.MockTransport(create_handler))
+    try:
+        async with Client(build_server(http, events=hub)) as sdk:
+            err, before = await call(sdk, "kanban_events_list", {"board": "default"})
+            assert not err
+            plan = client.prepare_create_watch(before, board="default", idempotency_key="unique-test-key",
+                                               create_arguments={"title": "Fixture"})
+            # Simulate durable caller storage and a response lost after commit.
+            plan = json.loads(json.dumps(plan))
+            err, original = await call(sdk, "kanban_create", plan["create_arguments"])
+            assert not err and original["events_cursor"] == 5
+            err, reused = await call(sdk, "kanban_create", plan["create_arguments"])
+            assert not err and reused["task_id"] == created_id
+            assert reused["events_cursor"] == 8 and create_calls == 2
+            assert len([t for t in hermes.tasks.values() if t.get("idempotency_key") == "unique-test-key"]) == 1
+            if truncate:
+                monkeypatch.setattr(store_module, "POLL_LOG_MAX", 2)
+                hub._on_batch("default", [
+                    {"id": 9, "kind": "completed", "task_id": "t_unrelated", "created_at": NOW},
+                    {"id": 10, "kind": "completed", "task_id": "t_unrelated", "created_at": NOW},
+                ], 10)
+            err, current = await call(sdk, "kanban_events_list", {"board": "default"})
+            assert not err
+            request = client.subscribe_created(1, plan=plan, create_result=reused,
+                                               current_board_state=current, name="kanban.task.completed",
+                                               url="https://receiver.example/hook", secret=SECRET,
+                                               credential="fixture-only")
+            assert request["params"]["cursor"] == "default:5"
+            ext = KanbanEventsExtension(hub, credentials={"fixture": "fixture-only"}, sender=sender)
+            methods = {m.method: m for m in ext.methods()}
+            binding = methods["events/subscribe"]
+            first = await binding.handler(None, binding.params_type.model_validate(request["params"]))
+            sid = first["id"]
+            assert first["truncated"] is truncate
+            assert first["replay"]["queued"] == (0 if truncate else 1)
+            await hub.drain()
+            assert [event["data"]["cursor"] for event in inbox.values()] == ([] if truncate else [7])
+            if truncate:
+                # A successful registration is not evidence of completion receipt.
+                # The caller must reconcile canonically instead of claiming replay worked.
+                err, canonical = await call(sdk, "kanban_show", {"task_id": created_id, "board": "default"})
+                assert not err and canonical["task"]["status"] == "done"
+            duplicate = await binding.handler(None, binding.params_type.model_validate(request["params"]))
+            assert duplicate["id"] == sid and duplicate["replay"]["queued"] == 0
+            stop = client.unsubscribe(2, request)
+            binding = methods["events/unsubscribe"]
+            await binding.handler(None, binding.params_type.model_validate(stop["params"]))
+            assert store.get(sid).revoked
+    finally:
+        await sender.aclose()
+        await http.aclose()
