@@ -9,8 +9,10 @@ not a new authorization to act.
 1. Discover actual event definitions via native events/list. Use exact board, task
    and event (e.g. kanban.task.completed). Only subscribe to authorized recipients
    and meaningful lifecycle events; don't create self-triggering comment/update loops.
-2. Create the task in Triage or otherwise park it safely. Save the original
-   events_board, events_generation and events_cursor from the create result.
+2. Confirm no auto-decomposer/specifier will process Triage before relying on it
+   (see Task creation); otherwise use an authorized safe hold. Save the original
+   events_board, events_generation and events_cursor from the first create attempt.
+   For retries, preserve the initial pre-create checkpoint, not a later response cursor.
    Establish and verify the subscription **before** releasing an approved task.
    Native replay may recover fast completions from the original confirmed cursor. A Triage task cannot be completed directly; never release a test task merely to force a callback without authorization.
 3. Native events/subscribe requires a verified principal or configured recipient

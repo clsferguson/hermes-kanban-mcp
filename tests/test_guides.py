@@ -277,3 +277,21 @@ def test_guide_manifest_exactly_tracks_all_tool_references():
     for topic in TOPICS:
         assert set(topic.primary) <= set(topic.tools)
         assert set(topic.tools) == set(_TOOL_REF.findall(read_guide(topic.topic))), topic.topic
+
+
+@pytest.mark.parametrize("meta", [False, True])
+async def test_native_event_guide_stays_when_poll_tools_are_disabled(hermes, tmp_path, meta):
+    http = HermesClient("http://hermes.test", transport=hermes.transport)
+    hub = EventHub(SubscriberStore(str(tmp_path / "events.json")), boards=("default",),
+                   base_url="http://hermes.test", token=None)
+    try:
+        async with Client(build_server(http, events=hub, enabled=["@core"], meta_tools=meta)) as client:
+            assert "kanban://guides/event-callbacks" in {
+                r.uri for r in (await client.list_resources()).resources}
+            index = (await client.read_resource(INDEX_URI)).contents[0].text
+            assert "native event protocol" in index
+            content = (await client.read_resource("kanban://guides/event-callbacks")).contents[0].text
+            assert "**Tool availability:**" in content
+            assert "kanban_events_poll" in content
+    finally:
+        await http.aclose()

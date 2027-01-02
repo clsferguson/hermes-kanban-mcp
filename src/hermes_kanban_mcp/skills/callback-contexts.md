@@ -5,8 +5,11 @@ subscription. Ordinary task-specific callbacks remain available. The MCP server
 cannot choose arbitrary conversations, open new sessions itself, change model
 reasoning or override client automation limits.
 
-1. Create an authorized task in Triage and capture exact events_board,
-   events_generation, events_cursor and task ID. Never guess a checkpoint.
+1. Confirm that configured automatic Triage processing cannot release the task
+   before setup (see Task creation), or use an authorized safe hold. Capture
+   the exact events_board, events_generation, events_cursor and task ID. Preserve
+   the original pre-create checkpoint across retries, not a later response cursor.
+   Never guess a checkpoint.
 2. Use `kanban_callback_context_save` with task_id, event_name, board, generation,
    after_cursor and a short non-sensitive topic. Use mode existing for a simple
    reference; use mode fresh with a structured handoff (project, objective, status,

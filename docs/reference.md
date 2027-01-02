@@ -262,7 +262,9 @@ are available. Partially applicable guides identify unavailable tool names
 and instruct the assistant to skip disabled steps, not work around them.
 The tool list in each manifest row contains available tools and
 `unavailable_tools` identifies other references. Native events are a separate
-protocol capability and tool filtering does not disable the events extension itself.
+protocol capability: the callback guide remains available when that protocol is
+enabled even when both event polling tools are disabled. Filtering tools does
+not disable the events extension itself.
 
 The index remains readable as documentation even when the callable guide
 tools are disabled. It is not an authorization mechanism or an alternate

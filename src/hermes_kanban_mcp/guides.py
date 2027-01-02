@@ -67,26 +67,29 @@ def _skills_dir():
     return resources.files("hermes_kanban_mcp").joinpath("skills")
 
 
-def _visible(available: Collection[str] | None) -> tuple[GuideTopic, ...]:
+def _visible(available: Collection[str] | None, native_events: bool = False) -> tuple[GuideTopic, ...]:
     if available is None:
         return TOPICS
-    return tuple(t for t in TOPICS if any(name in available for name in t.primary))
+    return tuple(t for t in TOPICS if any(name in available for name in t.primary)
+                 or (native_events and t.topic == "event-callbacks"))
 
 
-def guide_topics(available: Collection[str] | None = None) -> list[dict[str, Any]]:
+def guide_topics(available: Collection[str] | None = None, *,
+                 native_events: bool = False) -> list[dict[str, Any]]:
     """Manifest for the actual callable/catalogued tools. Omitted means full reference."""
     return [
         {"topic": t.topic, "title": t.title, "description": t.description,
          "uri": f"kanban://guides/{t.topic}",
          "tools": [name for name in t.tools if available is None or name in available],
          "unavailable_tools": [name for name in t.tools if available is not None and name not in available]}
-        for t in _visible(available)
+        for t in _visible(available, native_events)
     ]
 
 
-def read_guide(topic: str, available: Collection[str] | None = None) -> str:
+def read_guide(topic: str, available: Collection[str] | None = None, *,
+               native_events: bool = False) -> str:
     """Read a visible topic. Flag unavailable steps in partially applicable guides."""
-    visible = {t.topic: t for t in _visible(available)}
+    visible = {t.topic: t for t in _visible(available, native_events)}
     if topic not in visible:
         raise ValueError(f"unknown or unavailable guide {topic!r}; available topics: "
                          f"{', '.join(visible) or '(none)'}")
@@ -103,7 +106,7 @@ def read_guide(topic: str, available: Collection[str] | None = None) -> str:
     return text
 
 
-def build_index(available: Collection[str] | None = None) -> str:
+def build_index(available: Collection[str] | None = None, *, native_events: bool = False) -> str:
     lines = [
         f"# Hermes Kanban workflow guides (version {GUIDES_VERSION})",
         "",
@@ -116,8 +119,10 @@ def build_index(available: Collection[str] | None = None) -> str:
         "| Topic | Domain | Available tools covered | Resource |",
         "| --- | --- | --- | --- |",
     ]
-    for row in guide_topics(available):
+    for row in guide_topics(available, native_events=native_events):
         tools = ", ".join(f"`{name}`" for name in row["tools"])
+        if row["topic"] == "event-callbacks" and native_events:
+            tools = (tools + "; " if tools else "") + "native event protocol"
         lines.append(f"| `{row['topic']}` | {row['title']} | {tools} | `{row['uri']}` |")
     lines.extend([
         "",
@@ -134,22 +139,23 @@ def build_index(available: Collection[str] | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
-def register_guide_resources(mcp, available: Collection[str] | None = None) -> int:
+def register_guide_resources(mcp, available: Collection[str] | None = None, *,
+                             native_events: bool = False) -> int:
     """Register a policy-aware index and visible topic resources."""
     def reader(text: str) -> Callable[[], str]:
         return lambda: text
 
     count = 0
-    index_text = build_index(available)
+    index_text = build_index(available, native_events=native_events)
     mcp.resource(
         "kanban://guides/index", name="guides-index",
         description=f"Hermes Kanban workflow guide index (version {GUIDES_VERSION})",
         mime_type="text/markdown",
     )(reader(index_text))
     count += 1
-    for topic in _visible(available):
+    for topic in _visible(available, native_events):
         try:
-            text = read_guide(topic.topic, available)
+            text = read_guide(topic.topic, available, native_events=native_events)
         except (OSError, ValueError) as exc:
             print(f"[hermes-kanban-mcp] warning: guide {topic.topic!r} not registered: {exc}", file=sys.stderr)
             continue

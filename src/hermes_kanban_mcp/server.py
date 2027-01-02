@@ -926,7 +926,7 @@ def build_server(
         """List the bundled workflow guides (topic, domain, tools covered, resource uri).
         The same content is available as kanban://guides/* MCP resources; read one with
         kanban_guide_get(topic)."""
-        return {"guides_version": GUIDES_VERSION, "topics": guide_topics(guide_available)}
+        return {"guides_version": GUIDES_VERSION, "topics": guide_topics(guide_available, native_events=events is not None)}
 
     @tool(read_only=True, idempotent=True)
     async def kanban_guide_get(
@@ -934,7 +934,7 @@ def build_server(
     ) -> dict[str, Any]:
         """Read one bundled workflow guide (markdown) for the tools you are about to use."""
         try:
-            content = read_guide(topic, guide_available)
+            content = read_guide(topic, guide_available, native_events=events is not None)
         except ValueError as exc:
             raise ToolError(str(exc))
         return {"topic": topic, "guides_version": GUIDES_VERSION, "content": content}
@@ -954,7 +954,7 @@ def build_server(
     mcp.kanban_tool_specs = {n: s for n, s in reg.specs.items() if n in selected}  # type: ignore[attr-defined]
     mcp.kanban_all_tool_specs = dict(reg.specs)  # type: ignore[attr-defined]
     mcp.kanban_meta_mode = meta_tools  # type: ignore[attr-defined]
-    mcp.kanban_guide_resource_count = register_guide_resources(mcp, guide_available)  # type: ignore[attr-defined]
+    mcp.kanban_guide_resource_count = register_guide_resources(mcp, guide_available, native_events=events is not None)  # type: ignore[attr-defined]
     return mcp
 
 
