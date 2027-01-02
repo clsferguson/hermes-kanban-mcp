@@ -345,3 +345,5 @@ distinction between tested generic modes and provider-specific research.
 canonical task read. The poll response's `coverage` is `contiguous`, `gap` or `unknown`.
 Unknown means the requested position precedes observed coverage, not confirmed loss.
 Age-window replay is not supported; use the cursor.
+
+A replay with `sharedCapacityBlocked: true` can be resumed after shared active delivery slots become free; it does not mean this grant has a terminal-only queue. Keep the continuation and do not revoke other grants merely to create space.

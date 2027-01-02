@@ -107,7 +107,7 @@ class EventTail:
         return websockets.connect(url, close_timeout=5)
 
     def _backoff_delay(self) -> float:
-        delay = min(self.backoff_max, self.backoff_base * (2 ** self.attempts))
+        delay = min(self.backoff_max, self.backoff_base * (2 ** min(self.attempts, 60)))
         return delay * (0.75 + 0.5 * self._rng())
 
     async def run(self, stop: asyncio.Event) -> None:

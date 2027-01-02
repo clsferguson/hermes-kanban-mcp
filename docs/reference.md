@@ -436,6 +436,7 @@ anonymous trusted-LAN default and the `HERMES_KANBAN_EVENTS_CREDENTIALS` route i
   losses (including before the requested cursor); `terminalSlots` counts them,
   `unrecoverable` counts losses within the requested page, and
   `terminalCapacityBlocked` means draining cannot free the full terminal-only queue.
+  `sharedCapacityBlocked` instead means shared active slots are full; retry the same continuation after deliveries drain.
   For that stall, repair the receiver, reconcile canonical card state, preserve the last
   confirmed cursor, and have the authorized owner explicitly unsubscribe/re-subscribe
   from that cursor. Revocation discards queued items; do not reset a subscription with

@@ -465,7 +465,7 @@ class KanbanEventsExtension(Extension):
             "expiresAt": record.expires_at,
             "refreshBefore": record.refresh_before,
             "boards": sorted(scope_boards),
-            "verificationStatus": "verified" if self.hub.store.get_verification(record.verification_key()) else "pending",
+            "verificationStatus": "verified" if self.hub.store.effective_verification_until(record) is not None else "pending",
         }
 
     async def _unsubscribe(self, ctx: Any, params: EventsUnsubscribeParams) -> dict[str, Any]:
@@ -632,7 +632,8 @@ class KanbanEventsExtension(Extension):
         # eviction or an authorized subscription reset. Their loss is relevant
         # even when the caller's continuation already advanced past them.
         terminal_slots = len(dropped)
-        terminal_only_full = capacity == 0 and self.hub.store.outbox_pending_count(record.id) == 0
+        local_free, _ = self.hub.store.replay_capacity(record.id)
+        terminal_only_full = local_free == 0 and self.hub.store.outbox_pending_count(record.id) == 0
         queued = 0
         remaining = 0
         unrecoverable = 0
@@ -668,6 +669,7 @@ class KanbanEventsExtension(Extension):
                     resume_cursor = cursor
         if remaining == 0:
             resume_cursor = page["next_cursor"]
+        _, shared_free = self.hub.store.replay_capacity(record.id)
         return {
             "queued": queued,
             "remaining": remaining,
@@ -678,6 +680,7 @@ class KanbanEventsExtension(Extension):
                 "reconciliationRequired": True} if terminal_slots else {}),
             **({"terminalCapacityBlocked": True}
                if remaining and terminal_only_full else {}),
+            **({"sharedCapacityBlocked": True} if remaining and shared_free == 0 and not terminal_only_full else {}),
         }
 
 

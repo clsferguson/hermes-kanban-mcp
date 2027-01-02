@@ -189,6 +189,18 @@ jobs:
           VERSION="$(python3 scripts/check_stable_version.py)"
           test "$(docker run --rm "${IMAGE}@${DIGEST}" /app/.venv/bin/python -c 'import hermes_kanban_mcp; print(hermes_kanban_mcp.__version__)')" = "${VERSION}"
 
+      - name: Verify the candidate manifest carries both platforms
+        run: |
+          set -euo pipefail
+          # ``imagetools inspect --raw`` may emit compact or pretty-printed
+          # JSON, so match architecture with tolerant whitespace rather than
+          # one fixed spacing. Attestation entries are unknown/unknown and
+          # cannot satisfy either required architecture.
+          raw="$(docker buildx imagetools inspect --raw \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}")"
+          printf '%s' "$raw" | grep -Eq '"architecture":[[:space:]]*"amd64"'
+          printf '%s' "$raw" | grep -Eq '"architecture":[[:space:]]*"arm64"'
+
       - name: Smoke the immutable candidate image
         run: |
           set -euo pipefail
@@ -200,6 +212,25 @@ jobs:
           until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8000/mcp; do
             if [ "$SECONDS" -ge "$deadline" ]; then
               docker logs mcp-smoke-published || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Smoke linux/arm64 candidate
+        run: |
+          set -euo pipefail
+          docker run -d --rm --platform linux/arm64 --name stable-smoke-arm64 \
+            -p 127.0.0.1:8001:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
+          trap 'docker rm -f stable-smoke-arm64 >/dev/null 2>&1 || true' EXIT
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' stable-smoke-arm64)" = "${{ github.sha }}"
+          test "$(docker exec stable-smoke-arm64 /app/.venv/bin/python -c 'from importlib.metadata import version; print(version("hermes-kanban-mcp"))')" = "$(python3 scripts/check_stable_version.py)"
+          deadline=$((SECONDS + 120))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8001/mcp; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs stable-smoke-arm64 || true
               exit 1
             fi
             sleep 2
@@ -236,7 +267,7 @@ jobs:
           trap 'docker rm -f stable-meta-smoke >/dev/null 2>&1 || true' EXIT
           deadline=$((SECONDS + 90))
           until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8003/mcp \
-              --expect-tools 2 --require-events; do
+              --expect-tools 2 --require kanban_discover,kanban_call --require-discovery --require-events; do
             if [ "$SECONDS" -ge "$deadline" ]; then
               docker logs stable-meta-smoke || true
               exit 1

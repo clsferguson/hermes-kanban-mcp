@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
                              "surface: 47 catalogued tools + the two bundled guide tools)")
     parser.add_argument("--require", default="kanban_list,kanban_show,kanban_create,kanban_comment,kanban_unblock",
                         help="comma-separated tool names that must be present")
+    parser.add_argument("--require-discovery", action="store_true", help="exercise the discovery dispatcher")
     parser.add_argument("--require-events", action="store_true",
                         help="also verify the documented events contract: capabilities.events, "
                              "events/list definitions and fail-closed anonymous subscribe")
@@ -121,6 +122,27 @@ def main(argv: list[str] | None = None) -> int:
     if len(names) != args.expect_tools:
         print(f"FAIL: expected {args.expect_tools} tools, got {len(names)}", file=sys.stderr)
         return 1
+
+    if args.require_discovery:
+        for request_id, tool, arguments in (
+            (5, "kanban_discover", {"query": "kanban_guide_list"}),
+            (6, "kanban_call", {"tool": "kanban_guide_list", "args": {}}),
+        ):
+            message, _ = _post(args.url, {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                                         "params": {"name": tool, "arguments": arguments}}, session_id)
+            call = _unwrap(message, tool)
+            if call.get("isError"):
+                raise RuntimeError(f"{tool} failed")
+            value = call.get("structuredContent")
+            if not isinstance(value, dict):
+                parts = call.get("content", [])
+                value = json.loads(parts[0]["text"]) if parts else {}
+            if tool == "kanban_discover":
+                if not any(row.get("name") == "kanban_guide_list" for row in value.get("tools", [])):
+                    raise RuntimeError("guide discovery failed")
+            elif not value.get("topics"):
+                raise RuntimeError("guide dispatch failed")
+        print("discovery contract OK")
 
     if args.require_events:
         caps = result.get("capabilities", {})

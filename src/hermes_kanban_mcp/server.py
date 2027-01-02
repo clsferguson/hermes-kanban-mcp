@@ -48,7 +48,7 @@ from hermes_kanban_mcp.tool_discovery import register_meta_tools
 from hermes_kanban_mcp.tool_policy import (
     CORE_TOOLS, TOOL_NAMES, META_TOOL_NAMES, DISCOVER_MAX_RESULTS, TOOL_CATEGORIES,
     ToolSpec, _bulk_policy_gaps, _bulk_policy_violations, _meta_bulk_violations, _expand,
-    select_tools,
+    select_tools, tool_selected,
 )
 from hermes_kanban_mcp.tool_types import BoardArg, TaskId, _drop_none
 
@@ -181,6 +181,7 @@ def build_server(
     (``HERMES_KANBAN_MCP_ACCESS_TOKEN``); when omitted or disabled the server keeps the
     byte-identical anonymous trusted-LAN default and the credential route."""
     # Selection/guide registration share the same deny tokens, even for one-shot iterables.
+    enabled = tuple(enabled or ())
     disabled = tuple(disabled or ())
     auth_kwargs: dict[str, Any] = {}
     if mcp_auth is not None and mcp_auth.enabled:
@@ -189,6 +190,11 @@ def build_server(
         auth_kwargs["token_verifier"] = StaticTokenVerifier(mcp_auth.token)
         auth_kwargs["auth"] = auth_settings_for(mcp_auth.public_url)
     event_extensions = _event_extensions(events, events_credentials)
+    event_tool_names = {"kanban_events_poll", "kanban_events_list"}
+    for extension in event_extensions:
+        if not meta_tools:
+            extension.typed_tools.update(name for name in event_tool_names
+                                         if tool_selected(ToolSpec(name, True, False, True, ()), enabled, disabled))
     mcp = MCPServer("hermes-kanban",
                     instructions=META_INSTRUCTIONS if meta_tools else INSTRUCTIONS,
                     version=__version__,
@@ -956,7 +962,7 @@ def build_server(
                 if meta_tools else select_tools(reg.specs, enabled, disabled))
     selected_holder.update(selected)
     for extension in event_extensions:
-        extension.typed_tools.update(selected if not meta_tools else ())
+        assert extension.typed_tools == (event_tool_names & selected if not meta_tools else set())
     # In discovery mode the underlying catalog is callable only if the dispatcher
     # itself is available. Do not advertise actionable guides in discover-only mode.
     if not meta_tools or "kanban_call" not in _expand(

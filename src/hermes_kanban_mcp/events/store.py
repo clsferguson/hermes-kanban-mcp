@@ -279,7 +279,7 @@ class SubscriberStore:
             raise StoreLoadError("Cannot read existing event store; preserve and restore from a known-good backup") from exc
         try:
             self._validate_loaded(data)
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise StoreLoadError("Invalid or unsupported event store; preserve and restore from a known-good backup") from exc
         for sub in data.get("subscribers", []):
             record = Subscriber.from_dict(sub)
@@ -309,23 +309,81 @@ class SubscriberStore:
                           ("delivered", dict), ("audit", list), ("verification_cache", dict)):
             if not isinstance(data.get(key, kind()), kind):
                 raise ValueError("invalid event store section")
+        def nat(v):
+            return type(v) is int and v >= 0
+
+        def finite(v):
+            return type(v) in (int, float) and math.isfinite(v)
+
+        def optional(v, test):
+            return v is None or test(v)
+
+        def string(v):
+            return isinstance(v, str)
+
+        def envelope(event, board=None):
+            if not isinstance(event, dict) or not all(isinstance(event.get(k), str)
+                    for k in ("eventId", "name", "timestamp", "cursor")):
+                raise ValueError("invalid event envelope")
+            payload = event.get("data")
+            if not isinstance(payload, dict) or not isinstance(payload.get("board"), str):
+                raise ValueError("invalid event payload")
+            if board is not None and payload["board"] != board:
+                raise ValueError("invalid event board reference")
+            if not all(isinstance(payload.get(k), str) for k in ("kind", "category", "summary")):
+                raise ValueError("invalid event payload fields")
+            if not optional(payload.get("task_id"), string) or not optional(payload.get("run_id"), nat):
+                raise ValueError("invalid event task/run reference")
+            if any(not optional(payload.get(k), string) for k in ("context_id", "topic")):
+                raise ValueError("invalid context reference")
+            if type(payload.get("wake_default")) is not bool:
+                raise ValueError("invalid event wake marker")
+            if event["name"] == "kanban.board.resynced":
+                if not optional(payload.get("cursor"), nat):
+                    raise ValueError("invalid resync cursor")
+            elif not nat(payload.get("cursor")):
+                raise ValueError("invalid row cursor")
+
         ids = set()
         for sub in data.get("subscribers", []):
             if not isinstance(sub, dict) or not isinstance(sub.get("id"), str) or sub["id"] in ids:
                 raise ValueError("invalid subscription record")
             if sub.get("delivery") not in ("webhook", "poll") or not isinstance(sub.get("scope", {}), dict):
                 raise ValueError("invalid subscription delivery or scope")
-            for field in ("expires_at", "refresh_before", "verified_until", "created_at", "revoked_at"):
+            scope = sub.get("scope", {})
+            if any(not isinstance(scope.get(k, []), list) or not all(string(v) for v in scope.get(k, []))
+                   for k in ("boards", "event_types", "categories")):
+                raise ValueError("invalid scope list")
+            if not optional(scope.get("task_id"), string) or type(scope.get("registered_contexts_only", False)) is not bool:
+                raise ValueError("invalid scope fields")
+            if any(not optional(sub.get(k), string) for k in
+                   ("principal", "callback_url", "secret", "secret_prev", "last_error")):
+                raise ValueError("invalid subscriber fields")
+            if any(type(sub.get(k, False)) is not bool for k in ("revoked", "verified")):
+                raise ValueError("invalid grant state")
+            if not nat(sub.get("grant_revision", 0)) or not optional(sub.get("last_cursor"), lambda v: nat(v) or string(v)):
+                raise ValueError("invalid grant cursor or revision")
+            for field in ("expires_at", "refresh_before", "verified_until", "created_at", "revoked_at",
+                          "secret_prev_until", "last_delivery_at", "failed_since", "throttled_until"):
                 value = sub.get(field)
-                if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                if value is not None and (not finite(value) or not 0 <= value < 253402300799):
                     raise ValueError("invalid subscription timestamp")
+            if "created_at" in sub and sub["created_at"] is None:
+                raise ValueError("invalid grant creation time")
             ids.add(sub["id"])
             Subscriber.from_dict(sub)
-        for entry in data.get("boards", {}).values():
+        for board, entry in data.get("boards", {}).items():
             if (not isinstance(entry, dict) or type(entry.get("cursor")) is not int
                     or entry["cursor"] < 0 or type(entry.get("generation", 1)) is not int
                     or entry.get("generation", 1) < 1):
                 raise ValueError("invalid board state")
+            if not string(board) or not optional(entry.get("reset_at"), finite):
+                raise ValueError("invalid board identity")
+            if "initialized" in entry and type(entry["initialized"]) is not bool:
+                raise ValueError("invalid board initialization")
+            for key in ("coverage_floor", "evicted_through"):
+                if not optional(entry.get(key), lambda v: nat(v) and v <= entry["cursor"]):
+                    raise ValueError("invalid board replay coverage")
             if "events" not in entry:
                 raise ValueError("missing retained events")
             for key in ("events", "history"):
@@ -333,7 +391,11 @@ class SubscriberStore:
                         not isinstance(event, dict) or not isinstance(event.get("eventId"), str)
                         for event in entry.get(key, [])):
                     raise ValueError("invalid retained events")
-        for queue in data.get("outbox", {}).values():
+                for event in entry.get(key, []):
+                    envelope(event, board)
+        for sid, queue in data.get("outbox", {}).items():
+            if sid not in ids:
+                raise ValueError("unknown queued subscription")
             if not isinstance(queue, list) or any(
                 not isinstance(item, dict) or not isinstance(item.get("event_id"), str)
                 or not isinstance(item.get("envelope"), dict) or type(item.get("attempts")) is not int
@@ -341,10 +403,24 @@ class SubscriberStore:
                 for item in queue
             ):
                 raise ValueError("invalid delivery queue")
+            seen = set()
+            for item in queue:
+                envelope(item["envelope"])
+                if (item["event_id"] != item["envelope"]["eventId"] or item["event_id"] in seen
+                        or not nat(item["attempts"]) or not finite(item["next_try"])
+                        or not optional(item.get("last_status"), nat)
+                        or not optional(item.get("context_pending_generation"), lambda v: nat(v) and v >= 1)):
+                    raise ValueError("invalid queue item")
+                seen.add(item["event_id"])
+        if not set(data.get("delivered", {})) <= ids:
+            raise ValueError("unknown delivery receipt subscription")
         if any(not isinstance(rows, list) or any(not isinstance(row, str) for row in rows)
                for rows in data.get("delivered", {}).values()):
             raise ValueError("invalid delivery receipts")
-        if any(not isinstance(row, dict) for row in data.get("audit", [])):
+        if any(not isinstance(row, dict) or not all(string(row.get(k)) for k in
+                   ("subscriber_id", "event_id", "outcome")) or not finite(row.get("ts"))
+                   or not nat(row.get("attempts")) or not optional(row.get("status"), nat)
+                   for row in data.get("audit", [])):
             raise ValueError("invalid audit records")
         if any(type(value) not in (int, float) or not math.isfinite(value)
                for value in data.get("verification_cache", {}).values()):
@@ -725,6 +801,9 @@ class SubscriberStore:
         entry["events"] = []
         entry["cursor"] = max(0, cursor)
         entry["reset_at"] = time.time()
+        entry["initialized"] = True
+        entry["coverage_floor"] = entry["cursor"]
+        entry["evicted_through"] = None
         self.save()
         return entry["cursor"]
 
@@ -748,7 +827,7 @@ class SubscriberStore:
         rows = [(cursor, event) for event in events
                 if (cursor := self._row_cursor(event)) is not None]
         generation_changed = generation is not None and generation != current_generation
-        ahead = since is not None and since > tail
+        ahead = bool(entry.get("initialized")) and since is not None and since > tail
         reset_gap = generation_changed or (ahead and generation is None and current_generation > 1)
         effective_since = None if reset_gap else since
         coverage = "gap" if ahead or reset_gap else self.replay_coverage(board, since)
@@ -834,6 +913,12 @@ class SubscriberStore:
         self.save()
         return True
 
+    def replay_capacity(self, sid: str) -> tuple[int, int]:
+        """Available physical local slots and independently shared active slots."""
+        return (max(0, OUTBOX_MAX - len(self._outbox.get(sid, []))),
+                max(0, GLOBAL_OUTBOX_MAX - sum(1 for items in self._outbox.values()
+                                               for row in items if not row["dropped"])))
+
     def replay_inventory(self, sid: str) -> tuple[int, set[str], set[str]]:
         """Physical slots, active/acknowledged ids, and terminal undelivered ids.
 
@@ -844,7 +929,7 @@ class SubscriberStore:
         known = {item["event_id"] for item in queue if not item["dropped"]}
         known.update(self._delivered.get(sid, ()))
         dropped = {item["event_id"] for item in queue if item["dropped"]} - known
-        return max(0, min(OUTBOX_MAX - len(queue), GLOBAL_OUTBOX_MAX - sum(1 for items in self._outbox.values() for row in items if not row["dropped"]))), known, dropped
+        return min(self.replay_capacity(sid)), known, dropped
 
     def outbox_pending_count(self, sid: str) -> int:
         """Undelivered queue size (including retry-scheduled items): the
@@ -1000,6 +1085,15 @@ class SubscriberStore:
             self._verification_cache.pop(min(self._verification_cache, key=self._verification_cache.get))
         self.save()
 
+    def effective_verification_until(self, record: Subscriber, now: Optional[float] = None) -> Optional[float]:
+        now = time.time() if now is None else now
+        if record.delivery != "webhook" or not record.callback_url:
+            return None
+        cached = self.verification_valid_until(record.verification_key(), now)
+        persisted = (record.verified_until if record.verified and record.verified_until is not None
+                     and now < record.verified_until else None)
+        return max((v for v in (cached, persisted) if v is not None), default=None)
+
     # --- observability -------------------------------------------------------
 
     def subscription_diagnostics(self, sid: str, now: Optional[float] = None) -> dict[str, Any]:
@@ -1023,12 +1117,8 @@ class SubscriberStore:
         # Match the existing delivery predicate: a live endpoint cache entry
         # or a still-valid recorded proof. This is verification evidence, not
         # grant activation, and does not change routing or extend the proof.
-        cache_until = (self.verification_valid_until(record.verification_key(), now)
-                       if record.delivery == "webhook" and record.callback_url else None)
-        stored_until = (record.verified_until if record.delivery == "webhook"
-                        and record.callback_url and record.verified
-                        and record.verified_until is not None and now < record.verified_until else None)
-        effective_until = max((v for v in (cache_until, stored_until) if v is not None), default=None)
+        effective_until = self.effective_verification_until(record, now)
+        local_free, shared_free = self.replay_capacity(sid)
         return {
             "state": ("revoked" if record.revoked else
                       "expired" if record.expired(now) else
@@ -1044,13 +1134,15 @@ class SubscriberStore:
                 "ready": len(pending) - len(deferred),
                 "deferred": len(deferred),
                 "terminal_slots": terminal,
-                "free_slots": max(0, OUTBOX_MAX - len(queue)),
+                "free_slots": min(local_free, shared_free),
+                "local_free_slots": local_free,
+                "shared_free_slots": shared_free,
                 "next_deferred_at": min(deferred) if deferred else None,
             },
             "retained_audit": retained,
             # Historical drop evidence is not proof a loss remains unresolved.
             "loss_evidence": bool(terminal or retained["dropped_overflow"]
-                                  or retained["dropped_retry_bound"]),
+                                  or retained["dropped_retry_bound"] or retained["dropped_global_capacity"]),
         }
 
     def bump(self, name: str, amount: int = 1) -> None:

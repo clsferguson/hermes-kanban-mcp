@@ -253,12 +253,11 @@ class WebhookSender:
         if not self._quota_ok(subscriber.id):
             return "quota", None
         if subscriber.delivery == "webhook":
-            cache_key = subscriber.verification_key()
             now = self._clock()
-            verified = bool(self.store is not None
-                            and self.store.get_verification(cache_key, now))
-            if not verified and subscriber.verified and subscriber.verified_until is not None:
-                verified = now < subscriber.verified_until  # bounded persistent cache
+            verified = (self.store.effective_verification_until(subscriber, now) is not None
+                        if self.store is not None else
+                        bool(subscriber.verified and subscriber.verified_until is not None
+                             and now < subscriber.verified_until))
             if not verified:
                 # Expired or absent proof: re-challenge before transmitting.
                 ok, reason, status = await self.verify_endpoint(subscriber)

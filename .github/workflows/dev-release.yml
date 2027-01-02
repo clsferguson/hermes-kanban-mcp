@@ -275,6 +275,26 @@ jobs:
             sleep 2
           done
 
+      - name: Events, contexts and discovery mode smoke
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name dev-meta-smoke -p 127.0.0.1:8003:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            -e HERMES_KANBAN_EVENTS=1 -e HERMES_KANBAN_EVENTS_BOARDS=default \
+            -e HERMES_KANBAN_EVENTS_CONTEXTS=1 -e HERMES_KANBAN_META_TOOLS=1 \
+            -e HERMES_KANBAN_EVENTS_STATE_DIR=/tmp/hkbm \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
+          trap 'docker rm -f dev-meta-smoke >/dev/null 2>&1 || true' EXIT
+          deadline=$((SECONDS + 90))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8003/mcp \
+              --expect-tools 2 --require kanban_discover,kanban_call --require-discovery --require-events; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs dev-meta-smoke || true
+              exit 1
+            fi
+            sleep 2
+          done
+
       # Synthetic-data CRUD + bearer auth gate against a pristine in-container
       # Hermes stand-in (fresh backend per container, so the seeded blocked
       # task is never observed post-unblock by a retry).
