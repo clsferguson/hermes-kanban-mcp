@@ -5,6 +5,15 @@ subscription. Ordinary task-specific callbacks remain available. The MCP server
 cannot choose arbitrary conversations, open new sessions itself, change model
 reasoning or override client automation limits.
 
+For ChatGPT, default to an existing-conversation handoff. The requested
+fresh-chat routing preference currently may be saved as existing-chat. Do not
+present fresh-chat handoff as a supported normal ChatGPT option until a controlled
+client test confirms the saved routing mode **and** actual new-chat delivery.
+Only probe it in an explicitly authorized smoke test. A fresh context record
+remains available to clients that support fresh-session routing; it does not
+select the receiver. When the mode is wrong, revoke the test grant and keep the
+task in its safe hold rather than releasing it as a fresh-chat test.
+
 1. Confirm that configured automatic Triage processing cannot release the task
    before setup (see Task creation), or use an authorized safe hold. Capture
    the exact events_board, events_generation, events_cursor and task ID. Preserve
