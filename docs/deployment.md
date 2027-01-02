@@ -1,8 +1,8 @@
 # Deployment
 
 The server talks to the Hermes dashboard API, not the separate OpenAI-compatible API.
-Use the [configuration reference](../README.md#configuration) and
-[Hermes-side requirements](../README.md#hermes-side-requirements) before starting.
+Use the [configuration reference](reference.md#configuration) and
+[Hermes-side requirements](reference.md#hermes-side-requirements) before starting.
 
 ## Choose a channel
 
@@ -27,7 +27,7 @@ remote access. Enable only the tools needed by each client.
 
 When events are enabled, use a persistent volume for `HERMES_KANBAN_EVENTS_STATE_DIR`
 and a single writer instance for that store. Restarting does not extend a grant's TTL.
-See [event configuration and delivery](../README.md#optional-event-subscriptions-disabled-by-default).
+See [event configuration and delivery](reference.md#optional-event-subscriptions-disabled-by-default).
 
 ## Local source (stdio)
 
@@ -55,7 +55,7 @@ before reconnecting clients after upgrades.
 ## Check a deployment
 
 1. Initialize the MCP connection and list tools; expect 49 in the default full typed
-   mode, 51 with events, or two in discovery mode (before tool filtering).
+   mode, 51 with events, 55 with events and callback contexts, or two in discovery mode (before tool filtering).
 2. Read the intended board and verify the default board configuration.
 3. If events are enabled, inspect `kanban_events_list` and use an explicitly approved
    test card and recipient to verify delivery and reconciliation.
