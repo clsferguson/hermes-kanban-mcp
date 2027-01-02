@@ -188,10 +188,11 @@ def build_server(
 
         auth_kwargs["token_verifier"] = StaticTokenVerifier(mcp_auth.token)
         auth_kwargs["auth"] = auth_settings_for(mcp_auth.public_url)
+    event_extensions = _event_extensions(events, events_credentials)
     mcp = MCPServer("hermes-kanban",
                     instructions=META_INSTRUCTIONS if meta_tools else INSTRUCTIONS,
                     version=__version__,
-                    extensions=_event_extensions(events, events_credentials),
+                    extensions=event_extensions,
                     lifespan=_events_lifespan(events) if events is not None else None,
                     **auth_kwargs)
     if events is not None:
@@ -209,14 +210,26 @@ def build_server(
     async def _probe_gap_support() -> Optional[dict[str, bool]]:
         """Which CreateTaskBody gap fields this Hermes accepts, per its OpenAPI schema.
         None when the capability cannot be established (callers then fail closed)."""
-        try:
-            doc = await client.root_json("GET", "/openapi.json")
-            props = doc["components"]["schemas"]["CreateTaskBody"]["properties"]
-        except Exception:
-            return None
-        if not isinstance(props, dict):
-            return None
-        return {f: f in props for f in CREATE_GAP_FIELDS}
+        for mount in ("/api/openapi.json", "/openapi.json"):
+            try:
+                doc = await client.root_json("GET", mount)
+            except HermesError as exc:
+                if mount == "/api/openapi.json" and exc.status == 404:
+                    continue
+                return None
+            except Exception:
+                return None
+            try:
+                schema = doc["paths"]["/api/plugins/kanban/tasks"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+                ref = schema.get("$ref", "")
+                if ref.startswith("#/components/schemas/"):
+                    schema = doc["components"]["schemas"][ref.rsplit("/", 1)[-1]]
+                props = schema["properties"]
+                if isinstance(props, dict):
+                    return {f: f in props for f in CREATE_GAP_FIELDS}
+            except (KeyError, TypeError, AttributeError):
+                return None
+        return None
 
     def _create_event_checkpoint(board: Optional[str]) -> dict[str, Any]:
         """Capture the local replay position before creating, never after the POST."""
@@ -942,6 +955,8 @@ def build_server(
     selected = (register_meta_tools(mcp, reg.specs, catalog, enabled, disabled)
                 if meta_tools else select_tools(reg.specs, enabled, disabled))
     selected_holder.update(selected)
+    for extension in event_extensions:
+        extension.typed_tools.update(selected if not meta_tools else ())
     # In discovery mode the underlying catalog is callable only if the dispatcher
     # itself is available. Do not advertise actionable guides in discover-only mode.
     if not meta_tools or "kanban_call" not in _expand(

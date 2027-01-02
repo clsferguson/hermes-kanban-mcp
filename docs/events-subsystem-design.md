@@ -666,3 +666,34 @@ multi-writer coordination, no crash-fsync proof across machine loss);
 overlapping same-identity refreshes receive an explicit retryable conflict;
 the current upstream adapter cannot prove board recreation from a retained-row
 maximum (no upstream identity marker); at-least-once delivery within retention, not exactly-once.
+
+### Event store recovery and delivery boundaries
+
+Only a missing state file starts a fresh event store. If an existing store is unreadable,
+malformed or incompatible, events-enabled startup fails without replacing it. Stop the
+service, retain the original file and restore a verified version-1 backup before restarting.
+Do not substitute an empty store unless you deliberately accept loss of subscriptions,
+cursors and pending deliveries and reconcile all affected clients. Single-writer storage
+does not claim power-loss durability. Callback contexts use their own SQLite database.
+
+Webhook traffic uses separate TLS connections per request, bounded total request time,
+and bounded challenge response reads. Up to eight recipients may progress at once;
+each recipient retains delivery ordering. New grants are limited to 256 live or retained
+records, the global pending outbox to 4096 entries (terminal entries remain individually bounded), and verification proofs to 512 cache entries.
+Expired/revoked records are retired after seven days. Capacity failures remain visible in
+counters and audit; reconcile from the canonical board when delivery is incomplete.
+
+Legacy registration returns a signing key for bootstrap and an explicit
+`verificationStatus: pending` until proof exists. It does not guarantee an endpoint is ready;
+the first queued send requires verification before event data leaves. Legacy TTL is positive,
+finite, and at most 30 days. Prefer the native verified-before-acceptance route.
+Native age filtering (`max_age_ms`) is unsupported; replay uses cursors.
+
+On first connection the hub checkpoints a source baseline before opening the stream.
+A retained maximum is only an initial observation, never proof of a board reset. If it
+cannot establish a baseline, the hub reports initialization unknown and retries.
+While uninitialized, subscriptions report an uncertain checkpoint; reconcile canonical
+task state. Poll coverage distinguishes contiguous observed history, a confirmed gap,
+and unknown coverage before the baseline; `truncated` remains a conservative recovery signal.
+The static service identity and redacted subscription diagnostics are intended for trusted
+operators, not tenant isolation.

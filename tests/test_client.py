@@ -71,7 +71,7 @@ async def test_task_id_cannot_escape_route():
     c = HermesClient("http://hermes.test", transport=fake.transport)
     with pytest.raises(HermesError):
         await c.get_task("../board")
-    assert fake.requests[-1].url.raw_path.endswith(b"/tasks/..%2Fboard")
+    assert not fake.requests
 
 
 async def test_transport_failure_becomes_hermes_error():

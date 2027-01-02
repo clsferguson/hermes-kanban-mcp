@@ -132,7 +132,7 @@ class EventsSubscribeParams(RequestParams):
                                   description="Requested lifetime ms; absent = server default, "
                                               "null = no expiry.")
     cursor: Optional[str] = Field(default=None, description="Resume position (refresh).")
-    max_age_ms: Optional[int] = Field(default=None, description="Replay age bound (ignored here).")
+    max_age_ms: Optional[int] = Field(default=None, description="Unsupported age bound; use a cursor instead.")
     credential: Optional[str] = Field(
         default=None,
         description="Operator-owned recipient credential (fail-closed registration; "
@@ -143,7 +143,7 @@ class EventsSubscribeParams(RequestParams):
     task_id: Optional[str] = Field(default=None, description="Legacy: narrow to one task.")
     event_types: Optional[list[str]] = Field(default=None, description="Legacy: glob patterns.")
     categories: Optional[list[str]] = Field(default=None, description="Legacy: category filters.")
-    ttl_seconds: Optional[float] = Field(default=None, description="Legacy: requested grant TTL.")
+    ttl_seconds: Optional[float] = Field(default=None, gt=0, le=2592000, allow_inf_nan=False, description="Legacy: requested grant TTL (seconds, maximum 30 days).")
 
 
 class EventsUnsubscribeParams(RequestParams):
@@ -172,6 +172,7 @@ class KanbanEventsExtension(Extension):
         self.default_ttl = default_ttl if default_ttl is not None else hub.default_ttl
         self.refresh_window = refresh_window if refresh_window is not None else hub.refresh_window
         self._sender = sender
+        self.typed_tools: set[str] = set()
 
     # --- advertisement ---------------------------------------------------------
 
@@ -182,8 +183,8 @@ class KanbanEventsExtension(Extension):
             "subscribe": True,
             "unsubscribe": True,
             "boards": list(self.hub.boards),
-            "pollTool": "kanban_events_poll",
-            "listTool": "kanban_events_list",
+            **({"pollTool": "kanban_events_poll"} if "kanban_events_poll" in self.typed_tools else {}),
+            **({"listTool": "kanban_events_list"} if "kanban_events_list" in self.typed_tools else {}),
         }
 
     def methods(self) -> Any:
@@ -355,6 +356,9 @@ class KanbanEventsExtension(Extension):
             raise MCPError(FORBIDDEN_ERROR, "context subscriptions require a verified transport principal")
         scope = SubscriptionScope(boards=scope_boards, task_id=task_id, event_types=(name,),
                                   registered_contexts_only=registered)
+        if params.max_age_ms is not None:
+            raise MCPError(UNSUPPORTED_ERROR, "max_age_ms is not supported; replay is cursor-based",
+                           data={"feature": "max_age_ms"})
         ttl_seconds, no_expiry = self._ttl_grant(params)
         # Validate the resume cursor before any state change: an explicit
         # INVALID_PARAMS, never a silent fallback to the tail.
@@ -461,6 +465,7 @@ class KanbanEventsExtension(Extension):
             "expiresAt": record.expires_at,
             "refreshBefore": record.refresh_before,
             "boards": sorted(scope_boards),
+            "verificationStatus": "verified" if self.hub.store.get_verification(record.verification_key()) else "pending",
         }
 
     async def _unsubscribe(self, ctx: Any, params: EventsUnsubscribeParams) -> dict[str, Any]:
@@ -598,13 +603,13 @@ class KanbanEventsExtension(Extension):
         row_cursor = store.resume_cursor(board) if board is not None else None
         cursor = f"{board}:{row_cursor}" if board is not None and row_cursor is not None else None
         truncated = False
+        if resume is None and self.hub.latest_event_fetcher is not None:
+            truncated = any(store.resume_cursor(scoped) is None for scoped in scope_boards)
         if resume is not None:
             req_board, req_row = resume
             if req_board not in scope_boards:
                 return cursor, True
-            oldest = store.oldest_cursor(req_board)
-            tail = store.board_cursor(req_board)
-            truncated = (oldest is not None and req_row < oldest) or req_row > tail
+            truncated = store.replay_coverage(req_board, req_row) != "contiguous"
         return cursor, truncated
 
     def _replay_retained(self, record: Any, resume: tuple[str, int]) -> dict[str, Any]:

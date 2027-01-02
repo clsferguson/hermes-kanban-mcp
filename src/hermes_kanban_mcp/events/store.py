@@ -12,6 +12,8 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import functools
+import math
 import json
 import os
 import secrets
@@ -34,6 +36,10 @@ HISTORY_MAX = POLL_LOG_MAX
 #: already-delivered event is deduped, while unacknowledged (ambiguous) sends
 #: stay in the queue until acknowledged — at-least-once is preserved.
 DELIVERED_MAX = 1000
+MAX_SUBSCRIBERS = 256
+GLOBAL_OUTBOX_MAX = 4096
+MAX_VERIFICATION_CACHE = 512
+RETIRED_SUBSCRIBER_SECONDS = 7 * 24 * 3600
 _UNSPECIFIED_CURSOR = object()
 SECRET_PREFIX = "whsec_"
 MIN_SECRET_BYTES = 24
@@ -50,15 +56,22 @@ def generate_secret() -> str:
     return SECRET_PREFIX + base64.b64encode(secrets.token_bytes(32)).decode("ascii")
 
 
-def validate_secret(secret: str) -> bool:
+def decode_secret(secret: str) -> bytes:
     if not secret.startswith(SECRET_PREFIX):
-        return False
+        raise ValueError("invalid signing secret")
     body = secret[len(SECRET_PREFIX):]
+    raw = base64.b64decode(body + "=" * (-len(body) % 4), validate=True)
+    if not MIN_SECRET_BYTES <= len(raw) <= MAX_SECRET_BYTES:
+        raise ValueError("invalid signing secret length")
+    return raw
+
+
+def validate_secret(secret: str) -> bool:
     try:
-        raw = base64.b64decode(body + "=" * (-len(body) % 4), validate=True)
-    except Exception:
+        decode_secret(secret)
+    except (ValueError, TypeError):
         return False
-    return MIN_SECRET_BYTES <= len(raw) <= MAX_SECRET_BYTES
+    return True
 
 
 def redact_text(text: str, *secrets_: str) -> str:
@@ -82,6 +95,8 @@ class Subscriber:
     refresh_before: Optional[float] = None
     last_cursor: Optional[int | str] = None   # last acknowledged envelope cursor (observability)
     revoked: bool = False
+    revoked_at: Optional[float] = None
+    grant_revision: int = 0
     verified: bool = False                     # challenge verification outcome
     verified_until: Optional[float] = None     # bounded cache of a successful verification
     secret_prev: Optional[str] = None          # rotation window: previous signing secret
@@ -97,7 +112,7 @@ class Subscriber:
             "callback_url": self.callback_url, "secret": self.secret,
             "scope": self.scope.canonical(), "created_at": self.created_at,
             "expires_at": self.expires_at, "refresh_before": self.refresh_before,
-            "last_cursor": self.last_cursor, "revoked": self.revoked,
+            "last_cursor": self.last_cursor, "revoked": self.revoked, "revoked_at": self.revoked_at, "grant_revision": self.grant_revision,
             "verified": self.verified, "verified_until": self.verified_until,
             "secret_prev": self.secret_prev, "secret_prev_until": self.secret_prev_until,
             "last_delivery_at": self.last_delivery_at, "last_error": self.last_error,
@@ -118,7 +133,7 @@ class Subscriber:
             ),
             created_at=d.get("created_at", time.time()), expires_at=d.get("expires_at"),
             refresh_before=d.get("refresh_before"), last_cursor=d.get("last_cursor"),
-            revoked=bool(d.get("revoked")), verified=bool(d.get("verified")),
+            revoked=bool(d.get("revoked")), revoked_at=d.get("revoked_at"), grant_revision=d.get("grant_revision", 0), verified=bool(d.get("verified")),
             verified_until=d.get("verified_until"),
             secret_prev=d.get("secret_prev"), secret_prev_until=d.get("secret_prev_until"),
             last_delivery_at=d.get("last_delivery_at"), last_error=d.get("last_error"),
@@ -150,6 +165,31 @@ class SubscriptionBusy(Exception):
     """Another grant attempt owns this subscription's pending reservation."""
 
 
+class StoreLoadError(RuntimeError):
+    """Existing state cannot safely be loaded; preserve it for operator recovery."""
+
+
+def _transactional(method):
+    """All standalone mutations use the same atomic commit/rollback as batches."""
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        if self._batch_depth:
+            return method(self, *args, **kwargs)
+        self.begin_batch()
+        committed = False
+        try:
+            result = method(self, *args, **kwargs)
+            committed = True
+            return result
+        finally:
+            if committed and not self._batch_dirty:
+                self._batch_depth -= 1
+                self._batch_snapshot = None
+            else:
+                self.end_batch(commit=committed)
+    return wrapped
+
+
 class SubscriberStore:
     """Durable JSON state. All methods are synchronous; the file is small and
     writes are atomic, which is sufficient for one MCP server process."""
@@ -166,6 +206,7 @@ class SubscriberStore:
         # never saved, listed or routed until commit_staged promotes them.
         self._provisional: dict[str, Subscriber] = {}
         self._batch_depth = 0
+        self._batch_dirty = False
         self._batch_snapshot: Optional[dict[str, Any]] = None
         self.counters: dict[str, int] = {}
         self._load()
@@ -180,6 +221,7 @@ class SubscriberStore:
         batch never leaks an advanced cursor or partial fan-out into a later
         unrelated save."""
         if self._batch_depth == 0:
+            self._batch_dirty = False
             self._batch_snapshot = copy.deepcopy({
                 "subscribers": self._subscribers,
                 "boards": self._boards,
@@ -188,6 +230,7 @@ class SubscriberStore:
                 "audit": self._audit,
                 "verification_cache": self._verification_cache,
             })
+            self._staged_revocations = [(record, record.revoked, record.revoked_at) for record in self._provisional.values()]
         self._batch_depth += 1
 
     def end_batch(self, commit: bool = True) -> None:
@@ -219,6 +262,10 @@ class SubscriberStore:
         self._delivered = snapshot["delivered"]
         self._audit = snapshot["audit"]
         self._verification_cache = snapshot["verification_cache"]
+        for record, revoked, revoked_at in self._staged_revocations:
+            if self._provisional.get(record.id) is record:
+                record.revoked = revoked
+                record.revoked_at = revoked_at
 
     # --- persistence ------------------------------------------------------
 
@@ -228,8 +275,12 @@ class SubscriberStore:
                 data = json.load(fh)
         except FileNotFoundError:
             return
-        except (ValueError, OSError):
-            return  # corrupt store: start fresh rather than crash the server
+        except (ValueError, OSError) as exc:
+            raise StoreLoadError("Cannot read existing event store; preserve and restore from a known-good backup") from exc
+        try:
+            self._validate_loaded(data)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise StoreLoadError("Invalid or unsupported event store; preserve and restore from a known-good backup") from exc
         for sub in data.get("subscribers", []):
             record = Subscriber.from_dict(sub)
             self._subscribers[record.id] = record
@@ -238,13 +289,70 @@ class SubscriberStore:
             entry.setdefault("generation", 1)
             entry.setdefault("history", [])
             entry.setdefault("reset_at", None)
+            if "coverage_floor" not in entry:
+                rows = [cursor for event in entry["events"] if (cursor := self._row_cursor(event)) is not None]
+                entry["coverage_floor"] = min(rows) if rows else entry["cursor"]
+            entry.setdefault("evicted_through", None)
+            entry.setdefault("initialized", bool(entry["cursor"] or entry["events"] or entry.get("reset_at") is not None))
         self._outbox = data.get("outbox", {})
         self._delivered = data.get("delivered", {})
         self._audit = data.get("audit", [])[-1000:]
         self._verification_cache = data.get("verification_cache", {})
 
+    @staticmethod
+    def _validate_loaded(data: Any) -> None:
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError("unsupported event store version")
+        if not {"subscribers", "boards", "outbox", "audit", "verification_cache"} <= data.keys():
+            raise ValueError("missing event store section")
+        for key, kind in (("subscribers", list), ("boards", dict), ("outbox", dict),
+                          ("delivered", dict), ("audit", list), ("verification_cache", dict)):
+            if not isinstance(data.get(key, kind()), kind):
+                raise ValueError("invalid event store section")
+        ids = set()
+        for sub in data.get("subscribers", []):
+            if not isinstance(sub, dict) or not isinstance(sub.get("id"), str) or sub["id"] in ids:
+                raise ValueError("invalid subscription record")
+            if sub.get("delivery") not in ("webhook", "poll") or not isinstance(sub.get("scope", {}), dict):
+                raise ValueError("invalid subscription delivery or scope")
+            for field in ("expires_at", "refresh_before", "verified_until", "created_at", "revoked_at"):
+                value = sub.get(field)
+                if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                    raise ValueError("invalid subscription timestamp")
+            ids.add(sub["id"])
+            Subscriber.from_dict(sub)
+        for entry in data.get("boards", {}).values():
+            if (not isinstance(entry, dict) or type(entry.get("cursor")) is not int
+                    or entry["cursor"] < 0 or type(entry.get("generation", 1)) is not int
+                    or entry.get("generation", 1) < 1):
+                raise ValueError("invalid board state")
+            if "events" not in entry:
+                raise ValueError("missing retained events")
+            for key in ("events", "history"):
+                if not isinstance(entry.get(key, []), list) or any(
+                        not isinstance(event, dict) or not isinstance(event.get("eventId"), str)
+                        for event in entry.get(key, [])):
+                    raise ValueError("invalid retained events")
+        for queue in data.get("outbox", {}).values():
+            if not isinstance(queue, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("event_id"), str)
+                or not isinstance(item.get("envelope"), dict) or type(item.get("attempts")) is not int
+                or type(item.get("next_try")) not in (int, float) or type(item.get("dropped")) is not bool
+                for item in queue
+            ):
+                raise ValueError("invalid delivery queue")
+        if any(not isinstance(rows, list) or any(not isinstance(row, str) for row in rows)
+               for rows in data.get("delivered", {}).values()):
+            raise ValueError("invalid delivery receipts")
+        if any(not isinstance(row, dict) for row in data.get("audit", [])):
+            raise ValueError("invalid audit records")
+        if any(type(value) not in (int, float) or not math.isfinite(value)
+               for value in data.get("verification_cache", {}).values()):
+            raise ValueError("invalid endpoint verification cache")
+
     def save(self) -> None:
         if self._batch_depth > 0:
+            self._batch_dirty = True
             return  # deferred: the batch commits atomically at end_batch
         data = {
             "version": 1,
@@ -283,6 +391,7 @@ class SubscriberStore:
         }, sort_keys=True, separators=(",", ":"))
         return "sub_" + hashlib.sha256(canonical.encode()).hexdigest()[:20]
 
+    @_transactional
     def upsert(self, *, principal: Optional[str], delivery: str, callback_url: Optional[str] = None,
                secret: Optional[str] = None, scope: Optional[SubscriptionScope] = None,
                ttl_seconds: Optional[float] = None, refresh_window: Optional[float] = None,
@@ -296,9 +405,13 @@ class SubscriberStore:
         if sid in self._provisional:
             raise SubscriptionBusy("subscription refresh already in progress")
         existing = self._subscribers.get(sid)
+        if existing is None and len(self._subscribers.keys() | self._provisional.keys()) >= MAX_SUBSCRIBERS:
+            raise SubscriptionBusy("subscription capacity reached")
         if existing is not None:
             # Idempotent re-subscribe: refresh the grant, keep the record.
+            existing.grant_revision += 1
             existing.revoked = False
+            existing.revoked_at = None
             existing.verified = existing.verified or verified
             if no_expiry:
                 existing.expires_at = None
@@ -346,9 +459,12 @@ class SubscriberStore:
         if sid in self._provisional:
             raise SubscriptionBusy("subscription refresh already in progress")
         existing = self._subscribers.get(sid)
+        if existing is None and len(self._subscribers.keys() | self._provisional.keys()) >= MAX_SUBSCRIBERS:
+            raise SubscriptionBusy("subscription capacity reached")
         if existing is not None:
             candidate = copy.deepcopy(existing)
             candidate.revoked = False
+            candidate.revoked_at = None
             if no_expiry:
                 candidate.expires_at = None
                 candidate.refresh_before = None
@@ -383,7 +499,9 @@ class SubscriberStore:
         if live is None:
             self._subscribers[sid] = candidate
             return candidate
+        live.grant_revision += 1
         live.revoked = candidate.revoked
+        live.revoked_at = candidate.revoked_at
         live.verified = live.verified or candidate.verified
         live.verified_until = candidate.verified_until or live.verified_until
         live.expires_at = candidate.expires_at
@@ -421,6 +539,7 @@ class SubscriberStore:
             out = [s for s in out if s.delivery == delivery]
         return sorted(out, key=lambda s: s.created_at)
 
+    @_transactional
     def revoke(self, sid: str) -> bool:
         record = self._subscribers.get(sid)
         staged = self._provisional.get(sid)
@@ -428,35 +547,57 @@ class SubscriberStore:
             return False
         if record is not None:
             record.revoked = True
+            record.revoked_at = time.time()
             self._outbox.pop(sid, None)
         if staged is not None:
             # Documented ordering (finding N1): an unsubscribe landing during a
             # pending verification wins — the staged grant commits revoked and
             # receives nothing unverified.
             staged.revoked = True
+            staged.revoked_at = time.time()
         self.save()
         return True
 
+    @_transactional
     def rotate_secret(self, sid: str) -> Optional[str]:
         if sid in self._provisional:
             raise SubscriptionBusy("subscription refresh already in progress")
         record = self._subscribers.get(sid)
         if record is None or record.delivery != "webhook":
             return None
+        record.grant_revision += 1
         record.secret_prev = record.secret
         record.secret_prev_until = time.time() + SECRET_ROTATION_SECONDS
         record.secret = generate_secret()
         self.save()
         return record.secret
 
+    @_transactional
     def expire_sweep(self, now: Optional[float] = None) -> list[str]:
         """Reclaim server resources for TTL-expired webhook subscriptions."""
+        now = time.time() if now is None else now
         expired = [s.id for s in self._subscribers.values()
                    if s.delivery == "webhook" and s.expired(now) and not s.revoked]
         for sid in expired:
             self._outbox.pop(sid, None)
             self._subscribers[sid].revoked = True
-        if expired:
+            self._subscribers[sid].revoked_at = now
+        changed = bool(expired)
+        for sid, record in list(self._subscribers.items()):
+            if not record.revoked or sid in self._provisional:
+                continue
+            if record.revoked_at is None:
+                record.revoked_at = now  # migration: retain for the full retirement window
+                changed = True
+            elif now - record.revoked_at >= RETIRED_SUBSCRIBER_SECONDS:
+                self._subscribers.pop(sid)
+                self._outbox.pop(sid, None)
+                self._delivered.pop(sid, None)
+                changed = True
+        stale = [key for key, until in self._verification_cache.items() if until <= now]
+        for key in stale:
+            self._verification_cache.pop(key)
+        if changed or stale:
             self.save()
         return expired
 
@@ -468,7 +609,8 @@ class SubscriberStore:
         entry = self._boards.get(board)
         if entry is None:
             entry = {"events": [], "cursor": 0, "generation": 1,
-                     "history": [], "reset_at": None}
+                     "history": [], "reset_at": None, "initialized": False,
+                     "coverage_floor": None, "evicted_through": None}
             self._boards[board] = entry
         entry.setdefault("generation", 1)
         entry.setdefault("history", [])
@@ -488,9 +630,38 @@ class SubscriberStore:
         cursor = (envelope.get("data") or {}).get("cursor")
         return cursor if type(cursor) is int else None
 
+    @_transactional
+    def initialize_board_cursor(self, board: str, cursor: int) -> None:
+        """Pin a first resume position, including a known zero."""
+        entry = self._board_entry(board)
+        if not entry.get("initialized"):
+            entry["cursor"] = cursor
+            entry["coverage_floor"] = cursor
+            entry["initialized"] = True
+            self.save()
+
+    def replay_coverage(self, board: str, since: Optional[int]) -> str:
+        """Contiguous within observed coverage, confirmed eviction, or unknown."""
+        entry = self._boards.get(board)
+        if since is None:
+            return "contiguous" if entry and entry.get("initialized") else "unknown"
+        if not entry or not entry.get("initialized"):
+            return "unknown"
+        if since > entry["cursor"]:
+            return "gap"
+        evicted = entry.get("evicted_through")
+        if evicted is not None and since < evicted:
+            return "gap"
+        floor = entry.get("coverage_floor")
+        return "unknown" if floor is None or since < floor else "contiguous"
+
+    @_transactional
     def record_board_event(self, board: str, envelope: dict[str, Any]) -> int:
         entry = self._board_entry(board)
         row_cursor = self._row_cursor(envelope)
+        if row_cursor is not None and not entry.get("initialized"):
+            entry["coverage_floor"] = max(0, row_cursor - 1)
+            entry["initialized"] = True
         if any(item.get("eventId") == envelope["eventId"] for item in entry["events"]):
             # Replay idempotence (at-least-once): an identical row is already
             # retained; only the high-water cursor may still move forward.
@@ -502,20 +673,29 @@ class SubscriberStore:
         if isinstance(row_cursor, int):
             entry["cursor"] = max(entry["cursor"], row_cursor)
         if len(entry["events"]) > POLL_LOG_MAX:
+            evicted = entry["events"][: len(entry["events"]) - POLL_LOG_MAX]
+            cursors = [cursor for event in evicted if (cursor := self._row_cursor(event)) is not None]
+            if cursors:
+                entry["evicted_through"] = max(entry.get("evicted_through") or 0, *cursors)
             del entry["events"][: len(entry["events"]) - POLL_LOG_MAX]
         self.save()
         return entry["cursor"]
 
+    @_transactional
     def record_batch_cursor(self, board: str, cursor: int) -> int:
         """Persist the upstream batch cursor (acknowledged tail position), so
         reconnects and restarts resume past every processed row — including
         batches whose rows were all suppressed/filtered (no silent loss)."""
         entry = self._board_entry(board)
         if isinstance(cursor, int):
+            if not entry.get("initialized"):
+                entry["coverage_floor"] = cursor
+                entry["initialized"] = True
             entry["cursor"] = max(entry["cursor"], cursor)
         self.save()
         return entry["cursor"]
 
+    @_transactional
     def rebase_board_cursor(self, board: str, cursor: int) -> int:
         """Board-reset re-baseline (design §5.4): ids restarted, so OVERWRITE
         the persisted cursor with the new tail. ``max()`` semantics would
@@ -523,9 +703,13 @@ class SubscriberStore:
         event until ids exceed the stale cursor."""
         entry = self._board_entry(board)
         entry["cursor"] = max(0, cursor)
+        entry["initialized"] = True
+        entry["coverage_floor"] = entry["cursor"]
+        entry["evicted_through"] = None
         self.save()
         return entry["cursor"]
 
+    @_transactional
     def reset_board(self, board: str, cursor: int) -> int:
         """Atomic board-reset re-baseline with generation bump (design §5.4):
         the current generation's retained events are ARCHIVED into a bounded
@@ -563,14 +747,12 @@ class SubscriberStore:
         tail = entry["cursor"]
         rows = [(cursor, event) for event in events
                 if (cursor := self._row_cursor(event)) is not None]
-        oldest = min((cursor for cursor, _ in rows), default=None)
         generation_changed = generation is not None and generation != current_generation
         ahead = since is not None and since > tail
         reset_gap = generation_changed or (ahead and generation is None and current_generation > 1)
         effective_since = None if reset_gap else since
-        truncated = ahead or reset_gap or (
-            since is not None and oldest is not None and since < oldest
-        )
+        coverage = "gap" if ahead or reset_gap else self.replay_coverage(board, since)
+        truncated = ahead or reset_gap or (since is not None and coverage != "contiguous")
         candidates = sorted(
             ((cursor, event) for cursor, event in rows
              if effective_since is None or cursor > effective_since),
@@ -590,7 +772,7 @@ class SubscriberStore:
                         if event.get("name") == "kanban.board.resynced" and matches(scope, event)][-1:]
         return {"events": controls + [event for _, event in page],
                 "next_cursor": next_cursor, "truncated": truncated,
-                "generation": current_generation,
+                "generation": current_generation, "coverage": coverage,
                 "matched_total": len(matched) + len(controls),
                 "retained": len(events), "nextPollMs": 1000}
 
@@ -607,7 +789,7 @@ class SubscriberStore:
         if entry is None:
             return None
         cursor = int(entry.get("cursor", 0) or 0)
-        if (cursor or entry.get("events") or entry.get("history")
+        if (entry.get("initialized") or cursor or entry.get("events") or entry.get("history")
                 or entry.get("reset_at") is not None
                 or int(entry.get("generation", 1)) > 1):
             return cursor
@@ -622,6 +804,7 @@ class SubscriberStore:
 
     # --- outbox (webhook delivery) -----------------------------------------
 
+    @_transactional
     def enqueue(self, sid: str, envelope: dict[str, Any], *, context_pending_generation: Optional[int] = None) -> bool:
         """Queue one envelope for delivery. Returns whether it was NEWLY
         queued (deduplicated against the queue and acknowledged deliveries),
@@ -635,6 +818,10 @@ class SubscriberStore:
         if any(item["event_id"] == event_id for item in queue):
             return False
         if event_id in set(self._delivered.get(sid, ())):
+            return False
+        if sum(1 for items in self._outbox.values() for row in items if not row["dropped"]) >= GLOBAL_OUTBOX_MAX:
+            self.audit(sid, event_id, "dropped_global_capacity", None, 0)
+            self.bump("outbox_global_capacity")
             return False
         queue.append({"event_id": event_id, "envelope": envelope,
                       "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False,
@@ -657,7 +844,7 @@ class SubscriberStore:
         known = {item["event_id"] for item in queue if not item["dropped"]}
         known.update(self._delivered.get(sid, ()))
         dropped = {item["event_id"] for item in queue if item["dropped"]} - known
-        return max(0, OUTBOX_MAX - len(queue)), known, dropped
+        return max(0, min(OUTBOX_MAX - len(queue), GLOBAL_OUTBOX_MAX - sum(1 for items in self._outbox.values() for row in items if not row["dropped"]))), known, dropped
 
     def outbox_pending_count(self, sid: str) -> int:
         """Undelivered queue size (including retry-scheduled items): the
@@ -669,6 +856,7 @@ class SubscriberStore:
         return [item for item in self._outbox.get(sid, [])
                 if not item["dropped"] and item["next_try"] <= now]
 
+    @_transactional
     def mark_delivered(self, sid: str, event_id: str, status: Optional[int],
                        *, acknowledged_cursor: Any = _UNSPECIFIED_CURSOR) -> None:
         queue = self._outbox.get(sid, [])
@@ -691,6 +879,7 @@ class SubscriberStore:
             del delivered[: len(delivered) - DELIVERED_MAX]
         self.save()
 
+    @_transactional
     def schedule_retry(self, sid: str, event_id: str, delay: float, status: Optional[int]) -> None:
         for item in self._outbox.get(sid, []):
             if item["event_id"] == event_id:
@@ -699,6 +888,7 @@ class SubscriberStore:
                 item["last_status"] = status
         self.save()
 
+    @_transactional
     def defer_retry(self, sid: str, event_id: str, delay: float,
                     status: Optional[int] = None) -> None:
         """Reschedule without consuming the finite retry budget (quota-blocked
@@ -710,6 +900,7 @@ class SubscriberStore:
                     item["last_status"] = status
         self.save()
 
+    @_transactional
     def drop(self, sid: str, event_id: str, status: Optional[int]) -> None:
         for item in self._outbox.get(sid, []):
             if item["event_id"] == event_id:
@@ -734,6 +925,7 @@ class SubscriberStore:
         finally:
             self.end_batch(commit=committed)
 
+    @_transactional
     def discard_inactive_context(self, sid: str, event_id: str, attempts: int) -> None:
         """Remove an intentionally cancelled context notification, not a failed send.
         Do not consume terminal-loss slots or advance the acknowledgement cursor."""
@@ -744,6 +936,7 @@ class SubscriberStore:
 
     # --- audit + verification cache ----------------------------------------
 
+    @_transactional
     def note_delivery(self, sid: str, outcome: str, status: Optional[int],
                       now: Optional[float] = None) -> None:
         """Track delivery health surfaced as ``deliveryStatus`` on refresh."""
@@ -782,6 +975,7 @@ class SubscriberStore:
             "retryAfterMs": max(0, int((record.throttled_until - now) * 1000)) if throttled else 0,
         }
 
+    @_transactional
     def audit(self, sid: str, event_id: str, outcome: str, status: Optional[int],
               attempts: int, detail: str = "") -> None:
         self._audit.append({"ts": time.time(), "subscriber_id": sid, "event_id": event_id,
@@ -797,8 +991,13 @@ class SubscriberStore:
     def get_verification(self, key: str, now: Optional[float] = None) -> bool:
         return self.verification_valid_until(key, now) is not None
 
+    @_transactional
     def set_verification(self, key: str, until: float) -> None:
+        now = time.time()
+        self._verification_cache = {k: v for k, v in self._verification_cache.items() if v > now}
         self._verification_cache[key] = until
+        while len(self._verification_cache) > MAX_VERIFICATION_CACHE:
+            self._verification_cache.pop(min(self._verification_cache, key=self._verification_cache.get))
         self.save()
 
     # --- observability -------------------------------------------------------
@@ -812,7 +1011,7 @@ class SubscriberStore:
         deferred = [item["next_try"] for item in pending if item["next_try"] > now]
         terminal = len(queue) - len(pending)
         retained = dict.fromkeys(
-            ("delivered", "retry", "quota_deferred", "dropped_overflow", "dropped_retry_bound"), 0,
+            ("delivered", "retry", "quota_deferred", "dropped_overflow", "dropped_retry_bound", "dropped_global_capacity"), 0,
         )
         if record.scope.registered_contexts_only:
             retained["context_inactive"] = 0
@@ -861,6 +1060,7 @@ class SubscriberStore:
         return {
             "subscribers": len(self._subscribers),
             "webhook_subscribers": sum(1 for s in self._subscribers.values() if s.delivery == "webhook"),
+            "subscriber_capacity": MAX_SUBSCRIBERS, "outbox_capacity": GLOBAL_OUTBOX_MAX,
             "outbox_pending": sum(1 for q in self._outbox.values() for i in q if not i["dropped"]),
             "audit_entries": len(self._audit),
             "counters": dict(self.counters),

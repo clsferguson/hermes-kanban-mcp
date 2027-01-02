@@ -120,8 +120,9 @@ async def test_create_task_refusal_leaks_no_internal_card_ids():
 
 
 @pytest.mark.parametrize("mount", ["", "/mount"])
-async def test_guarded_create_rechecks_mounted_backend(mount):
-    hermes = FakeHermes(mount=mount)
+@pytest.mark.parametrize("openapi_mount", ["/api/openapi.json", "/openapi.json"])
+async def test_guarded_create_rechecks_mounted_backend(mount, openapi_mount):
+    hermes = FakeHermes(mount=mount, openapi_mount=openapi_mount)
     server = build_server(HermesClient("http://h" + mount, token="secret",
                                       transport=hermes.transport))
     async with Client(server) as client:
@@ -129,17 +130,17 @@ async def test_guarded_create_rechecks_mounted_backend(mount):
                               {"title": "first", "initial_status": "blocked"})
         assert not err, out
         assert out["status"] == "blocked"
-        assert hermes.calls("GET", "/openapi.json")[-1].url.path == mount + "/openapi.json"
+        assert hermes.calls("GET", "/openapi.json")[-1].url.path == mount + openapi_mount
         for api in ("legacy", "noschema"):
             hermes.create_api = api
             err, out = await call(client, "kanban_create_task",
                                   {"title": "second", "initial_status": "blocked"})
             assert err, out
             assert len(hermes.calls("POST", "/tasks")) == 1
-        assert len(hermes.calls("GET", "/openapi.json")) == 3
+        assert len([r for r in hermes.requests if r.method == "GET" and r.url.path == mount + openapi_mount]) == 3
         err, out = await call(client, "kanban_create_task", {"title": "plain"})
         assert not err, out
-        assert len(hermes.calls("GET", "/openapi.json")) == 3
+        assert len([r for r in hermes.requests if r.method == "GET" and r.url.path == mount + openapi_mount]) == 3
 
 
 # --- kanban_show: compact sections with opt-in expand ------------------------------------

@@ -18,6 +18,7 @@ from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelop
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.store import Subscriber, SubscriberStore
 from hermes_kanban_mcp.events.tailer import EventTail, RetainedTail
+from hermes_kanban_mcp.events.webhook import WebhookSender
 
 
 class EventHub:
@@ -180,19 +181,22 @@ class EventHub:
                                          "context_lookup_pending", None, 0)
                     continue
                 if delivery is not None:
-                    self.store.enqueue(subscriber.id, delivery)
-                    self._bump("enqueued")
+                    if self.store.enqueue(subscriber.id, delivery):
+                        self._bump("enqueued")
         # Bridges are pushed asynchronously by drain(); queueing keeps _route sync.
         scope = SubscriptionScope(boards=self.boards)
         for bridge in self.bridges:
             if matches(scope, envelope):
-                self._pending_bridges.append((bridge, envelope))
+                if len(self._pending_bridges) < 512:
+                    self._pending_bridges.append((bridge, envelope))
+                else:
+                    self._bump("bridge_capacity_dropped")
 
     async def _flush_bridges(self) -> None:
         queued, self._pending_bridges = self._pending_bridges, []
         for bridge, envelope in queued:
             try:
-                accepted = await bridge.push(envelope)  # type: ignore[attr-defined]
+                accepted = await asyncio.wait_for(bridge.push(envelope), timeout=10)  # type: ignore[attr-defined]
             except Exception:
                 accepted = False
             self.store.audit("-", envelope["eventId"],
@@ -226,43 +230,89 @@ class EventHub:
             except (sqlite3.Error, OSError):
                 self.store.bump("context_cleanup_error")
         bound = getattr(self.sender, "max_attempts", None)  # documented finite retry bound
-        for subscriber in self.store.list(delivery="webhook"):
+        semaphore = asyncio.Semaphore(8)
+
+        async def drain_subscriber(subscriber: Subscriber) -> None:
             for item in self.store.pending(subscriber.id, _time.time()):
-                event_id = item["event_id"]
-                current = self.store.get(subscriber.id)
-                now = _time.time()
-                if current is None or current.revoked or current.expired(now):
-                    break  # revoked/expired mid-drain: deliver nothing further
-                delivery = item["envelope"]
-                if "context_pending_generation" in item:
-                    try:
-                        delivery = self.callback_envelope(
-                            current, delivery, source_generation=item["context_pending_generation"])
-                    except (sqlite3.Error, OSError):
-                        self.store.defer_retry(current.id, event_id, 60, None)
+                async with semaphore:
+                    event_id = item["event_id"]
+                    current = self.store.get(subscriber.id)
+                    now = _time.time()
+                    if current is None or current.revoked or current.expired(now):
+                        break  # revoked/expired mid-drain: deliver nothing further
+                    if not any(pending is item for pending in self.store.pending(current.id, now)):
+                        continue  # queue changed while waiting for another recipient
+                    delivery = item["envelope"]
+                    if "context_pending_generation" in item:
+                        try:
+                            delivery = self.callback_envelope(
+                                current, delivery, source_generation=item["context_pending_generation"])
+                        except (sqlite3.Error, OSError):
+                            self.store.defer_retry(current.id, event_id, 60, None)
+                            continue
+                        if delivery is None:
+                            self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                            continue
+                        if not self.store.resolve_pending_context(current.id, event_id, delivery):
+                            continue
+                    data = delivery.get("data") or {}
+                    if current.scope.registered_contexts_only:
+                        try:
+                            active = (self.contexts.get(current.principal, data.get("context_id", ""))
+                                      if self.contexts is not None and current.principal else None)
+                        except (sqlite3.Error, OSError):
+                            self.store.bump("context_lookup_error")
+                            self.store.defer_retry(current.id, event_id, 60, None)
+                            continue
+                        if active is None or active["generation"] != self.store.board_generation(data["board"]):
+                            # Context cancellation/expiry deliberately stops future sends.
+                            self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                            continue
+                    acknowledged_cursor = data.get("cursor")
+                    board = data.get("board")
+                    generation = self.store.board_generation(board)
+                    grant_revision = current.grant_revision
+
+                    def eligible() -> bool:
+                        live = self.store.get(current.id)
+                        if (live is not current or live.grant_revision != grant_revision or live.revoked or live.expired()
+                                or self.store.board_generation(board) != generation
+                                or not any(pending is item for pending in self.store.pending(current.id))):
+                            return False
+                        if live.scope.registered_contexts_only:
+                            try:
+                                active = (self.contexts.get(live.principal, data.get("context_id", ""))
+                                          if self.contexts is not None and live.principal else None)
+                            except (sqlite3.Error, OSError):
+                                self.store.bump("context_lookup_error")
+                                return False
+                            return active is not None and active["generation"] == generation
+                        return True
+
+                    if isinstance(self.sender, WebhookSender):
+                        outcome, status = await self.sender.deliver(current, delivery, send_guard=eligible)
+                    else:
+                        outcome, status = await self.sender.deliver(current, delivery)
+                    live = self.store.get(current.id)
+                    if (outcome == "cancelled" or live is not current
+                            or live.grant_revision != grant_revision
+                            or self.store.board_generation(board) != generation):
                         continue
-                    if delivery is None:
-                        self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                    if outcome != "delivered" and not eligible():
                         continue
-                    if not self.store.resolve_pending_context(current.id, event_id, delivery):
-                        continue
-                data = delivery.get("data") or {}
-                if current.scope.registered_contexts_only:
-                    try:
-                        active = (self.contexts.get(current.principal, data.get("context_id", ""))
-                                  if self.contexts is not None and current.principal else None)
-                    except (sqlite3.Error, OSError):
-                        self.store.bump("context_lookup_error")
-                        self.store.defer_retry(current.id, event_id, 60, None)
-                        continue
-                    if active is None or active["generation"] != self.store.board_generation(data["board"]):
-                        # Context cancellation/expiry deliberately stops future sends.
-                        self.store.discard_inactive_context(current.id, event_id, item["attempts"])
-                        continue
-                acknowledged_cursor = data.get("cursor")
-                outcome, status = await self.sender.deliver(current, delivery)
-                self._record_delivery(current.id, event_id, item["attempts"],
-                                      acknowledged_cursor, outcome, status, bound)
+                    self._record_delivery(current.id, event_id, item["attempts"],
+                                          acknowledged_cursor, outcome, status, bound)
+
+        # Per-subscriber order is preserved. The semaphore covers one item,
+        # rather than a whole recipient's queue, so other recipients can progress.
+        results = await asyncio.gather(
+            *(drain_subscriber(sub) for sub in self.store.list(delivery="webhook", include_revoked=False)),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                self._bump("drain_errors")
+                raise result
 
     def _record_delivery(self, sid: str, event_id: str, attempts: int,
                          acknowledged_cursor: Optional[int | str],
@@ -307,7 +357,7 @@ class EventHub:
             try:
                 await self.drain()
             except Exception:
-                pass
+                self._bump("drain_failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.drain_interval)
             except asyncio.TimeoutError:
@@ -324,6 +374,7 @@ class EventHub:
             since=self.store.resume_cursor(board),
             token=self.token,
             on_batch=lambda events, cursor: self._on_batch(board, events, cursor),
+            on_baseline=lambda cursor: self.store.initialize_board_cursor(board, cursor),
             on_reset=lambda prev, observed: self._on_reset(board, prev, observed),
             # Board-specific tail query (design §5.4): the fetcher is bound to
             # this board's slug so reset detection never reads another board.
@@ -345,6 +396,10 @@ class EventHub:
         self.store.begin_batch()
         committed = False
         try:
+            if self.store.resume_cursor(board) is None and events:
+                first = [row.get("id") for row in events if type(row.get("id")) is int]
+                if first:
+                    self.store.initialize_board_cursor(board, max(0, min(first) - 1))
             self.feed_rows(board, events)
             if isinstance(cursor, int):
                 self.store.record_batch_cursor(board, cursor)

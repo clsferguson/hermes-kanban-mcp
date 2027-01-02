@@ -211,8 +211,9 @@ task's *current* status:
 Blocking, scheduling or requesting review on a `running` task also ends the live run.
 
 So the tools that use it read the task first and refuse the wrong starting status, without
-sending the PATCH. That keeps each tool's annotation honest: only tools marked **destructive**
-can stop a worker or reverse an outcome.
+sending the PATCH. These checks describe intended use, not an atomic authorization boundary. A concurrent
+state transition can change what the PATCH does; the server needs an upstream conditional
+expected-status operation to guarantee that non-destructive calls cannot stop a worker.
 
 - `kanban_unblock` accepts only `blocked`/`scheduled`.
 - `kanban_reopen_review` accepts only `review`.
@@ -225,8 +226,7 @@ A small race remains: the status could change between the read and the PATCH.
 
 `kanban_bulk_update` bypasses these guards by design (it can complete, reopen, reclaim or
 archive many tasks at once). Set `HERMES_KANBAN_BULK_STRICT=true` (or `--bulk-strict`) to make
-it reject any operation whose per-verb tools are disabled — the per-verb guards then apply to
-bulk too. The check is state-sensitive and fails closed: the bulk endpoint carries no per-id
+it reject any operation whose per-verb tools are disabled — bulk still does not execute each standalone starting-state guard. The check is state-sensitive and fails closed: the bulk endpoint carries no per-id
 status guard, so a target status requires ALL the per-verb tools the core dispatch can invoke
 for it (e.g. `ready` needs move, reopen, reopen_review, reclaim and unblock enabled), and
 `result`/`summary`/`metadata` are required only of the verb that consumes them for the

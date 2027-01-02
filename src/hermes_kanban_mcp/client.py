@@ -172,6 +172,9 @@ def seg(value: Any, label: str = "id") -> str:
     value = str(value if value is not None else "").strip()
     if not value:
         raise HermesError(None, f"{label} is required")
+    if value in (".", "..") or any(c in value for c in ("/", "\\", "%")) or any(
+            ord(c) < 32 or ord(c) == 127 for c in value):
+        raise HermesError(None, f"{label} must be a single opaque identifier")
     return quote(value, safe="")
 
 
