@@ -143,3 +143,45 @@ def test_diagnostics_only_counts_retained_audit_and_never_calls_network(tmp_path
     assert diag["retained_audit"]["dropped_overflow"] == 0
     assert diag["loss_evidence"] is False
     assert path.read_bytes() == before
+
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mutation", ["overflow", "revoke"])
+@pytest.mark.parametrize("cursor", [42, None])
+async def test_inflight_acknowledgement_survives_outbox_mutation(tmp_path, monkeypatch, mutation, cursor):
+    import anyio
+    from hermes_kanban_mcp.events import store as store_module
+
+    path = tmp_path / "store.json"
+    store = SubscriberStore(str(path))
+    from hermes_kanban_mcp.events.envelope import make_resync_envelope
+    sub = create_sub(store, None, events=("kanban.task.completed", "kanban.board.resynced"))
+    store.enqueue(sub.id, event(7))
+    store.mark_delivered(sub.id, event(7)["eventId"], 200)
+    monkeypatch.setattr(store_module, "OUTBOX_MAX", 1)
+    acknowledged = (event(cursor) if cursor is not None else
+                    make_resync_envelope("default", 7, "synthetic reset", generation=2))
+    store.enqueue(sub.id, acknowledged)
+    calls = []
+
+    class Sender:
+        async def deliver(self, subscriber, envelope):
+            calls.append(envelope["eventId"])
+            await anyio.sleep(0)
+            if mutation == "overflow":
+                store.enqueue(subscriber.id, event(43))
+            else:
+                store.revoke(subscriber.id)
+            return "delivered", 200
+
+    hub = EventHub(store, boards=("default",), base_url="http://h.test", sender=Sender())
+    await hub.drain()
+    reopened = SubscriberStore(str(path))
+    record = reopened.get(sub.id)
+    assert calls == [acknowledged["eventId"]]
+    assert record.last_cursor == cursor
+    assert record.last_delivery_at is not None
+    assert reopened.subscription_diagnostics(sub.id)["retained_audit"]["delivered"] == 1
+    assert reopened.outbox_pending_count(sub.id) == (1 if mutation == "overflow" else 0)
+    assert record.revoked is (mutation == "revoke")

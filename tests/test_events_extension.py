@@ -389,3 +389,66 @@ def test_disabled_build_advertises_no_events_capability(hermes):
     http = HermesClient("http://hermes.test:9119", token="secret", transport=hermes.transport)
     server = build_server(http)
     assert not any(isinstance(m, EventsCapabilityMiddleware) for m in server.middleware)
+
+
+@pytest.mark.anyio
+async def test_cached_challenge_reports_effective_proof_across_scopes(hub):
+    import json
+    import time
+    import httpx
+    from hermes_kanban_mcp.events.filters import SubscriptionScope
+    from hermes_kanban_mcp.events.webhook import WebhookSender
+
+    now = [time.time()]
+    challenges = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        challenges.append(body["type"])
+        return httpx.Response(200, json={"challenge": body["challenge"]})
+
+    sender = WebhookSender(
+        store=hub.store, inner_transport=httpx.MockTransport(respond),
+        resolver=lambda _host, _port: [(2, 1, 6, "", ("93.184.216.34", 0))],
+        clock=lambda: now[0], verification_ttl=60,
+    )
+    try:
+        ext = _ext(hub, sender=sender)
+        first = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                            **_doc_params(arguments={"board": "default", "task_id": "first"}))
+        expires = now[0] + 60
+        now[0] += 10
+        second = await _call(ext, "events/subscribe", credential=OPS_CRED,
+                             **_doc_params(arguments={"board": "default", "task_id": "second"}))
+        assert first["id"] != second["id"]
+        assert challenges == ["verification"]
+        record = hub.store.get(second["id"])
+        assert record.verified
+        assert record.verified_until == expires  # cache reuse never extends proof
+        diag = hub.store.subscription_diagnostics(second["id"], now[0])
+        assert diag["verification_effective"] is True
+        assert diag["verification_effective_until"] == expires
+        rpc = await _call(ext, "events/list", view="diagnostics")
+        reported = next(row for row in rpc["subscriptions"] if row["subscriptionId"] == second["id"])
+        assert reported["challengeVerified"] is True
+        assert reported["verificationEffective"] is True
+        assert reported["verificationEffectiveUntil"]
+        other = hub.store.upsert(principal="credential:different", delivery="webhook",
+                                 callback_url=record.callback_url,
+                                 scope=SubscriptionScope(boards=("default",)))
+        assert hub.store.subscription_diagnostics(other.id, now[0])["verification_effective"] is False
+        now[0] = expires + 1
+        expired = hub.store.subscription_diagnostics(second["id"], now[0])
+        assert expired["challenge_verified"] is True  # historical proof, not current
+        assert expired["verification_effective"] is False
+        assert expired["verification_effective_until"] is None
+        # Refresh another scope; effective proof is shared by the same owner/URL,
+        # while the first grant's stored proof retains its original expiry.
+        await _call(ext, "events/subscribe", credential=OPS_CRED,
+                    **_doc_params(arguments={"board": "default", "task_id": "first"}))
+        shared = hub.store.subscription_diagnostics(second["id"], now[0])
+        assert shared["verification_cached_until"] == expires
+        assert shared["verification_effective_until"] == now[0] + 60
+        assert challenges == ["verification", "verification"]
+    finally:
+        await sender.aclose()

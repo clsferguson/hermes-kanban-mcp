@@ -67,8 +67,11 @@ def register_event_tools(tool: Callable, client: HermesClient, events: Optional[
         ) -> dict[str, Any]:
             """Catalog of normalized Kanban event types plus board feed state and paginated,
             redacted subscriptions that cover the selected board/task/known event scope.
-            Delivery stats are server-wide. Set diagnostics=true for delivery evidence.
-            Read-only; acknowledgement is not proof a receiving client displayed a response."""
+            Stats are server-wide; per-grant diagnostics and last_cursor cover the
+            entire matching grant, not the requested filter. last_cursor is the last
+            chronological acknowledgement, not a contiguous or high-water checkpoint.
+            Set diagnostics=true for delivery evidence. Read-only; acknowledgement
+            is not proof a receiving client displayed a response."""
             import time
 
             resolved = _events_board(board)

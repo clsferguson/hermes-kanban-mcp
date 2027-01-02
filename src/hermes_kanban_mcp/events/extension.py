@@ -288,6 +288,8 @@ class KanbanEventsExtension(Extension):
                 "categories": sorted(s.scope.categories),
                 "challengeVerified": s.verified,
                 "verificationCachedUntil": _iso(s.verified_until),
+                "verificationEffective": diagnostic["verification_effective"],
+                "verificationEffectiveUntil": _iso(diagnostic["verification_effective_until"]),
                 "deliveryStatus": diagnostic["deliveryStatus"],
                 "queue": diagnostic["queue"],
                 "retainedAudit": diagnostic["retained_audit"],

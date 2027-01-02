@@ -471,6 +471,15 @@ revoked grants and `diagnostics=true` to see grant state, challenge status, last
 acknowledged cursor and delivery/error timestamps, ready/deferred/terminal queue
 counts, and totals from the retained 1,000-entry audit. Event/category filters
 select grants that could cover known catalog events, including broader grants.
+Per-grant counts cover the entire matching subscription, even when the query
+selects one board, task, or event type. `last_cursor` is the last chronologically
+acknowledged envelope cursor; retries may acknowledge out of sequence and
+different boards have independent cursors. It is not a contiguous delivery
+checkpoint or proof that all earlier events were received.
+The historical challenge flag and stored proof expiry are distinct from
+`verification_effective` and `verification_effective_until`, which reflect currently
+valid cached endpoint proof shared by the same owner and URL. Cached acceptance
+never extends the original expiry; grant lifecycle state is reported separately.
 The legacy RPC `events/list` diagnostics view reports the same queue and audit evidence
 with `skip`/`limit` pagination; the normal discovery and legacy state views are unchanged.
 Registration and delivery re-challenge failures are server-lifetime aggregate

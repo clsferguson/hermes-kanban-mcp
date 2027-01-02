@@ -34,6 +34,7 @@ HISTORY_MAX = POLL_LOG_MAX
 #: already-delivered event is deduped, while unacknowledged (ambiguous) sends
 #: stay in the queue until acknowledged — at-least-once is preserved.
 DELIVERED_MAX = 1000
+_UNSPECIFIED_CURSOR = object()
 SECRET_PREFIX = "whsec_"
 MIN_SECRET_BYTES = 24
 MAX_SECRET_BYTES = 64
@@ -79,7 +80,7 @@ class Subscriber:
     created_at: float = field(default_factory=time.time)
     expires_at: Optional[float] = None        # granted TTL (webhook contract)
     refresh_before: Optional[float] = None
-    last_cursor: Optional[str] = None         # last delivered envelope cursor (observability)
+    last_cursor: Optional[int | str] = None   # last acknowledged envelope cursor (observability)
     revoked: bool = False
     verified: bool = False                     # challenge verification outcome
     verified_until: Optional[float] = None     # bounded cache of a successful verification
@@ -129,6 +130,10 @@ class Subscriber:
     def needs_refresh(self, now: Optional[float] = None) -> bool:
         return (self.refresh_before is not None
                 and (now if now is not None else time.time()) >= self.refresh_before)
+
+    def verification_key(self) -> str:
+        """Internal endpoint-proof cache key; never expose it in diagnostics."""
+        return f"{self.principal or 'cred'}|{self.callback_url}"
 
     def active_secrets(self, now: Optional[float] = None) -> list[str]:
         """Signing secrets valid right now: current first, previous during the
@@ -661,16 +666,21 @@ class SubscriberStore:
         return [item for item in self._outbox.get(sid, [])
                 if not item["dropped"] and item["next_try"] <= now]
 
-    def mark_delivered(self, sid: str, event_id: str, status: Optional[int]) -> None:
+    def mark_delivered(self, sid: str, event_id: str, status: Optional[int],
+                       *, acknowledged_cursor: Any = _UNSPECIFIED_CURSOR) -> None:
         queue = self._outbox.get(sid, [])
         record = self._subscribers.get(sid)
         if record is not None:
-            for item in queue:
-                if item["event_id"] == event_id:
-                    # Persist the acknowledged cursor with the dedup/outbox
-                    # update, not on a later unrelated store write.
-                    record.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
-                    break
+            # The sender captures the real envelope before awaiting the receiver.
+            # The queue may have changed meanwhile; None is a legitimate control
+            # cursor and is not the same as a caller omitting the argument.
+            if acknowledged_cursor is _UNSPECIFIED_CURSOR:
+                for item in queue:
+                    if item["event_id"] == event_id:
+                        acknowledged_cursor = (item["envelope"].get("data") or {}).get("cursor")
+                        break
+            if acknowledged_cursor is not _UNSPECIFIED_CURSOR:
+                record.last_cursor = acknowledged_cursor
         self._outbox[sid] = [item for item in queue if item["event_id"] != event_id]
         delivered = self._delivered.setdefault(sid, [])
         delivered.append(event_id)
@@ -753,9 +763,12 @@ class SubscriberStore:
         self._audit = self._audit[-1000:]
         self.save()
 
-    def get_verification(self, key: str, now: Optional[float] = None) -> bool:
+    def verification_valid_until(self, key: str, now: Optional[float] = None) -> Optional[float]:
         until = self._verification_cache.get(key)
-        return until is not None and (now if now is not None else time.time()) < until
+        return until if until is not None and (now if now is not None else time.time()) < until else None
+
+    def get_verification(self, key: str, now: Optional[float] = None) -> bool:
+        return self.verification_valid_until(key, now) is not None
 
     def set_verification(self, key: str, until: float) -> None:
         self._verification_cache[key] = until
@@ -778,6 +791,15 @@ class SubscriberStore:
             outcome = entry.get("outcome")
             if entry.get("subscriber_id") == sid and outcome in retained:
                 retained[outcome] += 1
+        # Match the existing delivery predicate: a live endpoint cache entry
+        # or a still-valid recorded proof. This is verification evidence, not
+        # grant activation, and does not change routing or extend the proof.
+        cache_until = (self.verification_valid_until(record.verification_key(), now)
+                       if record.delivery == "webhook" and record.callback_url else None)
+        stored_until = (record.verified_until if record.delivery == "webhook"
+                        and record.callback_url and record.verified
+                        and record.verified_until is not None and now < record.verified_until else None)
+        effective_until = max((v for v in (cache_until, stored_until) if v is not None), default=None)
         return {
             "state": ("revoked" if record.revoked else
                       "expired" if record.expired(now) else
@@ -785,6 +807,8 @@ class SubscriberStore:
             "refresh_before": record.refresh_before,
             "challenge_verified": record.verified,
             "verification_cached_until": record.verified_until,
+            "verification_effective": effective_until is not None,
+            "verification_effective_until": effective_until,
             "deliveryStatus": self.delivery_status(sid, now),
             "queue": {
                 "pending": len(pending),
