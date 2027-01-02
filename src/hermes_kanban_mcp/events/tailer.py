@@ -71,6 +71,7 @@ class EventTail:
         token: Optional[str] = None,
         on_batch: Callable[[list[dict[str, Any]], Optional[int]], Awaitable[None] | None],
         on_reset: Optional[Callable[[int, Optional[int]], Awaitable[None] | None]] = None,
+        on_baseline: Optional[Callable[[int], Awaitable[None] | None]] = None,
         latest_event_fetcher: Optional[Callable[[], Awaitable[int | RetainedTail | None] | int | RetainedTail | None]] = None,
         ws_factory: Optional[Callable[[str], Any]] = None,
         reset_probe_interval: float = 30.0,
@@ -85,6 +86,7 @@ class EventTail:
         self.token = token
         self.on_batch = on_batch
         self.on_reset = on_reset
+        self.on_baseline = on_baseline
         self.latest_event_fetcher = latest_event_fetcher
         self._ws_factory = ws_factory
         self.reset_probe_interval = reset_probe_interval
@@ -105,11 +107,31 @@ class EventTail:
         return websockets.connect(url, close_timeout=5)
 
     def _backoff_delay(self) -> float:
-        delay = min(self.backoff_max, self.backoff_base * (2 ** self.attempts))
+        delay = min(self.backoff_max, self.backoff_base * (2 ** min(self.attempts, 60)))
         return delay * (0.75 + 0.5 * self._rng())
 
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            if self.since is None and self.on_baseline is not None and self.latest_event_fetcher is not None:
+                try:
+                    observed = self.latest_event_fetcher()
+                    if asyncio.iscoroutine(observed):
+                        observed = await observed
+                    baseline = observed.cursor if isinstance(observed, RetainedTail) else observed
+                    if type(baseline) is not int or baseline < 0:
+                        raise ValueError("unknown initial source position")
+                    result = self.on_baseline(baseline)
+                    if asyncio.iscoroutine(result):
+                        await result
+                    self.since = baseline
+                    self.last_probe = "baseline_initialized"
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.last_probe = "initialization_unknown"
+                    self.attempts += 1
+                    await self._sleep(self._backoff_delay())
+                    continue
             # Bounded source probe. A retained maximum is an advisory hint
             # only (ordinary GC can decrease it); an injected authoritative
             # allocation high-water may prove a reset. Unknown or ambiguous
@@ -146,8 +168,9 @@ class EventTail:
                                 return
                             continue
                         except Exception as exc:
-                            code = getattr(exc, "code", None) or getattr(
-                                getattr(exc, "rcvd", None), "code", None)
+                            code = getattr(getattr(exc, "rcvd", None), "code", None)
+                            if code is None and not hasattr(exc, "rcvd"):
+                                code = getattr(exc, "code", None)
                             if code == CLOSE_BOARD_GONE:
                                 raise BoardGone(f"board {self.board!r} is gone (close 1008)") from exc
                             raise

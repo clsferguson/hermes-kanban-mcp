@@ -302,9 +302,9 @@ async def test_unscoped_routes_never_send_board(tool, args, method, path, params
         assert json.loads(req.content) == body
 
 
-async def test_path_segments_are_encoded(mcp_client, hermes):
-    await call(mcp_client, "kanban_home_subscribe", {"task_id": "../board", "platform": "a/b"})
-    assert hermes.requests[-1].url.raw_path.endswith(b"/tasks/..%2Fboard/home-subscribe/a%2Fb")
+async def test_invalid_path_segments_are_refused(mcp_client, hermes):
+    err, _ = await call(mcp_client, "kanban_home_subscribe", {"task_id": "invalid/id", "platform": "telegram"})
+    assert err and not hermes.requests
 
 
 # --- auxiliary-LLM tools get the long timeout --------------------------------------------

@@ -18,6 +18,7 @@ from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelop
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.store import Subscriber, SubscriberStore
 from hermes_kanban_mcp.events.tailer import EventTail, RetainedTail
+from hermes_kanban_mcp.events.webhook import WebhookSender
 
 
 class EventHub:
@@ -180,19 +181,22 @@ class EventHub:
                                          "context_lookup_pending", None, 0)
                     continue
                 if delivery is not None:
-                    self.store.enqueue(subscriber.id, delivery)
-                    self._bump("enqueued")
+                    if self.store.enqueue(subscriber.id, delivery):
+                        self._bump("enqueued")
         # Bridges are pushed asynchronously by drain(); queueing keeps _route sync.
         scope = SubscriptionScope(boards=self.boards)
         for bridge in self.bridges:
             if matches(scope, envelope):
-                self._pending_bridges.append((bridge, envelope))
+                if len(self._pending_bridges) < 512:
+                    self._pending_bridges.append((bridge, envelope))
+                else:
+                    self._bump("bridge_capacity_dropped")
 
     async def _flush_bridges(self) -> None:
         queued, self._pending_bridges = self._pending_bridges, []
         for bridge, envelope in queued:
             try:
-                accepted = await bridge.push(envelope)  # type: ignore[attr-defined]
+                accepted = await asyncio.wait_for(bridge.push(envelope), timeout=10)  # type: ignore[attr-defined]
             except Exception:
                 accepted = False
             self.store.audit("-", envelope["eventId"],
@@ -202,22 +206,8 @@ class EventHub:
 
     # --- webhook draining ---------------------------------------------------
 
-    async def drain(self) -> None:
-        """One drain pass: flush bridge queues, then deliver every pending
-        outbox item whose subscriber still passes the delivery-time checks
-        (scope, credential, TTL).
-
-        Eligibility is rechecked against current store state immediately
-        before EVERY send (design §6.2): a subscriber revoked or TTL-expired
-        during an earlier awaited delivery stops receiving at the next item —
-        the in-flight guarantee is that a send already started completes, and
-        nothing after it is transmitted. Revoked outboxes are never
-        resurrected (``revoke`` pops them; the recheck stops the loop)."""
+    def _delivery_housekeeping(self) -> None:
         import time as _time
-
-        await self._flush_bridges()
-        if self.sender is None:
-            return
         self.store.expire_sweep(_time.time())
         if self.contexts is not None and _time.monotonic() - self._last_context_gc >= 60:
             self._last_context_gc = _time.monotonic()
@@ -225,14 +215,33 @@ class EventHub:
                 self.contexts.expire()
             except (sqlite3.Error, OSError):
                 self.store.bump("context_cleanup_error")
-        bound = getattr(self.sender, "max_attempts", None)  # documented finite retry bound
-        for subscriber in self.store.list(delivery="webhook"):
-            for item in self.store.pending(subscriber.id, _time.time()):
+
+    async def drain(self) -> None:
+        """Finite explicit drain pass; the live scheduler below has no batch barrier."""
+        self._delivery_housekeeping()
+        semaphore = asyncio.Semaphore(8)
+        jobs = [self._flush_bridges()]
+        if self.sender is not None:
+            jobs.extend(self._drain_subscriber(sub, semaphore)
+                        for sub in self.store.list(delivery="webhook", include_revoked=False))
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                self._bump("drain_errors")
+                raise result
+
+    async def _drain_subscriber(self, subscriber: Subscriber, semaphore: asyncio.Semaphore) -> None:
+        import time as _time
+        bound = getattr(self.sender, "max_attempts", None)
+        for item in self.store.pending(subscriber.id, _time.time()):
+            async with semaphore:
                 event_id = item["event_id"]
                 current = self.store.get(subscriber.id)
                 now = _time.time()
                 if current is None or current.revoked or current.expired(now):
                     break  # revoked/expired mid-drain: deliver nothing further
+                if not any(pending is item for pending in self.store.pending(current.id, now)):
+                    continue  # queue changed while waiting for another recipient
                 delivery = item["envelope"]
                 if "context_pending_generation" in item:
                     try:
@@ -260,7 +269,37 @@ class EventHub:
                         self.store.discard_inactive_context(current.id, event_id, item["attempts"])
                         continue
                 acknowledged_cursor = data.get("cursor")
-                outcome, status = await self.sender.deliver(current, delivery)
+                board = data.get("board")
+                generation = self.store.board_generation(board)
+                grant_revision = current.grant_revision
+
+                def eligible() -> bool:
+                    live = self.store.get(current.id)
+                    if (live is not current or live.grant_revision != grant_revision or live.revoked or live.expired()
+                            or self.store.board_generation(board) != generation
+                            or not any(pending is item for pending in self.store.pending(current.id))):
+                        return False
+                    if live.scope.registered_contexts_only:
+                        try:
+                            active = (self.contexts.get(live.principal, data.get("context_id", ""))
+                                      if self.contexts is not None and live.principal else None)
+                        except (sqlite3.Error, OSError):
+                            self.store.bump("context_lookup_error")
+                            return False
+                        return active is not None and active["generation"] == generation
+                    return True
+
+                if isinstance(self.sender, WebhookSender):
+                    outcome, status = await self.sender.deliver(current, delivery, send_guard=eligible)
+                else:
+                    outcome, status = await self.sender.deliver(current, delivery)
+                live = self.store.get(current.id)
+                if (outcome == "cancelled" or live is not current
+                        or live.grant_revision != grant_revision
+                        or self.store.board_generation(board) != generation):
+                    continue
+                if outcome != "delivered" and not eligible():
+                    continue
                 self._record_delivery(current.id, event_id, item["attempts"],
                                       acknowledged_cursor, outcome, status, bound)
 
@@ -303,15 +342,45 @@ class EventHub:
         self._bump(metric)
 
     async def _drain_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                await self.drain()
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.drain_interval)
-            except asyncio.TimeoutError:
-                pass
+        """Schedule independent recipients on each tick, retaining one task per
+        grant and a shared per-item concurrency bound across ticks. Bridge work
+        has its own task and cannot stall webhook scheduling."""
+        semaphore = asyncio.Semaphore(8)
+        active: dict[str, asyncio.Task] = {}
+        bridge_task: Optional[asyncio.Task] = None
+
+        def observe(task: asyncio.Task) -> None:
+            if not task.cancelled() and task.exception() is not None:
+                self._bump("drain_failed")
+
+        try:
+            while not self._stop.is_set():
+                try:
+                    for sid, task in list(active.items()):
+                        if task.done():
+                            observe(task)
+                            del active[sid]
+                    if bridge_task is not None and bridge_task.done():
+                        observe(bridge_task)
+                        bridge_task = None
+                    self._delivery_housekeeping()
+                    if bridge_task is None and self._pending_bridges:
+                        bridge_task = asyncio.create_task(self._flush_bridges())
+                    if self.sender is not None:
+                        for sub in self.store.list(delivery="webhook", include_revoked=False):
+                            if sub.id not in active and self.store.pending(sub.id):
+                                active[sub.id] = asyncio.create_task(self._drain_subscriber(sub, semaphore))
+                except Exception:
+                    self._bump("drain_failed")
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=self.drain_interval)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            tasks = list(active.values()) + ([bridge_task] if bridge_task is not None else [])
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # --- tails ---------------------------------------------------------------
 
@@ -324,6 +393,7 @@ class EventHub:
             since=self.store.resume_cursor(board),
             token=self.token,
             on_batch=lambda events, cursor: self._on_batch(board, events, cursor),
+            on_baseline=lambda cursor: self.store.initialize_board_cursor(board, cursor),
             on_reset=lambda prev, observed: self._on_reset(board, prev, observed),
             # Board-specific tail query (design §5.4): the fetcher is bound to
             # this board's slug so reset detection never reads another board.
@@ -345,6 +415,10 @@ class EventHub:
         self.store.begin_batch()
         committed = False
         try:
+            if self.store.resume_cursor(board) is None and events:
+                first = [row.get("id") for row in events if type(row.get("id")) is int]
+                if first:
+                    self.store.initialize_board_cursor(board, max(0, min(first) - 1))
             self.feed_rows(board, events)
             if isinstance(cursor, int):
                 self.store.record_batch_cursor(board, cursor)
@@ -405,7 +479,7 @@ class EventHub:
             tail.since = self.store.resume_cursor(board)
             if self._stop.is_set():
                 return
-            await self._sleep(min(30.0, tail.backoff_base * (2 ** tail.attempts)))
+            await self._sleep(min(30.0, tail.backoff_base * (2 ** min(tail.attempts, 60))))
 
     async def stop(self) -> None:
         self._stop.set()

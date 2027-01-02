@@ -25,11 +25,17 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install dependencies (frozen lockfile)
         run: uv sync --frozen
+      - name: Verify stable version metadata
+        run: |
+          set -euo pipefail
+          python3 scripts/check_stable_version.py
+          uv lock --check --offline
       - name: Run test suite
         run: uv run pytest -v
 
   docker:
-    name: Docker image build + MCP smoke
+    name: Docker image build + MCP smoke (non-publishing forks)
+    if: github.repository != 'clsferguson/hermes-kanban-mcp'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -114,7 +120,7 @@ jobs:
     # if the trigger set ever widens. Publishing additionally depends on the
     # full test suite and the image smoke passing for this same commit.
     if: github.ref == 'refs/heads/main' && github.repository == 'clsferguson/hermes-kanban-mcp'
-    needs: [pytest, docker]
+    needs: [pytest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -134,31 +140,73 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # :latest tracks main; :<commit-sha> is the immutable tag for this commit.
+      - name: Check for an already-tested immutable image
+        id: existing
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "digest=$(bash scripts/ci_registry_digest.sh "${IMAGE}:${COMMIT_SHA}")" >> "${GITHUB_OUTPUT}"
+
+      # Candidates have unique run tags; no stable alias changes until the exact digest passes.
       - name: Build and push (linux/amd64, linux/arm64)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
+        if: steps.existing.outputs.digest == 'missing'
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+            ghcr.io/${{ github.repository }}:stable-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           build-args: |
             OCI_VCS_REF=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Record published digest
-        run: echo "Published ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}"
+      - name: Verify candidate digest
+        id: candidate
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+          EXISTING: ${{ steps.existing.outputs.digest }}
+          COMMIT_SHA: ${{ github.sha }}
+          CANDIDATE_TAG: stable-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ "${EXISTING}" = missing ]; then
+            DIGEST="${BUILT_DIGEST}"
+            test "$(bash scripts/ci_registry_digest.sh "${IMAGE}:${CANDIDATE_TAG}")" = "${DIGEST}"
+          else
+            DIGEST="${EXISTING}"
+            test "$(bash scripts/ci_registry_digest.sh "${IMAGE}:${COMMIT_SHA}")" = "${DIGEST}"
+          fi
+          echo "${DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+          docker pull --platform linux/amd64 "${IMAGE}@${DIGEST}"
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${IMAGE}@${DIGEST}")" = "${COMMIT_SHA}"
+          VERSION="$(python3 scripts/check_stable_version.py)"
+          test "$(docker run --rm "${IMAGE}@${DIGEST}" /app/.venv/bin/python -c 'import hermes_kanban_mcp; print(hermes_kanban_mcp.__version__)')" = "${VERSION}"
 
-      - name: Smoke the published image
+      - name: Verify the candidate manifest carries both platforms
+        run: |
+          set -euo pipefail
+          # ``imagetools inspect --raw`` may emit compact or pretty-printed
+          # JSON, so match architecture with tolerant whitespace rather than
+          # one fixed spacing. Attestation entries are unknown/unknown and
+          # cannot satisfy either required architecture.
+          raw="$(docker buildx imagetools inspect --raw \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}")"
+          printf '%s' "$raw" | grep -Eq '"architecture":[[:space:]]*"amd64"'
+          printf '%s' "$raw" | grep -Eq '"architecture":[[:space:]]*"arm64"'
+
+      - name: Smoke the immutable candidate image
         run: |
           set -euo pipefail
           docker run -d --rm --name mcp-smoke-published -p 127.0.0.1:8000:8000 \
             -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
-            "ghcr.io/${{ github.repository }}:${{ github.sha }}"
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
           trap 'docker rm -f mcp-smoke-published >/dev/null 2>&1 || true' EXIT
           deadline=$((SECONDS + 120))
           until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8000/mcp; do
@@ -168,3 +216,116 @@ jobs:
             fi
             sleep 2
           done
+
+      - name: Smoke linux/arm64 candidate
+        run: |
+          set -euo pipefail
+          docker run -d --rm --platform linux/arm64 --name stable-smoke-arm64 \
+            -p 127.0.0.1:8001:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
+          trap 'docker rm -f stable-smoke-arm64 >/dev/null 2>&1 || true' EXIT
+          test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' stable-smoke-arm64)" = "${{ github.sha }}"
+          test "$(docker exec stable-smoke-arm64 /app/.venv/bin/python -c 'from importlib.metadata import version; print(version("hermes-kanban-mcp"))')" = "$(python3 scripts/check_stable_version.py)"
+          deadline=$((SECONDS + 120))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8001/mcp; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs stable-smoke-arm64 || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Events-enabled smoke (51 tools + documented events contract)
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name stable-events-smoke -p 127.0.0.1:8002:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            -e HERMES_KANBAN_EVENTS=1 -e HERMES_KANBAN_EVENTS_BOARDS=default \
+            -e HERMES_KANBAN_EVENTS_STATE_DIR=/tmp/hkbm \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
+          trap 'docker rm -f stable-events-smoke >/dev/null 2>&1 || true' EXIT
+          deadline=$((SECONDS + 90))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8002/mcp \
+              --expect-tools 51 --require-events; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs stable-events-smoke || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+      - name: Events, contexts and discovery mode smoke
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name stable-meta-smoke -p 127.0.0.1:8003:8000 \
+            -e HERMES_URL=http://127.0.0.1:9 -e HERMES_TOKEN=smoke-token \
+            -e HERMES_KANBAN_EVENTS=1 -e HERMES_KANBAN_EVENTS_BOARDS=default \
+            -e HERMES_KANBAN_EVENTS_CONTEXTS=1 -e HERMES_KANBAN_META_TOOLS=1 \
+            -e HERMES_KANBAN_EVENTS_STATE_DIR=/tmp/hkbm \
+            "ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
+          trap 'docker rm -f stable-meta-smoke >/dev/null 2>&1 || true' EXIT
+          deadline=$((SECONDS + 90))
+          until python3 scripts/ci_mcp_smoke.py --url http://127.0.0.1:8003/mcp \
+              --expect-tools 2 --require kanban_discover,kanban_call --require-discovery --require-events; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs stable-meta-smoke || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+      # Synthetic-data CRUD + bearer auth gate against a pristine in-container
+      # Hermes stand-in (fresh backend per container, so the seeded blocked
+      # task is never observed post-unblock by a retry).
+      - name: Synthetic-data + bearer auth-gate smoke (amd64)
+        run: |
+          set -euo pipefail
+          CANDIDATE="ghcr.io/${{ github.repository }}@${{ steps.candidate.outputs.digest }}"
+          docker run -d --rm --name stable-synth-plain -p 127.0.0.1:8010:8000 \
+            -e HERMES_URL=http://127.0.0.1:9000 -e HERMES_TOKEN=smoke-token "$CANDIDATE"
+          trap 'docker rm -f stable-synth-plain stable-synth-auth >/dev/null 2>&1 || true' EXIT
+          docker cp scripts/ci_fake_hermes_http.py stable-synth-plain:/tmp/fake.py
+          docker exec -d stable-synth-plain /app/.venv/bin/python /tmp/fake.py --port 9000 --token smoke-token
+          deadline=$((SECONDS + 90))
+          until python3 scripts/ci_synth_smoke.py --url http://127.0.0.1:8010/mcp; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs stable-synth-plain || true
+              exit 1
+            fi
+            sleep 2
+          done
+          docker run -d --rm --name stable-synth-auth -p 127.0.0.1:8011:8000 \
+            -e HERMES_URL=http://127.0.0.1:9000 -e HERMES_TOKEN=smoke-token \
+            -e HERMES_KANBAN_MCP_ACCESS_TOKEN=0123456789abcdef0123456789abcdef01234567 \
+            "$CANDIDATE"
+          docker cp scripts/ci_fake_hermes_http.py stable-synth-auth:/tmp/fake.py
+          docker exec -d stable-synth-auth /app/.venv/bin/python /tmp/fake.py --port 9000 --token smoke-token
+          deadline=$((SECONDS + 90))
+          until python3 scripts/ci_synth_smoke.py --url http://127.0.0.1:8011/mcp \
+              --expect-auth --mcp-token 0123456789abcdef0123456789abcdef01234567; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              docker logs stable-synth-auth || true
+              exit 1
+            fi
+            sleep 2
+          done
+      - name: Publish tested immutable image and advance latest
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.candidate.outputs.digest }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "${COMMIT_SHA}"
+          EXISTING="$(bash scripts/ci_registry_digest.sh "${IMAGE}:${COMMIT_SHA}")"
+          if [ "${EXISTING}" = missing ]; then
+            docker buildx imagetools create -t "${IMAGE}:${COMMIT_SHA}" "${IMAGE}@${DIGEST}"
+          elif [ "${EXISTING}" != "${DIGEST}" ]; then
+            echo "::error::Immutable image collision"
+            exit 1
+          fi
+          test "$(bash scripts/ci_registry_digest.sh "${IMAGE}:${COMMIT_SHA}")" = "${DIGEST}"
+          test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "${COMMIT_SHA}"
+          docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+          test "$(bash scripts/ci_registry_digest.sh "${IMAGE}:latest")" = "${DIGEST}"

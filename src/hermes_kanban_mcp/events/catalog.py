@@ -173,6 +173,15 @@ EVENT_PAYLOAD_SCHEMA: dict[str, Any] = {
 }
 
 
+RESYNC_PAYLOAD_SCHEMA = deepcopy(EVENT_PAYLOAD_SCHEMA)
+RESYNC_PAYLOAD_SCHEMA["properties"].update({
+    "cursor": {"type": ["integer", "null"]},
+    "previous_cursor": {"type": ["integer", "string", "null"]},
+    "generation": {"type": "integer", "minimum": 1},
+})
+RESYNC_PAYLOAD_SCHEMA["required"] += ["previous_cursor", "generation"]
+
+
 def event_definitions(*, contexts_enabled: bool = False) -> list[dict[str, Any]]:
     """Documented ``events/list`` definitions: one entry per stable event name
     with delivery modes, subscription inputSchema and payloadSchema."""
@@ -195,7 +204,7 @@ def event_definitions(*, contexts_enabled: bool = False) -> list[dict[str, Any]]
                 name, f"A Kanban task event of a non-catalogued kind ({name})."),
             "delivery": ["webhook"],
             "inputSchema": input_schema if name != "kanban.board.resynced" else EVENT_INPUT_SCHEMA,
-            "payloadSchema": payload_schema if name != "kanban.board.resynced" else EVENT_PAYLOAD_SCHEMA,
+            "payloadSchema": payload_schema if name != "kanban.board.resynced" else RESYNC_PAYLOAD_SCHEMA,
         }
         for name in names
     ]

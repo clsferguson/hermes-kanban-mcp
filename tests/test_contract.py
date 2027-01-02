@@ -105,7 +105,7 @@ def _build_contract_app(tmp_path: Path, monkeypatch, *, board: str = "contract")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
-    app = fastapi.FastAPI()
+    app = fastapi.FastAPI(openapi_url="/api/openapi.json")
     app.include_router(mod.router, prefix="/api/plugins/kanban")
     return app
 
@@ -217,7 +217,6 @@ async def test_create_task_contract_fields_persist(real):
         pytest.skip("Hermes build lacks the CreateTaskBody gap fix (refused before create)")
     assert not err, out
     task = (await http.get_task(out["task_id"]))["task"]
-    if task.get("completion_contract") != "owner/repo":
-        pytest.skip("Hermes build lacks the CreateTaskBody gap fix (completion_contract dropped)")
+    assert task.get("completion_contract") == "owner/repo", "advertised create capability did not persist"
     assert task["status"] == "blocked"
     assert task["max_retries"] == 1

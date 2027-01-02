@@ -185,6 +185,24 @@ def _meta_bulk_violations(payload: dict[str, Any], selected: Iterable[str]) -> l
 
 # --- tool selection ------------------------------------------------------------------
 
+def _token_matches(token: str, name: str, spec: Optional[ToolSpec]) -> bool:
+    if token == "@all":
+        return spec is not None
+    if token == "@core":
+        return name in CORE_TOOLS
+    if token == "@readonly":
+        return spec is not None and spec.read_only
+    return fnmatch.fnmatchcase(name, token)
+
+
+def tool_selected(spec: ToolSpec, enabled: Iterable[str], disabled: Iterable[str]) -> bool:
+    """Project the same selection policy onto a known tool before registration."""
+    allow = [t.strip() for t in enabled if t.strip()]
+    deny = [t.strip() for t in disabled if t.strip()]
+    return (not allow or any(_token_matches(t, spec.name, spec) for t in allow)) and not any(
+        _token_matches(t, spec.name, spec) for t in deny)
+
+
 def _expand(tokens: Iterable[str], specs: dict[str, ToolSpec],
             universe: Optional[Iterable[str]] = None) -> set[str]:
     """Resolve selection tokens against ``specs``; globs match ``universe`` (specs plus, in
@@ -195,18 +213,11 @@ def _expand(tokens: Iterable[str], specs: dict[str, ToolSpec],
         tok = raw.strip()
         if not tok:
             continue
-        if tok == "@all":
-            matched = set(specs)
-        elif tok == "@core":
-            matched = set(CORE_TOOLS)
-        elif tok == "@readonly":
-            matched = {n for n, s in specs.items() if s.read_only}
-        elif tok.startswith("@"):
+        if tok.startswith("@") and tok not in ("@all", "@core", "@readonly"):
             raise ValueError(f"unknown tool preset {tok!r} (use @all, @core or @readonly)")
-        else:
-            matched = {n for n in names if fnmatch.fnmatchcase(n, tok)}
-            if not matched:
-                raise ValueError(f"{tok!r} matches no tool")
+        matched = {n for n in names if _token_matches(tok, n, specs.get(n))}
+        if not matched and not tok.startswith("@"):
+            raise ValueError(f"{tok!r} matches no tool")
         out |= matched
     return out
 

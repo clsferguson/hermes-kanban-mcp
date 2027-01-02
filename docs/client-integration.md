@@ -340,3 +340,10 @@ example client/receiver is not evidence of live compatibility with any
 specific third-party harness. Refer to the
 [capability manifest](../src/hermes_kanban_mcp/events/manifest.json) for the
 distinction between tested generic modes and provider-specific research.
+
+**Initial replay coverage:** a null cursor or `truncated: true` at registration warrants a
+canonical task read. The poll response's `coverage` is `contiguous`, `gap` or `unknown`.
+Unknown means the requested position precedes observed coverage, not confirmed loss.
+Age-window replay is not supported; use the cursor.
+
+A replay with `sharedCapacityBlocked: true` has otherwise enqueueable matches deferred by shared active-slot pressure. Retry the same continuation after capacity drains. If terminal evidence or `unrecoverable` is also present, shared capacity recovery does not resolve those terminal matches. Do not revoke other grants merely to create space.

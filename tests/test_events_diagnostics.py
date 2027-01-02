@@ -25,9 +25,12 @@ def create_sub(store, task, *, boards=("default",), events=("kanban.task.complet
 
 
 def event(cursor):
-    return {"eventId": f"hbkmcp:default:{cursor}", "name": "kanban.task.completed",
-            "data": {"board": "default", "task_id": "t_test", "cursor": cursor,
-                     "summary": "private-synthetic-event-body"}}
+    from hermes_kanban_mcp.events.envelope import make_envelope
+    envelope = make_envelope("default", {"id": cursor, "kind": "completed",
+                                         "task_id": "t_test", "run_id": None,
+                                         "created_at": 1700000000})
+    envelope["data"]["summary"] = "private-synthetic-event-body"
+    return envelope
 
 
 @pytest.mark.anyio

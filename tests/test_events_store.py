@@ -12,7 +12,7 @@ from hermes_kanban_mcp.events.envelope import make_envelope
 from hermes_kanban_mcp.events.filters import SubscriptionScope
 from hermes_kanban_mcp.events.store import (
     POLL_LOG_MAX,
-    SubscriberStore,
+    SubscriberStore, StoreLoadError,
     generate_secret,
     redact_text,
     validate_secret,
@@ -138,11 +138,9 @@ def test_verification_cache_bounded(store):
     assert store.get_verification("k", time.time() + 20) is False
 
 
-def test_corrupt_store_starts_fresh(tmp_path):
-    path = str(tmp_path / "store.json")
-    with open(path, "w") as fh:
-        fh.write("{not json")
-    store = SubscriberStore(path)
-    assert store.list() == []
-    store.upsert(principal=None, delivery="poll")
-    assert json.load(open(path))["version"] == 1
+def test_corrupt_store_refuses_without_overwrite(tmp_path):
+    path = tmp_path / "store.json"
+    path.write_text("{not json")
+    with pytest.raises(StoreLoadError):
+        SubscriberStore(str(path))
+    assert path.read_text() == "{not json"

@@ -25,13 +25,14 @@ PREFIX = "/api/plugins/kanban"
 
 class FakeHermes:
     def __init__(self, token: Optional[str] = "secret", mount: str = "",
-                 create_api: str = "supported"):
+                 create_api: str = "supported", openapi_mount: str = "/api/openapi.json"):
         self.token = token
         self.mount = mount.rstrip("/")
         # "supported": new core (CreateTaskBody accepts the four gap fields);
         # "legacy": old core (OpenAPI lacks them and create drops them, as Pydantic does);
         # "noschema": capability cannot be established (OpenAPI 404s).
         self.create_api = create_api
+        self.openapi_mount = openapi_mount
         self.tasks: dict[str, dict[str, Any]] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
         self.events: dict[str, list[dict[str, Any]]] = {}
@@ -101,7 +102,7 @@ class FakeHermes:
         if self.token and request.headers.get("authorization") != f"Bearer {self.token}":
             return httpx.Response(401, json={"detail": "Unauthorized"})
         path = request.url.path
-        if request.method == "GET" and path == self.mount + "/openapi.json":
+        if request.method == "GET" and path == self.mount + self.openapi_mount:
             return self._openapi()
         base = self.mount + PREFIX
         if not path.startswith(base):

@@ -32,7 +32,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 import httpx
 
-from hermes_kanban_mcp.events.store import Subscriber, validate_secret
+from hermes_kanban_mcp.events.store import Subscriber, decode_secret, validate_secret
 
 #: Per-subscriber and global delivery quotas (design §6.2).
 PER_SUBSCRIBER_QUOTA = 60
@@ -46,6 +46,10 @@ VERIFICATION_CACHE_SECONDS = 3600.0
 #: instead of silently dropping the event. Everything else (4xx, bad echo)
 #: is permanent for this endpoint and drops.
 TRANSIENT_VERIFY_REASONS = frozenset({"connection_refused", "timeout", "http_5xx"})
+
+
+class DeliveryCancelled(Exception):
+    """The grant ceased to authorize this pending send."""
 
 
 class WebhookDestinationError(Exception):
@@ -89,7 +93,7 @@ class SsrfSafeTransport(httpx.AsyncBaseTransport):
     def __init__(self, inner: Optional[httpx.AsyncBaseTransport] = None,
                  resolver: Optional[Callable[..., Any]] = None):
         self._inner = inner if inner is not None else httpx.AsyncHTTPTransport(
-            trust_env=False, retries=0)
+            trust_env=False, retries=0, http2=False, limits=httpx.Limits(max_keepalive_connections=0))
         self._resolver = resolver or socket.getaddrinfo
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -115,7 +119,14 @@ class SsrfSafeTransport(httpx.AsyncBaseTransport):
         pinned_request = httpx.Request(
             method=request.method, url=rewrited, headers=headers,
             stream=request.stream, extensions=extensions)
+        send_guard = extensions.pop("delivery_guard", None)
+        if send_guard is not None and not send_guard():
+            raise DeliveryCancelled()
+        pinned_request.extensions.pop("delivery_guard", None)
         return await self._inner.handle_async_request(pinned_request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 def sign(secret: str, webhook_id: str, timestamp: str, body: bytes) -> str:
@@ -123,7 +134,7 @@ def sign(secret: str, webhook_id: str, timestamp: str, body: bytes) -> str:
 
     Signs exactly the serialized bytes that are sent (design §6.2).
     """
-    key = base64.b64decode(secret[len("whsec_"):])
+    key = decode_secret(secret)
     signed = f"{webhook_id}.{timestamp}.".encode() + body
     return "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
 
@@ -169,7 +180,9 @@ class WebhookSender:
 
     def _quota_ok(self, subscriber_id: str) -> bool:
         now = self._clock()
-        recent = [t for t in self._quota.get(subscriber_id, []) if now - t < QUOTA_WINDOW_SECONDS]
+        self._quota = {sid: fresh for sid, times in self._quota.items()
+                       if (fresh := [t for t in times if now - t < QUOTA_WINDOW_SECONDS])}
+        recent = self._quota.get(subscriber_id, [])
         globe = [t for t in self._global_quota if now - t < QUOTA_WINDOW_SECONDS]
         if len(recent) >= PER_SUBSCRIBER_QUOTA or len(globe) >= GLOBAL_QUOTA:
             self._quota[subscriber_id] = recent
@@ -226,7 +239,8 @@ class WebhookSender:
 
     # --- delivery ----------------------------------------------------------------
 
-    async def deliver(self, subscriber: Subscriber, envelope: dict[str, Any]) -> tuple[str, Optional[int]]:
+    async def deliver(self, subscriber: Subscriber, envelope: dict[str, Any],
+                      *, send_guard: Optional[Callable[[], bool]] = None) -> tuple[str, Optional[int]]:
         """One delivery attempt outcome: delivered | retry | quota | drop.
 
         ``retry`` consumes the hub's finite retry budget; ``quota`` defers
@@ -239,12 +253,11 @@ class WebhookSender:
         if not self._quota_ok(subscriber.id):
             return "quota", None
         if subscriber.delivery == "webhook":
-            cache_key = subscriber.verification_key()
             now = self._clock()
-            verified = bool(self.store is not None
-                            and self.store.get_verification(cache_key, now))
-            if not verified and subscriber.verified and subscriber.verified_until is not None:
-                verified = now < subscriber.verified_until  # bounded persistent cache
+            verified = (self.store.effective_verification_until(subscriber, now) is not None
+                        if self.store is not None else
+                        bool(subscriber.verified and subscriber.verified_until is not None
+                             and now < subscriber.verified_until))
             if not verified:
                 # Expired or absent proof: re-challenge before transmitting.
                 ok, reason, status = await self.verify_endpoint(subscriber)
@@ -259,7 +272,9 @@ class WebhookSender:
                     return "drop", status
         # Sign exactly the serialized bytes sent: the envelope itself.
         body = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
-        outcome, status, _echoed, _category = await self._post(subscriber, body, str(envelope["eventId"]))
+        outcome, status, _echoed, _category = await self._post(subscriber, body, str(envelope["eventId"]), send_guard=send_guard)
+        if outcome == "cancelled":
+            return "cancelled", None
         if outcome == "delivered" and status is not None and 200 <= status < 300:
             return "delivered", status
         if outcome == "delivered" and status is not None and status >= 500:
@@ -271,7 +286,8 @@ class WebhookSender:
         return "retry", None      # transport/destination error: retryable
 
     async def _post(self, subscriber: Subscriber, body: bytes,
-                    webhook_id: str) -> tuple[str, Optional[int], Any, Optional[str]]:
+                    webhook_id: str, *, send_guard: Optional[Callable[[], bool]] = None
+                    ) -> tuple[str, Optional[int], Any, Optional[str]]:
         """POST signed bytes. Returns (outcome, status, echoed_challenge, category)."""
         timestamp = str(int(self._clock()))
         headers = {
@@ -285,21 +301,37 @@ class WebhookSender:
         }
         try:
             validate_callback_url(subscriber.callback_url or "")
-            response = await self._client.post(subscriber.callback_url or "", content=body,
-                                               headers=headers)
+            if send_guard is not None and not send_guard():
+                return "cancelled", None, None, None
+            async with asyncio.timeout(self.timeout):
+                async with self._client.stream(
+                    "POST", subscriber.callback_url or "", content=body, headers=headers,
+                    extensions={"delivery_guard": send_guard},
+                ) as response:
+                    status = response.status_code
+                    # Only challenge responses require an echo; ordinary event
+                    # responses are not buffered. Bound the full response body.
+                    echoed: Any = None
+                    if webhook_id.startswith("msg_verification_"):
+                        chunks = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            if len(chunks) + len(chunk) > 16384:
+                                return "delivered", status, None, "challenge_failed"
+                            chunks.extend(chunk)
+                        try:
+                            parsed = json.loads(chunks)
+                            if isinstance(parsed, dict):
+                                echoed = parsed.get("challenge")
+                        except (ValueError, UnicodeError):
+                            echoed = chunks.decode("utf-8", errors="replace") or None
+                    return "delivered", status, echoed, None
+        except DeliveryCancelled:
+            return "cancelled", None, None, None
         except WebhookDestinationError:
             return "error", None, None, None
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             return "error", None, None, "timeout"
         except httpx.ConnectError:
             return "error", None, None, "connection_refused"
         except httpx.HTTPError:
             return "error", None, None, "connection_refused"
-        echoed: Any = None
-        try:
-            parsed = response.json()
-            if isinstance(parsed, dict):
-                echoed = parsed.get("challenge")
-        except Exception:
-            echoed = response.text if response.text else None
-        return "delivered", response.status_code, echoed, None

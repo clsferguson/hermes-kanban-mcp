@@ -192,18 +192,20 @@ def test_f2_scope_page_does_not_skip_later_matches(tmp_path):
     assert [e["data"]["cursor"] for e in second["events"]] == [3]
 
 
-def test_f2_truncated_cursor_pages_through_retained_window(tmp_path):
+def test_f2_truncated_cursor_pages_through_retained_window(tmp_path, monkeypatch):
     """A cursor older than the retained window returns truncated=True
     (informational: rows before ``oldest`` may have been evicted) while
     resume still walks the retained window ascending — nothing retained is
     skipped (advertised SEP-3415-style contract)."""
+    from hermes_kanban_mcp.events import store as store_module
+    monkeypatch.setattr(store_module, "POLL_LOG_MAX", 5)
     store = SubscriberStore(str(tmp_path / "s.json"))
-    for i in range(1, 6):
+    for i in range(1, 7):
         store.record_board_event("default", _env(row_id=i))
     res = store.poll("default", since=0, scope=SubscriptionScope(), limit=2)
     assert res["truncated"] is True
-    assert [e["data"]["cursor"] for e in res["events"]] == [1, 2]
-    assert res["next_cursor"] == 2
+    assert [e["data"]["cursor"] for e in res["events"]] == [2, 3]
+    assert res["next_cursor"] == 3
     assert res["retained"] == 5
     assert res["nextPollMs"] >= 1000
     # Ascending resume walks every retained match exactly once.
@@ -215,7 +217,7 @@ def test_f2_truncated_cursor_pages_through_retained_window(tmp_path):
         cursor = page["next_cursor"]
         if not page["events"]:
             break
-    assert walked == [3, 4, 5]
+    assert walked == [4, 5, 6]
 
 
 # --- F3: delivery-time eligibility rechecks ------------------------------------

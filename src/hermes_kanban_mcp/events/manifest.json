@@ -73,7 +73,7 @@
       "modes": [
         "poll"
       ],
-      "verified": "always available via kanban_events_poll",
+      "verified": "available when events and the poll tool are enabled, directly in typed mode or through the allowed discovery dispatcher",
       "source": "n/a"
     },
     "generic_reference_kit": {
