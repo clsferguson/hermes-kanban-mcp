@@ -1,3 +1,3 @@
 """MCP server for the Hermes Agent Kanban dashboard API."""
 
-__version__ = "2027.1.2.dev1"
+__version__ = "2027.1.2.dev2"
