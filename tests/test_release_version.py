@@ -372,6 +372,7 @@ def test_automatic_tag_from_stable_metadata_advances_to_unused_slot(tmp_path):
     ("2027.1.2", "2027.1.2.dev1"),
     ("0.3.0", "0.3.0"),
     ("2027.13.2", "2027.13.2"),
+    ("2027.1.dev1", "2027.1.dev1"),
 ])
 def test_automatic_tag_refuses_inconsistent_or_invalid_source_versions(tmp_path, project, package):
     mod = _load_script()

@@ -234,7 +234,9 @@ def _source_version(pyproject: Path, init: Path) -> str:
     def source_value(raw: str) -> str:
         if re.fullmatch(r"\d{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9]\d?)", raw):
             return raw
-        return normalize(raw)
+        normalized = normalize(raw)
+        tag_from_version(normalized)  # preserve the original source-core guard
+        return normalized
 
     project_version = _read_version(pyproject, 'version = "', '"')
     package_version = _read_version(init, '__version__ = "', '"')
