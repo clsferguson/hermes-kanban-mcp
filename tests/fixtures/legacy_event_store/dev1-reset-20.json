@@ -1,0 +1,226 @@
+{
+  "audit": [],
+  "boards": {
+    "default": {
+      "coverage_floor": 10,
+      "cursor": 20,
+      "events": [
+        {
+          "cursor": "default:g2:resync:30",
+          "data": {
+            "board": "default",
+            "category": "state",
+            "cursor": 20,
+            "generation": 2,
+            "kind": "board_resync",
+            "previous_cursor": 30,
+            "run_id": null,
+            "summary": "board default reset detected; re-baselined (ids restarted)",
+            "task_id": null,
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:g2:resync:30",
+          "name": "kanban.board.resynced",
+          "timestamp": "2027-01-02T16:34:49Z"
+        }
+      ],
+      "evicted_through": 12,
+      "generation": 2,
+      "history": [
+        {
+          "cursor": "default:21",
+          "data": {
+            "board": "default",
+            "category": "lifecycle",
+            "cursor": 21,
+            "kind": "completed",
+            "run_id": null,
+            "summary": "completed",
+            "task_id": "t_fixture",
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:21",
+          "name": "kanban.task.completed",
+          "timestamp": "2023-11-14T22:13:41Z"
+        },
+        {
+          "cursor": "default:30",
+          "data": {
+            "board": "default",
+            "category": "lifecycle",
+            "cursor": 30,
+            "kind": "completed",
+            "run_id": null,
+            "summary": "completed",
+            "task_id": "t_fixture",
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:30",
+          "name": "kanban.task.completed",
+          "timestamp": "2023-11-14T22:13:50Z"
+        }
+      ],
+      "initialized": true,
+      "reset_at": 1700000000
+    }
+  },
+  "delivered": {},
+  "outbox": {
+    "sub_67c40797a12348abba26": [
+      {
+        "attempts": 0,
+        "dropped": false,
+        "envelope": {
+          "cursor": "default:11",
+          "data": {
+            "board": "default",
+            "category": "lifecycle",
+            "cursor": 11,
+            "kind": "completed",
+            "run_id": null,
+            "summary": "completed",
+            "task_id": "t_fixture",
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:11",
+          "name": "kanban.task.completed",
+          "timestamp": "2023-11-14T22:13:31Z"
+        },
+        "event_id": "hbkmcp:default:11",
+        "last_status": null,
+        "next_try": 0.0
+      },
+      {
+        "attempts": 0,
+        "dropped": false,
+        "envelope": {
+          "cursor": "default:12",
+          "data": {
+            "board": "default",
+            "category": "lifecycle",
+            "cursor": 12,
+            "kind": "completed",
+            "run_id": null,
+            "summary": "completed",
+            "task_id": "t_fixture",
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:12",
+          "name": "kanban.task.completed",
+          "timestamp": "2023-11-14T22:13:32Z"
+        },
+        "event_id": "hbkmcp:default:12",
+        "last_status": null,
+        "next_try": 0.0
+      },
+      {
+        "attempts": 0,
+        "dropped": false,
+        "envelope": {
+          "cursor": "default:21",
+          "data": {
+            "board": "default",
+            "category": "lifecycle",
+            "cursor": 21,
+            "kind": "completed",
+            "run_id": null,
+            "summary": "completed",
+            "task_id": "t_fixture",
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:21",
+          "name": "kanban.task.completed",
+          "timestamp": "2023-11-14T22:13:41Z"
+        },
+        "event_id": "hbkmcp:default:21",
+        "last_status": null,
+        "next_try": 0.0
+      },
+      {
+        "attempts": 0,
+        "dropped": false,
+        "envelope": {
+          "cursor": "default:30",
+          "data": {
+            "board": "default",
+            "category": "lifecycle",
+            "cursor": 30,
+            "kind": "completed",
+            "run_id": null,
+            "summary": "completed",
+            "task_id": "t_fixture",
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:30",
+          "name": "kanban.task.completed",
+          "timestamp": "2023-11-14T22:13:50Z"
+        },
+        "event_id": "hbkmcp:default:30",
+        "last_status": null,
+        "next_try": 0.0
+      },
+      {
+        "attempts": 0,
+        "dropped": false,
+        "envelope": {
+          "cursor": "default:g2:resync:30",
+          "data": {
+            "board": "default",
+            "category": "state",
+            "cursor": 20,
+            "generation": 2,
+            "kind": "board_resync",
+            "previous_cursor": 30,
+            "run_id": null,
+            "summary": "board default reset detected; re-baselined (ids restarted)",
+            "task_id": null,
+            "wake_default": true
+          },
+          "eventId": "hbkmcp:default:g2:resync:30",
+          "name": "kanban.board.resynced",
+          "timestamp": "2027-01-02T16:34:49Z"
+        },
+        "event_id": "hbkmcp:default:g2:resync:30",
+        "last_status": null,
+        "next_try": 0.0
+      }
+    ]
+  },
+  "subscribers": [
+    {
+      "callback_url": "https://receiver.example.test/hook",
+      "created_at": 1700000000,
+      "delivery": "webhook",
+      "expires_at": null,
+      "failed_since": null,
+      "grant_revision": 0,
+      "id": "sub_67c40797a12348abba26",
+      "last_cursor": null,
+      "last_delivery_at": null,
+      "last_error": null,
+      "principal": "fixture-user",
+      "refresh_before": null,
+      "revoked": false,
+      "revoked_at": null,
+      "scope": {
+        "boards": [
+          "default"
+        ],
+        "categories": [],
+        "event_types": [
+          "kanban.board.resynced",
+          "kanban.task.completed"
+        ],
+        "task_id": null
+      },
+      "secret": null,
+      "secret_prev": null,
+      "secret_prev_until": null,
+      "throttled_until": null,
+      "verified": false,
+      "verified_until": null
+    }
+  ],
+  "verification_cache": {},
+  "version": 1
+}

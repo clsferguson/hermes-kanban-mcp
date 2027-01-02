@@ -632,11 +632,12 @@ class KanbanEventsExtension(Extension):
         # eviction or an authorized subscription reset. Their loss is relevant
         # even when the caller's continuation already advanced past them.
         terminal_slots = len(dropped)
-        local_free, _ = self.hub.store.replay_capacity(record.id)
+        local_free, shared_free = self.hub.store.replay_capacity(record.id)
         terminal_only_full = local_free == 0 and self.hub.store.outbox_pending_count(record.id) == 0
         queued = 0
         remaining = 0
         unrecoverable = 0
+        shared_deferred = False
         # An ahead-of-tail cursor belongs to a dead generation. Begin its
         # bounded replay at the current generation rather than returning it.
         resume_cursor = row if row <= self.hub.store.board_cursor(board) else 0
@@ -656,6 +657,11 @@ class KanbanEventsExtension(Extension):
             if event_id not in known:
                 if queued >= capacity:
                     remaining += 1
+                    # Only an otherwise enqueueable match can be delayed by
+                    # shared capacity, not a terminal replay match. If local
+                    # slots are also exhausted, both constraints apply.
+                    if shared_free <= queued:
+                        shared_deferred = True
                     blocked = True
                     continue
                 if self.hub.store.enqueue(record.id, delivery):
@@ -669,7 +675,6 @@ class KanbanEventsExtension(Extension):
                     resume_cursor = cursor
         if remaining == 0:
             resume_cursor = page["next_cursor"]
-        _, shared_free = self.hub.store.replay_capacity(record.id)
         return {
             "queued": queued,
             "remaining": remaining,
@@ -680,7 +685,7 @@ class KanbanEventsExtension(Extension):
                 "reconciliationRequired": True} if terminal_slots else {}),
             **({"terminalCapacityBlocked": True}
                if remaining and terminal_only_full else {}),
-            **({"sharedCapacityBlocked": True} if remaining and shared_free == 0 and not terminal_only_full else {}),
+            **({"sharedCapacityBlocked": True} if shared_deferred and not terminal_only_full else {}),
         }
 
 

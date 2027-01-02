@@ -435,7 +435,7 @@ def test_expiry_and_verification_persist_across_restart(tmp_path):
     store = SubscriberStore(path)
     record = store.upsert(principal="credential:ops", delivery="webhook", callback_url=URL,
                           secret=generate_secret(), ttl_seconds=0.05, refresh_window=300)
-    store.set_verification("credential:ops|" + URL, 1e12)
+    store.set_verification("credential:ops|" + URL, record.expires_at + 60)
     store.save()
     reloaded = SubscriberStore(path)
     twin = reloaded.get(record.id)

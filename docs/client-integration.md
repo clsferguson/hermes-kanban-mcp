@@ -346,4 +346,4 @@ canonical task read. The poll response's `coverage` is `contiguous`, `gap` or `u
 Unknown means the requested position precedes observed coverage, not confirmed loss.
 Age-window replay is not supported; use the cursor.
 
-A replay with `sharedCapacityBlocked: true` can be resumed after shared active delivery slots become free; it does not mean this grant has a terminal-only queue. Keep the continuation and do not revoke other grants merely to create space.
+A replay with `sharedCapacityBlocked: true` has otherwise enqueueable matches deferred by shared active-slot pressure. Retry the same continuation after capacity drains. If terminal evidence or `unrecoverable` is also present, shared capacity recovery does not resolve those terminal matches. Do not revoke other grants merely to create space.

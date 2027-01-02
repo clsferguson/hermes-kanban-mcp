@@ -39,6 +39,15 @@ DELIVERED_MAX = 1000
 MAX_SUBSCRIBERS = 256
 GLOBAL_OUTBOX_MAX = 4096
 MAX_VERIFICATION_CACHE = 512
+STORE_VERSION = 2
+# Nonnegative Unix seconds representable by the wire ISO formatter, avoiding
+# floating point rounding into year 10000 at the upper bound.
+MAX_WIRE_EPOCH = 253402300799
+
+
+def valid_wire_epoch(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= MAX_WIRE_EPOCH
+
 RETIRED_SUBSCRIBER_SECONDS = 7 * 24 * 3600
 _UNSPECIFIED_CURSOR = object()
 SECRET_PREFIX = "whsec_"
@@ -279,31 +288,56 @@ class SubscriberStore:
             raise StoreLoadError("Cannot read existing event store; preserve and restore from a known-good backup") from exc
         try:
             self._validate_loaded(data)
+            if data["version"] == 1:
+                self._migrate_v1(data)
+                self._validate_loaded(data)
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise StoreLoadError("Invalid or unsupported event store; preserve and restore from a known-good backup") from exc
         for sub in data.get("subscribers", []):
             record = Subscriber.from_dict(sub)
             self._subscribers[record.id] = record
         self._boards = data.get("boards", {})
-        for entry in self._boards.values():   # migration: pre-generation stores
-            entry.setdefault("generation", 1)
-            entry.setdefault("history", [])
-            entry.setdefault("reset_at", None)
-            if "coverage_floor" not in entry:
-                rows = [cursor for event in entry["events"] if (cursor := self._row_cursor(event)) is not None]
-                entry["coverage_floor"] = min(rows) if rows else entry["cursor"]
-            entry.setdefault("evicted_through", None)
-            entry.setdefault("initialized", bool(entry["cursor"] or entry["events"] or entry.get("reset_at") is not None))
         self._outbox = data.get("outbox", {})
         self._delivered = data.get("delivered", {})
         self._audit = data.get("audit", [])[-1000:]
         self._verification_cache = data.get("verification_cache", {})
 
+    @classmethod
+    def _migrate_v1(cls, data: dict[str, Any]) -> None:
+        """Translate the previous writer's state in memory.
+
+        Version 1 has no generation marker for coverage metadata. In a reset
+        board, even numerically plausible floor/eviction values may belong to
+        the archived generation. Keep the committed tail and every retained
+        event/grant/queue item; only attest coverage from that tail onward.
+        No reset: keep typed, bounded coverage supplied by newer v1 writers;
+        pre-coverage writers get a conservative tail floor. A successful later
+        mutation atomically writes v2, so a restart cannot repeat migration.
+        """
+        for entry in data["boards"].values():
+            entry.setdefault("generation", 1)
+            entry.setdefault("history", [])
+            entry.setdefault("reset_at", None)
+            entry.setdefault("initialized", bool(entry["cursor"] or entry["events"]
+                                                 or entry["reset_at"] is not None))
+            if entry["generation"] > 1 and entry["reset_at"] is not None:
+                entry["initialized"] = True
+                entry["coverage_floor"] = entry["cursor"]
+                entry["evicted_through"] = None
+            else:
+                entry.setdefault("coverage_floor", entry["cursor"] if entry["initialized"] else None)
+                entry.setdefault("evicted_through", None)
+        data.setdefault("delivered", {})
+        data["version"] = STORE_VERSION
+
     @staticmethod
     def _validate_loaded(data: Any) -> None:
-        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in (1, STORE_VERSION):
             raise ValueError("unsupported event store version")
-        if not {"subscribers", "boards", "outbox", "audit", "verification_cache"} <= data.keys():
+        required = {"subscribers", "boards", "outbox", "audit", "verification_cache"}
+        if data["version"] == STORE_VERSION:
+            required.add("delivered")
+        if not required <= data.keys():
             raise ValueError("missing event store section")
         for key, kind in (("subscribers", list), ("boards", dict), ("outbox", dict),
                           ("delivered", dict), ("audit", list), ("verification_cache", dict)):
@@ -366,7 +400,7 @@ class SubscriberStore:
             for field in ("expires_at", "refresh_before", "verified_until", "created_at", "revoked_at",
                           "secret_prev_until", "last_delivery_at", "failed_since", "throttled_until"):
                 value = sub.get(field)
-                if value is not None and (not finite(value) or not 0 <= value < 253402300799):
+                if value is not None and not valid_wire_epoch(value):
                     raise ValueError("invalid subscription timestamp")
             if "created_at" in sub and sub["created_at"] is None:
                 raise ValueError("invalid grant creation time")
@@ -377,12 +411,20 @@ class SubscriberStore:
                     or entry["cursor"] < 0 or type(entry.get("generation", 1)) is not int
                     or entry.get("generation", 1) < 1):
                 raise ValueError("invalid board state")
-            if not string(board) or not optional(entry.get("reset_at"), finite):
+            if not string(board) or not optional(entry.get("reset_at"), valid_wire_epoch):
                 raise ValueError("invalid board identity")
             if "initialized" in entry and type(entry["initialized"]) is not bool:
                 raise ValueError("invalid board initialization")
+            # Only the known v1 reset writer could leave stale values from a
+            # former generation. Validate their type/range sign before repair.
+            legacy_reset = (data["version"] == 1 and entry.get("generation", 1) > 1
+                            and entry.get("reset_at") is not None)
+            if data["version"] == STORE_VERSION and not {
+                "generation", "history", "reset_at", "initialized", "coverage_floor", "evicted_through"
+            } <= entry.keys():
+                raise ValueError("missing version-2 board fields")
             for key in ("coverage_floor", "evicted_through"):
-                if not optional(entry.get(key), lambda v: nat(v) and v <= entry["cursor"]):
+                if not optional(entry.get(key), lambda v: nat(v) and (legacy_reset or v <= entry["cursor"])):
                     raise ValueError("invalid board replay coverage")
             if "events" not in entry:
                 raise ValueError("missing retained events")
@@ -422,8 +464,7 @@ class SubscriberStore:
                    or not nat(row.get("attempts")) or not optional(row.get("status"), nat)
                    for row in data.get("audit", [])):
             raise ValueError("invalid audit records")
-        if any(type(value) not in (int, float) or not math.isfinite(value)
-               for value in data.get("verification_cache", {}).values()):
+        if any(not valid_wire_epoch(value) for value in data.get("verification_cache", {}).values()):
             raise ValueError("invalid endpoint verification cache")
 
     def save(self) -> None:
@@ -431,7 +472,7 @@ class SubscriberStore:
             self._batch_dirty = True
             return  # deferred: the batch commits atomically at end_batch
         data = {
-            "version": 1,
+            "version": STORE_VERSION,
             "subscribers": [s.to_dict() for s in self._subscribers.values()],
             "boards": self._boards,
             "outbox": self._outbox,
@@ -1078,6 +1119,8 @@ class SubscriberStore:
 
     @_transactional
     def set_verification(self, key: str, until: float) -> None:
+        if not valid_wire_epoch(until):
+            raise ValueError("invalid endpoint verification expiry")
         now = time.time()
         self._verification_cache = {k: v for k, v in self._verification_cache.items() if v > now}
         self._verification_cache[key] = until

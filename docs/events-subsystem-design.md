@@ -671,7 +671,15 @@ maximum (no upstream identity marker); at-least-once delivery within retention, 
 
 Only a missing state file starts a fresh event store. If an existing store is unreadable,
 malformed or incompatible, events-enabled startup fails without replacing it. Stop the
-service, retain the original file and restore a verified version-1 backup before restarting.
+service, retain the original file and restore a verified compatible backup before restarting.
+The current writer uses store format 2 and accepts version 1. On migration, a v1
+reset board's coverage markers may be from an older generation, so the committed
+tail remains unchanged and earlier coverage becomes unknown; retained history,
+events, grants and queues remain intact. A successful later mutation persists
+the migrated format atomically. Back up before upgrading; to downgrade to a writer
+that only supports format 1, stop the service and use the appropriate pre-upgrade
+backup (reconcile any work since that backup). Genuine invalid fields still fail
+without replacing the original file.
 Do not substitute an empty store unless you deliberately accept loss of subscriptions,
 cursors and pending deliveries and reconcile all affected clients. Single-writer storage
 does not claim power-loss durability. Callback contexts use their own SQLite database.
