@@ -105,8 +105,32 @@ drop the delivery. Use redacted `kanban_events_list` with
 `diagnostics=true` to investigate. A queue count or most recent acknowledged
 cursor is not a contiguous receipt ledger. Keep a confirmed checkpoint per
 board, reconcile against canonical card state, and request bounded replay on
-the same authorized grant if needed. Do not advance a checkpoint across
-unresolved gaps.
+the same authorized grant if needed.
+
+For native webhook replay, reissue the original subscribe request with the
+same name, board/task arguments, URL, identity and a confirmed `board:row`
+cursor. The result's top-level `cursor` is the source tail, not a receipt or
+replay continuation. `truncated: true` means the requested checkpoint is
+outside the retained window; reconcile against current card state first.
+The optional `replay` reports `queued`, `remaining`, `complete` and
+`resumeCursor`. `complete: true` describes the requested replay window,
+not accepted delivery. If `complete: false` with remaining matches and no
+terminal loss, allow the queue to drain and then renew the same grant using
+`replay.resumeCursor`; keep the separate durable receipt checkpoint until
+actual acceptance. For example, a replay returning source tail
+`default:5` and `resumeCursor: default:3` has deferred rows after 3:
+replay from 3 after drain, not from 5. If `reconciliationRequired`,
+`terminalCapacityBlocked`, or nonzero `unrecoverable`/ `terminalSlots` is
+reported, stop automatic continuation and reconcile against canonical state;
+repair the receiver and use owner-authorized unsubscribe/resubscribe from
+the last confirmed position if necessary. Never advance a receipt checkpoint
+across unresolved gaps.
+
+A task-filtered completion grant cannot receive a board resync notice.
+For webhook resync notifications, subscribe separately to
+`kanban.board.resynced` with just the board argument (no task ID) and its own
+endpoint and signing secret, or inspect generation and reset status via poll.
+Resync notices require reconciliation; they are not ordinary task completions.
 
 For a tool-only client, call `kanban_events_poll` with board, task ID and
 event type filters; supply the previous `next_cursor` as `since` and the

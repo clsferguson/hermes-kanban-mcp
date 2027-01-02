@@ -17,7 +17,10 @@ import jsonschema
 import pytest
 
 from hermes_kanban_mcp.events.envelope import make_envelope, make_resync_envelope
-from hermes_kanban_mcp.events.extension import EventsSubscribeParams, EventsUnsubscribeParams
+from hermes_kanban_mcp.events.extension import (EventsSubscribeParams, EventsUnsubscribeParams,
+                                               KanbanEventsExtension)
+from hermes_kanban_mcp.events.hub import EventHub
+from hermes_kanban_mcp.events import store as store_module
 from hermes_kanban_mcp.events.filters import SubscriptionScope, matches
 from hermes_kanban_mcp.events.store import SubscriberStore
 from hermes_kanban_mcp.events.webhook import WebhookSender
@@ -203,3 +206,72 @@ async def test_actual_sender_to_independent_receiver_with_filter_and_retry(tmp_p
         assert "synthetic-private-marker" not in json.dumps(inbox)
     finally:
         await sender.aclose()
+
+
+@pytest.mark.anyio
+async def test_partial_replay_uses_continuation_not_source_tail(tmp_path, monkeypatch):
+    """Actual extension, client builders, sender and receiver; same grant."""
+    monkeypatch.setattr(store_module, "OUTBOX_MAX", 2)
+    store = SubscriberStore(str(tmp_path / "replay.json"))
+    inbox = {}
+    sid = None
+
+    def accept(event):
+        inbox.setdefault(event["eventId"], event)
+        return True
+
+    def handle(request):
+        status, response = receiver.receive(request.headers, request.content,
+                                            secrets=[SECRET], board="default",
+                                            task_id="t_example", event_name="kanban.task.completed",
+                                            accept=accept, subscription_id=sid, now=NOW)
+        return httpx.Response(status, json=response)
+
+    sender = WebhookSender(store=store, inner_transport=httpx.MockTransport(handle),
+                           resolver=lambda host, port: [(2, 1, 6, "", ("93.184.216.34", 0))],
+                           clock=lambda: NOW)
+    hub = EventHub(store, boards=("default",), base_url="http://fixture.invalid",
+                   sender=sender)
+    hub._on_batch("default", [dict(id=i, kind="completed", task_id="t_example",
+                                   run_id=3, created_at=NOW) for i in range(1, 6)], 5)
+    ext = KanbanEventsExtension(hub, credentials={"fixture": "fixture-only"}, sender=sender)
+    binding = {method.method: method for method in ext.methods()}["events/subscribe"]
+
+    async def register(cursor):
+        req = client.subscribe(1, name="kanban.task.completed", board="default",
+                               task_id="t_example", url="https://receiver.example/hook",
+                               secret=SECRET, cursor=cursor, credential="fixture-only")
+        return await binding.handler(None, binding.params_type.model_validate(req["params"]))
+
+    try:
+        first = await register("default:1")
+        sid = first["id"]
+        assert first["cursor"] == "default:5" and first["truncated"] is False
+        assert first["replay"] == {"queued": 2, "remaining": 2, "complete": False,
+                                   "resumeCursor": "default:3"}
+        assert not inbox
+        # Queue acceptance is not receiver acceptance. Drain before continuation.
+        await hub.drain()
+        assert len(inbox) == 2
+        second = await register(first["replay"]["resumeCursor"])
+        assert second["id"] == sid
+        assert second["replay"] == {"queued": 2, "remaining": 0, "complete": True,
+                                    "resumeCursor": "default:5"}
+        assert len(inbox) == 2  # complete refers to replay, not delivery
+        await hub.drain()
+        assert [event["data"]["cursor"] for event in inbox.values()] == [2, 3, 4, 5]
+    finally:
+        await sender.aclose()
+
+
+def test_board_resync_requires_separate_board_level_grant():
+    notice = make_resync_envelope("default", 42, "fixture", generation=2)
+    task_scope = SubscriptionScope(boards=("default",), task_id="t_example",
+                                   event_types=("kanban.task.completed",))
+    resync_scope = SubscriptionScope(boards=("default",),
+                                     event_types=("kanban.board.resynced",))
+    assert not matches(task_scope, notice)
+    assert matches(resync_scope, notice)
+    req = client.subscribe(2, name="kanban.board.resynced", board="default",
+                           url="https://receiver.example/resync", secret=ROTATED)
+    assert req["params"]["arguments"] == {"board": "default"}
