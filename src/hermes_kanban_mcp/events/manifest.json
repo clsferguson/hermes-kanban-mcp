@@ -75,6 +75,15 @@
       ],
       "verified": "always available via kanban_events_poll",
       "source": "n/a"
+    },
+    "generic_reference_kit": {
+      "modes": [
+        "webhook",
+        "poll"
+      ],
+      "verified": "SDK-free reference request builders and receiver conform to the server sender in offline mock tests; no live third-party harness or session routing claimed.",
+      "source": "docs/client-integration.md",
+      "contract_version": 1
     }
   }
 }

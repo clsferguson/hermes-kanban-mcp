@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hermes Kanban MCP webhook envelope, integration kit v1",
+  "description": "Portable minimum envelope; unknown fields are allowed for forward compatibility. Validate authentication and scope separately.",
+  "type": "object",
+  "required": [
+    "eventId",
+    "name",
+    "timestamp",
+    "data",
+    "cursor"
+  ],
+  "properties": {
+    "eventId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "cursor": {
+      "type": "string"
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "board",
+        "task_id",
+        "run_id",
+        "kind",
+        "category",
+        "cursor",
+        "wake_default",
+        "summary"
+      ],
+      "properties": {
+        "board": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wake_default": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "previous_cursor": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
