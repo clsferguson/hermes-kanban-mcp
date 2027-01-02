@@ -38,6 +38,7 @@ def _load(name):
 
 receiver = _load("receiver")
 client = _load("client")
+inbox_module = _load("inbox")
 
 NOW = 1_700_000_000
 KEY = b"example fixture bytes only......"
@@ -542,3 +543,71 @@ async def test_native_create_watch_fast_completion_lost_response_and_retry(herme
     finally:
         await sender.aclose()
         await http.aclose()
+
+
+
+def test_durable_notification_inbox_retries_restart_and_scoped_holds(tmp_path):
+    path = str(tmp_path / "client-inbox.sqlite3")
+    clock = [NOW]
+    def reopen():
+        return inbox_module.DurableInbox(path, noise_limit=2, clock=lambda: clock[0])
+
+    inbox = reopen()
+    def deliver(row, kind="commented", task="t_example", grant="direct"):
+        value = make_envelope("default", {"id": row, "kind": kind, "task_id": task,
+                                          "created_at": NOW, "run_id": 1})
+        h, b = signed(value)
+        code, _ = receive(h, b, event_name=value["name"], task_id=None,
+                          accept=lambda payload: inbox.accept(grant, payload))
+        return code, value["eventId"]
+
+    code, first = deliver(1)
+    assert code == 200
+    assert deliver(1)[0] == 200
+    assert len(inbox.pending("direct")) == 1
+    trace = inbox.pending("direct")[0]["trace_id"]
+    assert inbox.acknowledge("direct", first)
+    inbox = reopen()
+    assert deliver(1)[0] == 200  # signed retry after receiver restart
+    assert inbox.pending("direct") == []
+    assert not inbox.acknowledge("direct", first)
+
+    assert deliver(2)[0] == 200
+    assert deliver(3)[0] == 200
+    assert deliver(4, kind="completed", task="t_child")[0] == 200
+    assert deliver(5, kind="completed", task="t_example")[0] == 200
+    assert deliver(6, task="t_other")[0] == 200
+    result = inbox.pending("direct")
+    by_cursor = {entry["event"]["data"]["cursor"]: entry for entry in result}
+    assert by_cursor[2]["disposition"] == "notification_only"
+    assert by_cursor[3]["disposition"] == "held_for_review"
+    assert all(by_cursor[i]["disposition"] == "notification_only" for i in (4, 5, 6))
+    assert deliver(1, grant="other")[0] == 200
+    assert inbox.pending("other")[0]["trace_id"] != trace  # separate grant, not globally deduped
+    assert len(result) == 5  # held notifications remain visible
+    inbox = reopen()
+    assert inbox.pending("direct") == result
+    # Bad signature cannot create a receipt or spend the noise budget.
+    h, body = signed(envelope())
+    assert receive(h, body + b" ", accept=lambda event: inbox.accept("direct", event))[0] == 401
+    assert inbox.pending("direct") == result
+
+
+def test_durable_inbox_capacity_returns_retry_and_only_prunes_acknowledged(tmp_path):
+    now = [NOW]
+    inbox = inbox_module.DurableInbox(str(tmp_path / "inbox.sqlite3"), max_records=2,
+                                      retention_seconds=10, clock=lambda: now[0])
+    def event(row):
+        return make_envelope("default", {"id": row, "kind": "completed",
+                                          "task_id": "t_example", "created_at": NOW})
+    for i in (1, 2):
+        h, b = signed(event(i))
+        assert receive(h, b, accept=lambda value: inbox.accept("fixture", value))[0] == 200
+    h, b = signed(event(3))
+    assert receive(h, b, accept=lambda value: inbox.accept("fixture", value))[0] == 503
+    assert inbox.acknowledge("fixture", event(1)["eventId"])
+    now[0] += 11
+    assert inbox.accept("fixture", event(3))
+    assert [x["event"]["data"]["cursor"] for x in inbox.pending("fixture")] == [2, 3]
+    assert inbox.accept("fixture", event(3))
+    assert not inbox.accept("fixture", event(4))  # unacknowledged rows are never evicted

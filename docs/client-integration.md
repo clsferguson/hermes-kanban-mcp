@@ -8,6 +8,8 @@ server, scheduler, SDK, or provider-specific session adapter.
   subscribe/refresh and unsubscribe requests, with explicit scope and bounded TTL.
 - [Receiver](../examples/events_client/receiver.py): pure, standard-library
   request handling, using the raw bytes delivered by your HTTPS framework.
+- [Optional durable inbox](../examples/events_client/inbox.py): private SQLite
+  receipt deduplication, bounded retention and notification review.
 - [Envelope schema](../examples/events_client/envelope.schema.json) and
   [verification schema](../examples/events_client/verification.schema.json):
   portable minimum wire shapes, version 1; deliberately allow future fields.
@@ -109,7 +111,46 @@ The reference receiver intentionally does not implement TLS termination,
 production secret management, durable delivery storage, a web server, or
 provider routing. See [deployment](deployment.md) for the MCP server itself.
 The inbox remains the integrator's responsibility; no exactly-once guarantee
-is implied.
+is implied. The optional SDK-free SQLite example provides one possible local
+implementation:
+
+```python
+from inbox import DurableInbox
+
+inbox = DurableInbox(private_state_path)
+# Use a local configured grant key, not an untrusted incoming header.
+store_once = lambda event: inbox.accept(configured_grant_key, event)
+# Pass store_once to receive(...). List pending notifications separately.
+```
+
+Receipt writes are committed before returning success. Retries for the
+same grant/event ID are accepted once across process restart; separate
+grants remain independent. A bounded noise window flags repeated info/run
+events for human review rather than allowing them to drive reflexive
+follow-up activity. A held notification remains visible in the inbox;
+genuine lifecycle events (including independent child task completions)
+are never held by this noise policy. All entries are notification data,
+not a permission to invoke tools. Acknowledge a notification only after
+the consumer/user handles it.
+
+The event ID and local trace ID are correlation references, not causal proof.
+The server cannot infer whether a comment/edit was produced by a previous
+callback versus independent human activity. Prefer narrowly scoped event
+subscriptions; do not subscribe to comment/update events simply to write
+more comments in response. The example does not execute, schedule, or
+automatically retry actions, and cannot impose its policy on a hosted
+ChatGPT consumer. Cross-tool causality requires authoritative source/client
+support. No fabricated parent IDs.
+
+The default limits are 2,000 receipts, 32 MiB logical payload bytes and
+seven-day dedup retention **after acknowledgement**; unacknowledged events
+are not pruned. If the inbox is full, it returns failure so the receiver
+responds 503; the sender's bounded retry may eventually be exhausted and
+requires reconciliation. The rate threshold is configurable and applies
+only to the same local grant/board/task's info/run events. Retention limits
+mean no exactly-once guarantee. Keep the database and backups private;
+it is not encrypted at rest, and logical size limits are not a disk quota.
+On systems without POSIX modes, configure private directory permissions.
 
 ## 3. Recover and poll
 
