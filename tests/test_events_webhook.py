@@ -163,6 +163,7 @@ async def test_challenge_echo_mismatch_fails_closed(tmp_path):
                 "data": {}, "cursor": "c"}
     outcome, status = await sender.deliver(sub, envelope)
     assert outcome == "drop"
+    assert store.stats()["counters"]["delivery_challenge_failed"] == 1
     await sender.aclose()
 
 

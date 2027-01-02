@@ -305,6 +305,7 @@ async def test_documented_subscribe_challenge_failure(hub):
         await _call(ext, "events/subscribe", credential=OPS_CRED, **_doc_params())
     assert exc.value.code == CALLBACK_ENDPOINT_ERROR
     assert exc.value.data["reason"] == "challenge_failed"
+    assert hub.store.stats()["counters"]["registration_challenge_failed"] == 1
 
 
 @pytest.mark.anyio

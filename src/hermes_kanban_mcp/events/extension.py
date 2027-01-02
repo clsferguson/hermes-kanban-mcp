@@ -118,6 +118,8 @@ class EventsListParams(RequestParams):
                                 description='"state" returns the legacy aggregate view; '
                                             '"diagnostics" returns redacted subscription '
                                             'diagnostic categories.')
+    limit: int = Field(default=100, ge=1, le=200, description="Diagnostics view page size.")
+    skip: int = Field(default=0, ge=0, description="Diagnostics view offset.")
 
 
 class EventsSubscribeParams(RequestParams):
@@ -232,7 +234,7 @@ class KanbanEventsExtension(Extension):
         if params.view == "state":
             return self._legacy_state()
         if params.view == "diagnostics":
-            return self._diagnostics()
+            return self._diagnostics(params.limit, params.skip)
         return {"events": event_definitions(), "resultType": "complete"}
 
     def _legacy_state(self) -> dict[str, Any]:
@@ -259,13 +261,14 @@ class KanbanEventsExtension(Extension):
             "cursor": self.hub.store.board_cursor(self.hub.boards[0]) if self.hub.boards else 0,
         }
 
-    def _diagnostics(self) -> dict[str, Any]:
+    def _diagnostics(self, limit: int = 100, skip: int = 0) -> dict[str, Any]:
         """Redacted RPC-level subscription diagnostic categories: per-subscription
         owner kind, lifecycle state, delivery-health and challenge-verification
         categories plus store counters. Callback URLs, signing secrets and auth
         values are intentionally absent (secret redaction matches the state view)."""
         subscriptions = []
-        for s in self.hub.store.list():
+        records = self.hub.store.list()
+        for s in records[skip:skip + limit]:
             principal = s.principal or ""
             if principal.startswith("credential:"):
                 kind = "credential"
@@ -273,22 +276,27 @@ class KanbanEventsExtension(Extension):
                 kind = "bearer"
             else:
                 kind = "anonymous"
+            diagnostic = self.hub.store.subscription_diagnostics(s.id)
             subscriptions.append({
                 "subscriptionId": s.id,
                 "principalKind": kind,
                 "delivery": s.delivery,
-                "state": ("revoked" if s.revoked else
-                          "expired" if s.expired() else
-                          "refresh_due" if s.needs_refresh() else "active"),
+                "state": diagnostic["state"],
                 "boards": sorted(s.scope.boards),
                 "taskId": s.scope.task_id,
                 "eventTypes": sorted(s.scope.event_types),
                 "categories": sorted(s.scope.categories),
                 "challengeVerified": s.verified,
                 "verificationCachedUntil": _iso(s.verified_until),
-                "deliveryStatus": self.hub.store.delivery_status(s.id),
+                "deliveryStatus": diagnostic["deliveryStatus"],
+                "queue": diagnostic["queue"],
+                "retainedAudit": diagnostic["retained_audit"],
+                "lossEvidence": diagnostic["loss_evidence"],
             })
         return {"subscriptions": subscriptions,
+                "subscriptionsTotal": len(records),
+                "subscriptionsTruncated": skip + len(subscriptions) < len(records),
+                "limit": limit, "skip": skip,
                 "counters": self.hub.store.stats(),
                 "resultType": "complete"}
 
@@ -370,6 +378,8 @@ class KanbanEventsExtension(Extension):
             raise
         if not ok:
             store.discard_staged(candidate)
+            # No failed grant is persisted; only a server-lifetime aggregate.
+            store.bump("registration_challenge_failed")
             raise self._fail(verify_reason, f"callback verification: {verify_reason}")
         # Commit boundary (finding N1, coordinated with N4): the verified
         # grant and its bounded replay land in ONE atomic batch — a commit

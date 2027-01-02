@@ -190,7 +190,6 @@ class EventHub:
                     self.store.mark_delivered(current.id, event_id, status)
                     self.store.audit(current.id, event_id, "delivered", status,
                                      item["attempts"] + 1)
-                    current.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
                     self._bump("delivered")
                 elif outcome == "quota":
                     # Quota-blocked: defer without consuming the retry budget.

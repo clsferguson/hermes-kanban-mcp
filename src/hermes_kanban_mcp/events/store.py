@@ -663,6 +663,14 @@ class SubscriberStore:
 
     def mark_delivered(self, sid: str, event_id: str, status: Optional[int]) -> None:
         queue = self._outbox.get(sid, [])
+        record = self._subscribers.get(sid)
+        if record is not None:
+            for item in queue:
+                if item["event_id"] == event_id:
+                    # Persist the acknowledged cursor with the dedup/outbox
+                    # update, not on a later unrelated store write.
+                    record.last_cursor = (item["envelope"].get("data") or {}).get("cursor")
+                    break
         self._outbox[sid] = [item for item in queue if item["event_id"] != event_id]
         delivered = self._delivered.setdefault(sid, [])
         delivered.append(event_id)
@@ -754,6 +762,43 @@ class SubscriberStore:
         self.save()
 
     # --- observability -------------------------------------------------------
+
+    def subscription_diagnostics(self, sid: str, now: Optional[float] = None) -> dict[str, Any]:
+        """Bounded, read-only delivery evidence, without envelope or audit detail."""
+        record = self._subscribers[sid]
+        now = time.time() if now is None else now
+        queue = self._outbox.get(sid, [])
+        pending = [item for item in queue if not item["dropped"]]
+        deferred = [item["next_try"] for item in pending if item["next_try"] > now]
+        terminal = len(queue) - len(pending)
+        retained = dict.fromkeys(
+            ("delivered", "retry", "quota_deferred", "dropped_overflow", "dropped_retry_bound"), 0,
+        )
+        for entry in self._audit:
+            outcome = entry.get("outcome")
+            if entry.get("subscriber_id") == sid and outcome in retained:
+                retained[outcome] += 1
+        return {
+            "state": ("revoked" if record.revoked else
+                      "expired" if record.expired(now) else
+                      "refresh_due" if record.needs_refresh(now) else "active"),
+            "refresh_before": record.refresh_before,
+            "challenge_verified": record.verified,
+            "verification_cached_until": record.verified_until,
+            "deliveryStatus": self.delivery_status(sid, now),
+            "queue": {
+                "pending": len(pending),
+                "ready": len(pending) - len(deferred),
+                "deferred": len(deferred),
+                "terminal_slots": terminal,
+                "free_slots": max(0, OUTBOX_MAX - len(queue)),
+                "next_deferred_at": min(deferred) if deferred else None,
+            },
+            "retained_audit": retained,
+            # Historical drop evidence is not proof a loss remains unresolved.
+            "loss_evidence": bool(terminal or retained["dropped_overflow"]
+                                  or retained["dropped_retry_bound"]),
+        }
 
     def bump(self, name: str, amount: int = 1) -> None:
         self.counters[name] = self.counters.get(name, 0) + amount

@@ -242,6 +242,8 @@ class WebhookSender:
                 # Expired or absent proof: re-challenge before transmitting.
                 ok, reason, status = await self.verify_endpoint(subscriber)
                 if not ok:
+                    if self.store is not None:
+                        self.store.bump("delivery_challenge_failed")
                     # Transient endpoint failure: defer via the finite retry
                     # budget (retry), never silently drop. Permanent failures
                     # (4xx, bad echo) drop — fail closed.
