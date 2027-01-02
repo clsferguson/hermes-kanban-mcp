@@ -305,7 +305,8 @@ def test_read_tag_refs_rejects_bad_and_duplicate_rows(tmp_path):
         mod.read_tag_refs(path)
 
 
-def test_prepare_candidate_deterministic_metadata_only(tmp_path):
+@pytest.mark.parametrize("initial", ["2026.12.0.dev1", "2026.12.0"])
+def test_prepare_candidate_deterministic_metadata_only(tmp_path, initial):
     import subprocess
 
     def git(root, *args):
@@ -314,9 +315,7 @@ def test_prepare_candidate_deterministic_metadata_only(tmp_path):
     mod = _load_script()
     first = tmp_path / "first"
     first.mkdir()
-    # The dev-only helper must be tested against explicit dev metadata,
-    # independent of the release channel of the checkout running pytest.
-    initial = "2026.12.0.dev1"
+    # Exercise both a dev integration and a fast-forward from stable metadata.
     init = first / "src/hermes_kanban_mcp/__init__.py"
     init.parent.mkdir(parents=True)
     init.write_text(f'__version__ = "{initial}"\n')
@@ -353,3 +352,29 @@ def test_lock_stamp_refuses_drift(tmp_path):
     with pytest.raises(ValueError, match="drifted"):
         mod._stamp_lockfile(lock, "2.0.0", "3.0.0")
     assert 'version = "1.0.0"' in lock.read_text()
+
+def test_automatic_tag_from_stable_metadata_advances_to_unused_slot(tmp_path):
+    mod = _load_script()
+    p, i, _ = _plan_files(tmp_path, "2027.1.2", "2027.1.2")
+    sha = "a" * 40
+    refs = {f"v2027.01.{n:02d}": sha for n in range(3)}
+    refs["v2027.01.02-dev.5"] = "b" * 40
+    assert mod.automatic_tag(Path(p), Path(i), refs, sha, "2027-01-02") == "v2027.01.03-dev.1"
+    refs["v2027.01.03-dev.1"] = "c" * 40
+    assert mod.automatic_tag(Path(p), Path(i), refs, sha, "2027-01-02") == "v2027.01.03-dev.2"
+    assert mod.automatic_tag(Path(p), Path(i), refs, sha, "2027-02-01") == "v2027.02.00-dev.1"
+    with pytest.raises(ValueError):
+        mod.plan(Path(p), Path(i), list(refs), sha)
+
+
+@pytest.mark.parametrize("project,package", [
+    ("2027.1.2", "2027.1.3"),
+    ("2027.1.2", "2027.1.2.dev1"),
+    ("0.3.0", "0.3.0"),
+    ("2027.13.2", "2027.13.2"),
+])
+def test_automatic_tag_refuses_inconsistent_or_invalid_source_versions(tmp_path, project, package):
+    mod = _load_script()
+    p, i, _ = _plan_files(tmp_path, project, package)
+    with pytest.raises(ValueError):
+        mod.automatic_tag(Path(p), Path(i), {}, "a" * 40, "2027-01-02")

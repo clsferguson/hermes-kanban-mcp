@@ -56,7 +56,7 @@ deterministically: it walks `NN` slots from `00` upward, skips any slot occupied
 stable `vYYYY.MM.NN` tag, and within the first free slot increments above the highest
 existing `dev.N`, never filling gaps. Tags are **never reused**:
 
-- A new dev push selects the next version automatically. Each job recreates the same
+- A new dev push selects the next version automatically, including when dev is fast-forwarded from a stable main commit. Stable source metadata is accepted for preparing the dev stamp, but published dev tags and validation still require a dev prerelease version. Each job recreates the same
   metadata-only commit from the trigger SHA; the test and build gates use that commit.
 - An exact existing tag on the current SHA is reused on retry. The existing candidate
   image is verified and tested by digest, missing matching publication pieces are

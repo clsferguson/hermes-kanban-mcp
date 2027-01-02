@@ -225,6 +225,27 @@ def read_tag_refs(path: Path) -> dict[str, str]:
     return refs
 
 
+def _source_version(pyproject: Path, init: Path) -> str:
+    """Read consistent source metadata from a stable or dev integration.
+
+    A stable-to-dev fast-forward is normal after promotion. Permit normalized
+    CalVer stable source metadata only here, not in dev tag validation/plan.
+    """
+    def source_value(raw: str) -> str:
+        if re.fullmatch(r"\d{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9]\d?)", raw):
+            return raw
+        return normalize(raw)
+
+    project_version = _read_version(pyproject, 'version = "', '"')
+    package_version = _read_version(init, '__version__ = "', '"')
+    current = source_value(project_version)
+    if source_value(package_version) != current:
+        raise ValueError(
+            f"version metadata drifted: pyproject {project_version!r} vs "
+            f"__init__ {package_version!r}")
+    return current
+
+
 def automatic_tag(pyproject: Path, init: Path, refs: dict[str, str],
                   sha: str, date: str) -> str:
     """Choose a monotonically advancing tag, or reuse the exact released SHA."""
@@ -233,9 +254,11 @@ def automatic_tag(pyproject: Path, init: Path, refs: dict[str, str],
     day = _dt.date.fromisoformat(date)
     if day.isoformat() != date:
         raise ValueError("date must be YYYY-MM-DD")
-    current = plan(pyproject, init, list(refs), sha)["tag"]
-    if refs.get(current) == sha:
-        return current
+    current = _source_version(pyproject, init)
+    if DEV_VERSION_RE.fullmatch(current):
+        tag = tag_from_version(current)
+        if refs.get(tag) == sha:
+            return tag
     return resolve(day.strftime("%Y.%m"), list(refs))
 
 
@@ -286,7 +309,7 @@ def prepare_candidate(version: str, date: str, root: Path) -> str:
     pyproject = root / "pyproject.toml"
     init = root / "src/hermes_kanban_mcp/__init__.py"
     lockfile = root / "uv.lock"
-    current = plan(pyproject, init, [], base)["normalized"]
+    current = _source_version(pyproject, init)
     normalized = normalize(version)
     _stamp_lockfile(lockfile, current, normalized)
     if current == normalized:
