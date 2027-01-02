@@ -261,34 +261,46 @@ class EventHub:
                         continue
                 acknowledged_cursor = data.get("cursor")
                 outcome, status = await self.sender.deliver(current, delivery)
-                self.store.note_delivery(current.id, outcome, status)
-                if outcome == "delivered":
-                    self.store.mark_delivered(current.id, event_id, status,
-                                              acknowledged_cursor=acknowledged_cursor)
-                    self.store.audit(current.id, event_id, "delivered", status,
-                                     item["attempts"] + 1)
-                    self._bump("delivered")
-                elif outcome == "quota":
-                    # Quota-blocked: defer without consuming the retry budget.
-                    delay = self.sender.retry_delay(item["attempts"] + 1)
-                    self.store.defer_retry(current.id, event_id, delay, status)
-                    self.store.audit(current.id, event_id, "quota_deferred", status,
-                                     item["attempts"])
-                    self._bump("quota_deferred")
-                elif outcome == "retry":
-                    next_attempts = item["attempts"] + 1
-                    if bound is not None and next_attempts >= bound:
-                        # Finite bound reached: drop-and-audit, never runaway.
-                        self.store.drop(current.id, event_id, status)
-                        self._bump("dropped")
-                    else:
-                        delay = self.sender.retry_delay(next_attempts)
-                        self.store.schedule_retry(current.id, event_id, delay, status)
-                        self.store.audit(current.id, event_id, "retry", status, next_attempts)
-                        self._bump("retried")
-                else:
-                    self.store.drop(current.id, event_id, status)
-                    self._bump("dropped")
+                self._record_delivery(current.id, event_id, item["attempts"],
+                                      acknowledged_cursor, outcome, status, bound)
+
+    def _record_delivery(self, sid: str, event_id: str, attempts: int,
+                         acknowledged_cursor: Optional[int | str],
+                         outcome: str, status: Optional[int], bound: Optional[int]) -> None:
+        """One durable transaction per send outcome, not three full JSON writes.
+
+        No network await occurs inside the batch. If persistence fails, the
+        sender may already have delivered; roll back local receipt/audit state
+        and retry with the same event ID (the documented at-least-once contract).
+        """
+        self.store.begin_batch()
+        committed = False
+        try:
+            self.store.note_delivery(sid, outcome, status)
+            if outcome == "delivered":
+                self.store.mark_delivered(sid, event_id, status,
+                                          acknowledged_cursor=acknowledged_cursor)
+                self.store.audit(sid, event_id, "delivered", status, attempts + 1)
+                metric = "delivered"
+            elif outcome == "quota":
+                # Quota-blocked: defer without consuming the retry budget.
+                delay = self.sender.retry_delay(attempts + 1)
+                self.store.defer_retry(sid, event_id, delay, status)
+                self.store.audit(sid, event_id, "quota_deferred", status, attempts)
+                metric = "quota_deferred"
+            elif outcome == "retry" and (bound is None or attempts + 1 < bound):
+                delay = self.sender.retry_delay(attempts + 1)
+                self.store.schedule_retry(sid, event_id, delay, status)
+                self.store.audit(sid, event_id, "retry", status, attempts + 1)
+                metric = "retried"
+            else:
+                # Finite retry bound/permanent failure: drop and audit.
+                self.store.drop(sid, event_id, status)
+                metric = "dropped"
+            committed = True
+        finally:
+            self.store.end_batch(commit=committed)
+        self._bump(metric)
 
     async def _drain_loop(self) -> None:
         while not self._stop.is_set():

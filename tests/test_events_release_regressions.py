@@ -230,3 +230,53 @@ def test_replay_after_delivered_removal_dedups_acknowledged(tmp_path):
     pending = [i["event_id"] for i in store.pending(sub.id)]
     assert pending == ["hbkmcp:default:2"]            # row 1 deduped (acknowledged)
     assert len(store._boards["default"]["events"]) == 2  # board log still deduped
+
+
+
+@pytest.mark.anyio
+async def test_delivery_outcome_batched_commit_and_rollback(tmp_path, monkeypatch):
+    """One durable receipt/health/audit commit; failed commit preserves retry."""
+    path = str(tmp_path / "s.json")
+    store = SubscriberStore(path)
+    sub = store.upsert(principal="fixture", delivery="webhook",
+                       callback_url="https://receiver.example/hook",
+                       secret=generate_secret(),
+                       scope=SubscriptionScope(boards=("default",),
+                                               event_types=("kanban.task.completed",)))
+    sent = []
+    class Sender:
+        async def deliver(self, subscriber, envelope):
+            sent.append(envelope["eventId"])
+            return "delivered", 200
+
+    hub = _hub(store, sender=Sender())
+    hub._on_batch("default", [_row(1)], 1)
+    real_save = store.save
+    durable_writes = []
+    should_fail = True
+
+    def fail_once():
+        if store._batch_depth == 0:
+            durable_writes.append(1)
+            if should_fail:
+                raise OSError("fixture disk write failed")
+        return real_save()
+
+    monkeypatch.setattr(store, "save", fail_once)
+    with pytest.raises(OSError, match="fixture disk write failed"):
+        await hub.drain()
+    assert len(durable_writes) == 1
+    assert len(sent) == 1
+    for persisted in (store, SubscriberStore(path)):
+        assert persisted.outbox_pending_count(sub.id) == 1
+        assert persisted.get(sub.id).last_cursor is None
+        assert persisted.subscription_diagnostics(sub.id)["retained_audit"]["delivered"] == 0
+    # The receiver may have accepted the first attempt. The same event ID is
+    # retried after rollback, not silently lost or acknowledged.
+    should_fail = False
+    await hub.drain()
+    assert len(durable_writes) == 2 and sent[0] == sent[1]
+    reopened = SubscriberStore(path)
+    assert reopened.outbox_pending_count(sub.id) == 0
+    assert reopened.get(sub.id).last_cursor == 1
+    assert reopened.subscription_diagnostics(sub.id)["retained_audit"]["delivered"] == 1
