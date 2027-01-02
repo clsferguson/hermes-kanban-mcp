@@ -21,6 +21,61 @@ A controlled test may probe the client's preference, saved mode, acknowledgment
 and actual visible destination separately. Other clients may support different
 routing; preserve the provider-neutral event interface.
 
+## Native ChatGPT action arguments
+
+ChatGPT generates its own `subscribe_to_events` action from the native
+event catalog. Some client versions expose `triggers` as `Array<unknown>`
+rather than showing its object fields. For a plain single-task completion
+subscription, use the following verified action arguments (replace example
+values with the actual board and exact task ID):
+
+```json
+{
+  "title": "Task completion",
+  "prompt": "Read the completed card and report its result.",
+  "run_in_current_thread": true,
+  "triggers": [
+    {
+      "event": "kanban.task.completed",
+      "params": {"board": "default", "task_id": "t_example"}
+    }
+  ]
+}
+```
+
+The trigger uses `event` and `params`, not the wire-protocol field names
+`name` and `arguments`. Do not invent filters, manually create callback URLs,
+or pass signing keys in the action. If validation fails, inspect the saved
+tasks and redacted server diagnostics before an evidence-based retry.
+A successful registration must be checked for the intended routing.
+The native schema and ChatGPT's generated action are different layers.
+
+## Delayed callback smoke tests
+
+Prefer a single authorized, disposable scratch card assigned to a verified
+lightweight profile, with a unique harmless completion marker and no
+dependencies. Hold the task safely before assigning or releasing it; Triage
+can be processed by Zero or an auto-decomposer. Register and verify the
+task-scoped callback first. Use a supported Hermes timed schedule, verify
+`status=scheduled`, the intended assignee and the persisted
+`scheduled_until` deadline through `kanban_show`, then end the initiating
+turn before the deadline. An assigned Ready card may execute immediately.
+An unassigned card will not reliably execute itself.
+
+Current MCP `kanban_schedule` parks a task but does not expose a separate
+`until` parameter. Compatible Hermes core versions support timed wakes with
+an ISO 8601 deadline; do not assume the deployed MCP forwards it or that
+a free-text reason creates a valid deadline. Use a verified supported
+scheduling interface or report the gap. Do not add a second ChatGPT
+automation merely to complete the task. A manual control with no worker
+requires a separately authorized manual completion instead.
+
+Verify event occurrence, delivery acknowledgement, callback execution and
+user-visible conversation history independently. A successful callback can
+still be absent from visible Work history. Check the client's automation
+quota; retire obsolete test subscriptions with authorization and preserve
+the exact test evidence until confirmed.
+
 ## Register before releasing work
 
 1. Discover actual event definitions via native events/list. Use exact board, task
