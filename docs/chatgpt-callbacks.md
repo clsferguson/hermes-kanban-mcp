@@ -82,10 +82,27 @@ The MCP sends matching events to the authenticated client's registered
 destination. It cannot select a ChatGPT conversation, model or reasoning
 level. Context records provide handoff data, not a routing mechanism. A
 successful webhook acknowledgement does not prove a conversation was opened
-or a turn displayed. Use existing-session callbacks when reliable in your
-client, inspect run history when available, and use explicit handoff context
-only when the client supports the intended routing. If the client cannot
-register native callbacks, polling is available but does not wake a chat.
+or a turn displayed. For ChatGPT, use existing-session callbacks by default.
+Do not offer fresh-session routing as a normal supported option until a
+controlled test confirms both the saved routing mode and actual new-chat
+delivery. Keep the provider-neutral fresh context mode available to other
+clients. Inspect run history when available; if the client cannot register
+native callbacks, polling is available but does not wake a chat.
+
+### Repeatable compatibility check
+
+Periodically verify the live server version, read-only board access and native
+registration availability. Use a dedicated, unassigned scratch task with no
+dependents and a narrow, short-lived completion subscription. Request fresh
+routing only for this explicit test and inspect what the client actually saved.
+If the saved mode is not fresh, revoke the grant without releasing the task;
+record the result rather than retrying or changing server configuration. When
+the client confirms fresh routing, complete only the approved scratch task,
+observe its actual destination, and revoke the temporary grant. Record registration,
+server acknowledgment, visible conversation result and any unknowns separately.
+Dot and Work results are not interchangeable; a change in one warrants a
+separate controlled check in the other. Do not use this test to run unrelated
+agent work or consume additional ongoing callback slots.
 
 When comparing versions, use a pinned image and a separate event store or
 a compatible backup. Do not downgrade a migrated live database, disable
