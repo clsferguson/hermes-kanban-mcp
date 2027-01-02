@@ -137,7 +137,8 @@ class EventHub:
             self.store.end_batch(commit=committed_batch)
         return envelope
 
-    def callback_envelope(self, subscriber: Subscriber, envelope: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def callback_envelope(self, subscriber: Subscriber, envelope: dict[str, Any],
+                          *, source_generation: Optional[int] = None) -> Optional[dict[str, Any]]:
         """Per-grant metadata only. Never enrich the shared board event log."""
         if not subscriber.scope.registered_contexts_only:
             return envelope
@@ -145,13 +146,16 @@ class EventHub:
         board, task, cursor = data.get("board"), data.get("task_id"), data.get("cursor")
         if self.contexts is None or not subscriber.principal or not board or not task or type(cursor) is not int:
             return None
+        generation = self.store.board_generation(board)
+        if source_generation is not None and source_generation != generation:
+            return None
         try:
             ref = self.contexts.reference(owner=subscriber.principal, board=board,
-                                          generation=self.store.board_generation(board),
+                                          generation=generation,
                                           task_id=task, event_name=envelope["name"], cursor=cursor)
         except (sqlite3.Error, OSError):
-            # Fail the atomic ingestion/replay commit visibly rather than treating
-            # a storage error as "not registered" and advancing the source cursor.
+            # The caller must preserve unresolved work or fail the replay,
+            # never treat an unavailable context store as "not registered".
             self.store.bump("context_lookup_error")
             raise
         if ref is None:
@@ -163,7 +167,18 @@ class EventHub:
             if subscriber.revoked or subscriber.expired():
                 continue
             if matches(subscriber.scope, envelope):
-                delivery = self.callback_envelope(subscriber, envelope)
+                try:
+                    delivery = self.callback_envelope(subscriber, envelope)
+                except (sqlite3.Error, OSError):
+                    # Preserve raw work with its source generation in the bounded
+                    # per-grant queue, without blocking ordinary fan-out/cursors.
+                    # Only drain can resolve the pending entry; it cannot send raw.
+                    if self.store.enqueue(subscriber.id, envelope,
+                                          context_pending_generation=self.store.board_generation(
+                                              envelope["data"]["board"])):
+                        self.store.audit(subscriber.id, envelope["eventId"],
+                                         "context_lookup_pending", None, 0)
+                    continue
                 if delivery is not None:
                     self.store.enqueue(subscriber.id, delivery)
                     self._bump("enqueued")
@@ -218,7 +233,20 @@ class EventHub:
                 now = _time.time()
                 if current is None or current.revoked or current.expired(now):
                     break  # revoked/expired mid-drain: deliver nothing further
-                data = item["envelope"].get("data") or {}
+                delivery = item["envelope"]
+                if "context_pending_generation" in item:
+                    try:
+                        delivery = self.callback_envelope(
+                            current, delivery, source_generation=item["context_pending_generation"])
+                    except (sqlite3.Error, OSError):
+                        self.store.defer_retry(current.id, event_id, 60, None)
+                        continue
+                    if delivery is None:
+                        self.store.discard_inactive_context(current.id, event_id, item["attempts"])
+                        continue
+                    if not self.store.resolve_pending_context(current.id, event_id, delivery):
+                        continue
+                data = delivery.get("data") or {}
                 if current.scope.registered_contexts_only:
                     try:
                         active = (self.contexts.get(current.principal, data.get("context_id", ""))
@@ -232,7 +260,7 @@ class EventHub:
                         self.store.discard_inactive_context(current.id, event_id, item["attempts"])
                         continue
                 acknowledged_cursor = data.get("cursor")
-                outcome, status = await self.sender.deliver(current, item["envelope"])
+                outcome, status = await self.sender.deliver(current, delivery)
                 self.store.note_delivery(current.id, outcome, status)
                 if outcome == "delivered":
                     self.store.mark_delivered(current.id, event_id, status,

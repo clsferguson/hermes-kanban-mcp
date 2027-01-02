@@ -622,7 +622,7 @@ class SubscriberStore:
 
     # --- outbox (webhook delivery) -----------------------------------------
 
-    def enqueue(self, sid: str, envelope: dict[str, Any]) -> bool:
+    def enqueue(self, sid: str, envelope: dict[str, Any], *, context_pending_generation: Optional[int] = None) -> bool:
         """Queue one envelope for delivery. Returns whether it was NEWLY
         queued (deduplicated against the queue and acknowledged deliveries),
         so a bounded replay can account for capacity exactly (finding N4)."""
@@ -637,7 +637,9 @@ class SubscriberStore:
         if event_id in set(self._delivered.get(sid, ())):
             return False
         queue.append({"event_id": event_id, "envelope": envelope,
-                      "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False})
+                      "attempts": 0, "next_try": 0.0, "last_status": None, "dropped": False,
+                      **({"context_pending_generation": context_pending_generation}
+                         if context_pending_generation is not None else {})})
         if len(queue) > OUTBOX_MAX:
             dropped = queue.pop(0)
             dropped["dropped"] = True
@@ -715,6 +717,22 @@ class SubscriberStore:
                 item["last_status"] = status
         self.audit(sid, event_id, "dropped_retry_bound", status, 0)
         self.save()
+
+    def resolve_pending_context(self, sid: str, event_id: str, envelope: dict[str, Any]) -> bool:
+        """Persist the resolved, per-grant envelope before its first send."""
+        self.begin_batch()
+        committed = False
+        try:
+            for item in self._outbox.get(sid, []):
+                if (item["event_id"] == event_id and not item["dropped"]
+                        and "context_pending_generation" in item):
+                    item["envelope"] = envelope
+                    del item["context_pending_generation"]
+                    committed = True
+                    return True
+            return False
+        finally:
+            self.end_batch(commit=committed)
 
     def discard_inactive_context(self, sid: str, event_id: str, attempts: int) -> None:
         """Remove an intentionally cancelled context notification, not a failed send.
@@ -798,6 +816,7 @@ class SubscriberStore:
         )
         if record.scope.registered_contexts_only:
             retained["context_inactive"] = 0
+            retained["context_lookup_pending"] = 0
         for entry in self._audit:
             outcome = entry.get("outcome")
             if entry.get("subscriber_id") == sid and outcome in retained:

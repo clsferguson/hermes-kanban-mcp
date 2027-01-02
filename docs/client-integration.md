@@ -221,6 +221,13 @@ connection for private handoffs.
    pending sends not already in flight; previously delivered notices cannot
    be recalled. Revocation does not unsubscribe the automation or edit a task.
 
+A context database outage does not block ordinary event ingestion or direct
+callbacks. Matching context-only grants retain unresolved source events in
+their normal bounded queue and resolve them when the database is available;
+unregistered/expired contexts are discarded without sending. Watch delivery
+diagnostics for pending lookups, retries and overflow. Queue/retention limits
+still apply; reconcile from the last confirmed checkpoint after loss.
+
 For an already-completed task, use the original pre-create cursor and
 generation, then request retained replay (see section 3). Saving context
 does not retroactively trigger events or create a native subscription.

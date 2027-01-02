@@ -245,3 +245,61 @@ async def test_shared_inbox_and_direct_grants_coexist_replay_and_revoke(tmp_path
         assert SubscriberStore(store.path).get(shared_grant["id"]).scope.registered_contexts_only
     finally:
         await sender.aclose()
+
+
+@pytest.mark.anyio
+async def test_context_database_outage_does_not_stall_direct_callbacks(tmp_path, monkeypatch):
+    import sqlite3
+    from hermes_kanban_mcp.events import store as store_module
+    from hermes_kanban_mcp.events.filters import SubscriptionScope
+    from hermes_kanban_mcp.events.hub import EventHub
+    from hermes_kanban_mcp.events.store import SubscriberStore
+
+    now = [1000.0]
+    monkeypatch.setattr(store_module.time, "time", lambda: now[0])
+    path = str(tmp_path / "events.json")
+    context_path = str(tmp_path / "contexts.sqlite3")
+    contexts_db = CallbackContextStore(context_path, clock=lambda: now[0])
+    record = register(contexts_db, generation=1, after_cursor=0, ttl_seconds=300)
+    store = SubscriberStore(path)
+    scope = dict(boards=("default",), event_types=("kanban.task.completed",))
+    direct = store.upsert(principal="example-owner", delivery="webhook",
+                          callback_url="https://receiver.test/direct",
+                          scope=SubscriptionScope(**scope))
+    shared = store.upsert(principal="example-owner", delivery="webhook",
+                          callback_url="https://receiver.test/shared",
+                          scope=SubscriptionScope(**scope, registered_contexts_only=True))
+    received = []
+    class Sender:
+        async def deliver(self, sub, envelope):
+            received.append((sub.id, envelope))
+            return "delivered", 200
+    hub = EventHub(store, boards=("default",), base_url="http://fixture.invalid",
+                   sender=Sender(), contexts=contexts_db)
+    def failing(**kwargs):
+        raise sqlite3.OperationalError("fixture DB unavailable")
+    monkeypatch.setattr(contexts_db, "reference", failing)
+    hub._on_batch("default", [{"id": 1, "task_id": "t_example", "kind": "completed",
+                              "created_at": now[0], "run_id": 1}], 1)
+    hub._on_batch("default", [{"id": 2, "task_id": "t_unregistered", "kind": "completed",
+                              "created_at": now[0], "run_id": 1}], 2)
+    assert store.board_cursor("default") == 2
+    assert store.outbox_pending_count(direct.id) == 2
+    assert store.outbox_pending_count(shared.id) == 2
+    assert store.pending(shared.id)[0]["context_pending_generation"] == 1
+    await hub.drain()
+    assert [sid for sid, _ in received] == [direct.id, direct.id]
+    assert all("context_id" not in event["data"] for _, event in received)
+
+    # Recover after a process restart; raw unresolved entries are durable but
+    # can't be sent until the exact owner's current registration resolves.
+    now[0] += 61
+    contexts_db = CallbackContextStore(context_path, clock=lambda: now[0])
+    store = SubscriberStore(path)
+    hub = EventHub(store, boards=("default",), base_url="http://fixture.invalid",
+                   sender=Sender(), contexts=contexts_db)
+    await hub.drain()
+    assert [sid for sid, _ in received] == [direct.id, direct.id, shared.id]
+    assert received[-1][1]["data"]["context_id"] == record["id"]
+    assert store.outbox_pending_count(shared.id) == 0
+    assert not store.replay_inventory(shared.id)[2]
